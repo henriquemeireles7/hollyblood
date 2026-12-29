@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hollyblood.getzeny.app/schemas/doctor.schema.json",
+  "title": "hollyblood doctor --json Output",
+  "description": "Machine-readable JSON contract emitted by `hollyblood doctor --json`.",
+  "type": "object",
+  "required": [
+    "ok",
+    "name",
+    "version",
+    "headless",
+    "ffmpeg_ready",
+    "ffmpeg_path",
+    "ffprobe_path",
+    "motion_templates",
+    "gen_adapters",
+    "bloodshot_commit"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "ok": {
+      "type": "boolean",
+      "description": "True when FFmpeg/FFprobe, motion templates, and AI adapters are ready."
+    },
+    "name": {
+      "type": "string",
+      "const": "hollyblood"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "headless": {
+      "type": "boolean",
+      "const": true
+    },
+    "ffmpeg_ready": {
+      "type": "boolean"
+    },
+    "ffmpeg_path": {
+      "type": "string"
+    },
+    "ffprobe_path": {
+      "type": "string"
+    },
+    "motion_templates": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "gen_adapters": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "bloodshot_commit": {
+      "type": "string"
+    }
+  }
+}

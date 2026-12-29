@@ -68,6 +68,7 @@ pub fn run_cli(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sy
         "series" => cmd_series(rest.view_of())
         "schema" => cmd_schema(rest.view_of())
         "validate" => cmd_validate(rest.view_of())
+        "completions" => cmd_completions(rest.view_of())
         "mcp" => err_json("mcp_stdio_only", "hollyblood mcp serves JSON-RPC on stdio; run it as its own process")
         _ => err_json("unknown_command", "unknown command: ${cmd}")
     }
@@ -81,7 +82,8 @@ pub fn main() -> u8 {
             0u8
         } else {
             let (code, body) = run_cli(args.view_of())
-            let line = "${body}\n"
+            let clean = if no_color_enabled() { strip_ansi_escapes(body) } else { body }
+            let line = "${clean}\n"
             let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line))
             code
         }

@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:hollyblood:spec:composition",
+  "title": "motion composition (motion compose|render --spec)",
+  "$ref": "#/$defs/CompositionSpec",
+  "$defs": {
+    "CompositionSpec": {
+      "type": "object",
+      "properties": {
+        "events": { "type": "array", "items": { "$ref": "#/$defs/TimeEvent" } },
+        "beats_ms": { "type": "array", "items": { "$ref": "#/$defs/u64" } },
+        "words_ms": { "type": "array", "items": { "$ref": "#/$defs/u64" } },
+        "rms": { "type": "array", "items": { "type": "number" } },
+        "id": { "type": "string" },
+        "width": { "$ref": "#/$defs/u32" },
+        "height": { "$ref": "#/$defs/u32" },
+        "fps": { "$ref": "#/$defs/u32" },
+        "duration_in_frames": { "$ref": "#/$defs/u64" },
+        "bg_hex": { "type": "string" },
+        "accent_hex": { "type": "string" },
+        "fg_hex": { "type": "string" },
+        "theme_preset": { "type": "string" },
+        "theme_mode": { "type": "string" },
+        "sequences": { "type": "array", "items": { "$ref": "#/$defs/SequenceSpec" } }
+      }
+    },
+    "SequenceSpec": {
+      "type": "object",
+      "properties": {
+        "at": { "type": "string" },
+        "offset_ms": { "$ref": "#/$defs/i64" },
+        "steps": { "type": "array", "items": { "$ref": "#/$defs/CodeDiffStep" } },
+        "morph_from": { "type": "array", "items": { "$ref": "#/$defs/CubicKnot" } },
+        "morph_to": { "type": "array", "items": { "$ref": "#/$defs/CubicKnot" } },
+        "chart": { "$ref": "#/$defs/ChartLayerSpec" },
+        "x_signal": { "type": "string" },
+        "y_signal": { "type": "string" },
+        "width_px": { "type": "number" },
+        "height_px": { "type": "number" },
+        "rms_gain": { "type": "number" },
+        "id": { "type": "string" },
+        "from_frame": { "$ref": "#/$defs/u64" },
+        "duration_in_frames": { "$ref": "#/$defs/u64" },
+        "kind": { "type": "string" },
+        "title": { "type": "string" },
+        "subtitle": { "type": "string" },
+        "badge": { "type": "string" },
+        "font_role": { "type": "string" },
+        "x_pct": { "type": "number" },
+        "y_pct": { "type": "number" },
+        "font_size_px": { "type": "number" },
+        "accent_hex": { "type": "string" },
+        "fg_hex": { "type": "string" },
+        "stroke_hex": { "type": "string" },
+        "stroke_width_px": { "type": "number" },
+        "spring_enter": { "type": "boolean" },
+        "enter_frames": { "$ref": "#/$defs/u64" },
+        "exit_frames": { "$ref": "#/$defs/u64" },
+        "theme_preset": { "type": "string" },
+        "theme_mode": { "type": "string" },
+        "plate_template": { "type": "string" },
+        "plate_items": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "TimeEvent": {
+      "type": "object",
+      "required": ["name", "ms"],
+      "properties": {
+        "name": { "type": "string" },
+        "ms": { "$ref": "#/$defs/u64" }
+      }
+    },
+    "CodeDiffStep": {
+      "type": "object",
+      "properties": {
+        "frame": { "$ref": "#/$defs/u64" },
+        "at": { "type": "string" },
+        "offset_ms": { "$ref": "#/$defs/i64" },
+        "lines": { "type": "array", "items": { "type": "string" } },
+        "highlight": { "$ref": "#/$defs/u64" },
+        "scroll": { "$ref": "#/$defs/u64" }
+      }
+    },
+    "CubicKnot": {
+      "type": "object",
+      "required": ["p"],
+      "properties": {
+        "p": { "$ref": "#/$defs/PathPoint" },
+        "a": { "anyOf": [{ "$ref": "#/$defs/PathPoint" }, { "type": "null" }] },
+        "b": { "anyOf": [{ "$ref": "#/$defs/PathPoint" }, { "type": "null" }] }
+      }
+    },
+    "PathPoint": {
+      "type": "object",
+      "required": ["x", "y"],
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" }
+      }
+    },
+    "ChartLayerSpec": {
+      "type": "object",
+      "properties": {
+        "style": { "type": "string" },
+        "points": { "type": "array", "items": { "$ref": "#/$defs/ChartPoint" } }
+      }
+    },
+    "ChartPoint": {
+      "type": "object",
+      "required": ["label", "value"],
+      "properties": {
+        "label": { "type": "string" },
+        "value": { "type": "number" }
+      }
+    },
+    "u32": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "u64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+    "i32": { "type": "integer", "minimum": -2147483648, "maximum": 2147483647 },
+    "i64": { "type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807 }
+  }
+}

@@ -16,9 +16,13 @@
   <a href="#quickstart">Quickstart</a> ·
   <a href="#examples">Examples</a> ·
   <a href="#architecture">Architecture</a> ·
+  <a href="docs/INTEGRATIONS.md">Integrations</a> ·
+  <a href="schemas/doctor.schema.json">Schemas</a> ·
   <a href="#agent-skill">Agent Skill</a> ·
   <a href="#contributing">Contributing</a>
 </p>
+
+<img src="assets/demo-animated.svg" alt="hollyblood animated headless video and $0 AI pipeline demo" width="840">
 
 </div>
 
@@ -171,6 +175,12 @@ blood check && blood test && blood build hollyblood.cli.main --release -o .cache
 .cache/hollyblood gen catalog --modality video
 .cache/hollyblood gen estimate --modality video --provider google --model veo-3 --prompt "Studio orbit" --duration-sec 6
 .cache/hollyblood hybrid plan --prompt "Editorial studio splash" --film-template liquid_splash --title "HOLLYBLOOD"
+
+# Shell completions (bash, zsh, fish) & NO_COLOR=1 support
+eval "$(.cache/hollyblood completions bash)"
+.cache/hollyblood completions zsh > ~/.zsh/completions/_hollyblood
+.cache/hollyblood completions fish > ~/.config/fish/completions/hollyblood.fish
+NO_COLOR=1 .cache/hollyblood doctor --json
 ```
 
 ## Troubleshooting & FAQ
@@ -191,6 +201,9 @@ blood check && blood test && blood build hollyblood.cli.main --release -o .cache
 | [`packages/cli/`](packages/cli/package.blood) | Unified headless JSON CLI & stdio MCP server (`hollyblood.cli`) |
 | [`examples/`](examples/README.md) | Offline `$0` quickstart guide and `composition.json` spec |
 | [`docs/`](docs/production.md) | Production workflow & composition timing guides |
+| [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Copy-paste setup for `spine`, Claude Code, Codex, Cursor, GitHub Actions, `clot`, and `bloodbot` |
+| [`schemas/doctor.schema.json`](schemas/doctor.schema.json) | Draft 2020-12 JSON Schema for `hollyblood doctor --json` |
+| [`schemas/composition.schema.json`](schemas/composition.schema.json) | Draft 2020-12 JSON Schema for `motion compose|render --spec` |
 | [`skills/hollyblood/SKILL.md`](skills/hollyblood/SKILL.md) | AI coding agent skill & verification contract |
 | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Upstream MIT `anomalyco/bloodshot` provenance and notices |
 | [`workspace.blood`](workspace.blood) | Blood `0.0.23` workspace definition and capability grants |

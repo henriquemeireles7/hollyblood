@@ -1,0 +1,42 @@
+namespace hollyblood.cli
+
+test "completions: bash, zsh, and fish scripts include top-level and group subcommands" {
+    provide { std.sys.Host } {
+        let (c_b, out_b) = run_cli(["completions", "bash"])
+        assert c_b == 0u8
+        assert out_b.contains("complete -F _hollyblood_completions hollyblood")
+        assert out_b.contains("doctor") && out_b.contains("validate") && out_b.contains("completions")
+        assert out_b.contains("liquid_splash") || out_b.contains("still")
+
+        let (c_z, out_z) = run_cli(["completions", "zsh"])
+        assert c_z == 0u8
+        assert out_z.starts_with("#compdef hollyblood")
+        assert out_z.contains("'doctor:") && out_z.contains("'completions:")
+
+        let (c_f, out_f) = run_cli(["completions", "fish"])
+        assert c_f == 0u8
+        assert out_f.contains("complete -c hollyblood")
+        assert out_f.contains("-a 'doctor'") && out_f.contains("-a 'completions'")
+    }
+}
+
+test "completions: missing or unsupported shell returns exit 1 JSON error; --help returns usage" {
+    provide { std.sys.Host } {
+        let (c_m, out_m) = run_cli(["completions"])
+        assert c_m == 1u8 && out_m.contains("\"error_code\":\"missing_shell\"")
+
+        let (c_bad, out_bad) = run_cli(["completions", "nushell"])
+        assert c_bad == 1u8 && out_bad.contains("\"error_code\":\"invalid_shell\"")
+
+        let (c_h, out_h) = run_cli(["completions", "--help"])
+        assert c_h == 0u8 && out_h.contains("\"command\":\"completions\"")
+    }
+}
+
+test "no_color: strip_ansi_escapes removes ANSI codes and preserves JSON" {
+    let esc = std.text.from_utf8_lossy([27u8])
+    let colored = "${esc}[36mhi${esc}[0m {\"ok\":true}"
+    assert strip_ansi_escapes(colored) == "hi {\"ok\":true}"
+    let plain = "{\"ok\":true,\"name\":\"hollyblood\"}"
+    assert strip_ansi_escapes(plain) == plain
+}

@@ -1,0 +1,167 @@
+/// Shell completions (`completions <bash|zsh|fish>`) and `NO_COLOR` ANSI stripping.
+namespace hollyblood.cli
+
+/// True when `NO_COLOR` is set and non-empty (https://no-color.org/).
+pub fn no_color_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("NO_COLOR") {
+        .Some(v) => !v.is_empty()
+        .None => false
+    }
+}
+
+/// Strips ANSI CSI/ESC escape sequences so `NO_COLOR=1` guarantees plain output.
+pub fn strip_ansi_escapes(s: str) -> str {
+    let bs: [u8] = s
+    let has_esc = false
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == 27u8 {
+            has_esc = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_esc { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let j: u64 = 0u64
+    while j < bs.len {
+        if bs[j] == 27u8 {
+            j += 1u64
+            if j < bs.len && bs[j] == 91u8 {
+                j += 1u64
+                while j < bs.len && (bs[j] < 64u8 || bs[j] > 126u8) {
+                    j += 1u64
+                }
+                if j < bs.len { j += 1u64 }
+            } else if j < bs.len {
+                j += 1u64
+            }
+        } else {
+            out.push_byte(bs[j])
+            j += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn escape_sq(s: str) -> str {
+    s.replace("'", "'\\''")
+}
+
+priv fn top_words() -> Vec<str> {
+    let out: Vec<str> = []
+    for r in top_level_rows() {
+        out.push(r.path.clone())
+    }
+    out
+}
+
+priv fn child_words_for(top: str) -> str {
+    let rows = table_rows_for(top)
+    let kids = child_rows(rows.view_of(), top)
+    let names: Vec<str> = []
+    for k in kids {
+        let parts = k.path.split(" ")
+        names.push(parts[parts.len() - 1u64].clone())
+    }
+    std.text.join(names, " ")
+}
+
+priv fn render_bash_completions() -> str {
+    let tops = std.text.join(top_words(), " ")
+    let out = r#"# bash completion for hollyblood
+_hollyblood_completions() {
+  local cur cmd
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  cmd="${COMP_WORDS[1]}"
+  if [[ ${COMP_CWORD} -eq 1 ]]; then
+    COMPREPLY=( $(compgen -W ""#
+    out.push(tops)
+    out.push(r#"" -- "${cur}") )
+    return 0
+  fi
+  if [[ ${COMP_CWORD} -eq 2 ]]; then
+    case "${cmd}" in
+      completions) COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") ); return 0 ;;
+      schema|validate) COMPREPLY=( $(compgen -W "timeline timeline-v2 composition storyboard series ad-kit" -- "${cur}") ); return 0 ;;
+"#)
+    for g in ["edit", "motion", "film", "gen", "hybrid", "graph", "series"] {
+        let subs = child_words_for(g)
+        if !subs.is_empty() {
+            out.push("      ${g}) COMPREPLY=( $$(compgen -W \"${subs}\" -- \"$${cur}\") ); return 0 ;;\n")
+        }
+    }
+    out.push(r#"    esac
+  fi
+  COMPREPLY=( $(compgen -f -- "${cur}") )
+}
+complete -F _hollyblood_completions hollyblood"#)
+    out
+}
+
+priv fn render_zsh_completions() -> str {
+    let out = r#"#compdef hollyblood
+
+_hollyblood() {
+  local -a commands
+  commands=(
+"#
+    for r in top_level_rows() {
+        let desc = escape_sq(r.summary)
+        out.push("    '${r.path}:${desc}'\n")
+    }
+    out.push(r#"  )
+  if (( CURRENT == 2 )); then
+    _describe -t commands 'hollyblood commands' commands
+    return
+  fi
+  case "${words[2]}" in
+    completions) _values 'shell' bash zsh fish; return ;;
+    schema|validate) _values 'spec kind' timeline timeline-v2 composition storyboard series ad-kit; return ;;
+  esac
+  _files
+}
+
+_hollyblood "$@""#)
+    out
+}
+
+priv fn render_fish_completions() -> str {
+    let out = "# fish completion for hollyblood\ncomplete -c hollyblood -f\n"
+    for r in top_level_rows() {
+        let desc = escape_sq(r.summary)
+        out.push("complete -c hollyblood -n '__fish_use_subcommand' -a '${r.path}' -d '${desc}'\n")
+    }
+    out.push("complete -c hollyblood -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish' -d 'Target shell'\n")
+    out.push("complete -c hollyblood -n '__fish_seen_subcommand_from schema validate' -a 'timeline timeline-v2 composition storyboard series ad-kit' -d 'Spec kind'\n")
+    for g in ["edit", "motion", "film", "gen", "hybrid", "graph", "series"] {
+        let subs = child_words_for(g)
+        if !subs.is_empty() {
+            out.push("complete -c hollyblood -n '__fish_seen_subcommand_from ${g}' -a '${subs}'\n")
+        }
+    }
+    out.push("complete -c hollyblood -s h -l help -d 'Show command usage JSON'")
+    out
+}
+
+/// Renders shell completions for `bash`, `zsh`, or `fish`.
+pub fn render_completions(shell: str) -> Result<str, str> {
+    match hollyblood.core.ascii_lower_trim(shell) {
+        "bash" => .Ok(render_bash_completions())
+        "zsh" => .Ok(render_zsh_completions())
+        "fish" => .Ok(render_fish_completions())
+        "" => .Err("missing shell argument (expected bash|zsh|fish)")
+        _ => .Err("unsupported shell '${shell}' (expected bash|zsh|fish)")
+    }
+}
+
+/// `hollyblood completions <bash|zsh|fish>`.
+pub fn cmd_completions(args: [str]) -> (u8, str) {
+    if args.is_empty() {
+        return err_json("missing_shell", "usage: hollyblood completions <bash|zsh|fish>")
+    }
+    match render_completions(args[0u64]) {
+        .Ok(script) => (0u8, script)
+        .Err(msg) => err_json("invalid_shell", msg)
+    }
+}

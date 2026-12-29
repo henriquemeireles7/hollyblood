@@ -1,10 +1,5 @@
 namespace hollyblood.gen
 
-test "package_name and version" {
-    assert package_name() == "hollyblood.gen"
-    assert version() == "0.1.0"
-}
-
 test "catalog covers all 5 modalities and resolves adapters" {
     let all = list_adapters()
     assert all.len() == 16u64

@@ -4,7 +4,7 @@
 namespace hollyblood.cli
 
 priv fn top_level_names() -> Vec<str> {
-    ["version", "doctor", "edit", "motion", "film", "gen", "hybrid", "graph", "series", "batch", "qa", "storyboard", "schema", "validate", "mcp"]
+    ["version", "doctor", "edit", "motion", "film", "gen", "hybrid", "graph", "series", "batch", "qa", "storyboard", "schema", "validate", "completions", "mcp"]
 }
 
 /// All rows for one top-level command (group row first), or empty when unknown.
@@ -17,7 +17,7 @@ pub fn table_rows_for(top: str) -> Vec<CmdSpec> {
         "hybrid" => hybrid_rows()
         "graph" => graph_rows()
         "series" => series_rows()
-        "version" | "doctor" | "batch" | "qa" | "storyboard" | "schema" | "validate" | "mcp" => [single_row(top)]
+        "version" | "doctor" | "batch" | "qa" | "storyboard" | "schema" | "validate" | "completions" | "mcp" => [single_row(top)]
         _ => []
     }
 }
@@ -66,6 +66,10 @@ priv fn single_row(name: str) -> CmdSpec {
             path: "validate", summary: "Check a spec file against its kind's schema and validator, without rendering", operands: "<kind>",
             flags: [fr("--spec", "Spec JSON file")],
             examples: ["validate timeline-v2 --spec timeline.json"],
+        }
+        "completions" => CmdSpec {
+            path: "completions", summary: "Print shell completion script for bash, zsh, or fish", operands: "<bash|zsh|fish>",
+            examples: ["completions bash", "completions zsh", "completions fish"],
         }
         _ => CmdSpec { path: "mcp", summary: "Serve the hollyblood tools over MCP (JSON-RPC on stdio)", examples: ["mcp"] }
     }

@@ -40,6 +40,9 @@ rm -rf "$TMP_OUT"
 | `$0` AI media dry-run | `hollyblood gen run --modality image --provider openai --model gpt-image-1 --prompt "..." --out /tmp/receipt.json` | Defaults to `--dry-run` (`spent_cents: 0`) |
 | `$0` Hybrid pipeline | `hollyblood hybrid plan --prompt "..." --film-template liquid_splash --title "..."` | Strictly rejects live spend |
 | Stdio MCP server | `hollyblood mcp` | Serves newline-delimited JSON-RPC on stdio |
+| Shell completions | `hollyblood completions bash\|zsh\|fish` | Prints completion script from live command table (`NO_COLOR=1` strips ANSI) |
+
+- **Integrations & Schemas:** [`docs/INTEGRATIONS.md`](../../docs/INTEGRATIONS.md) · [`schemas/doctor.schema.json`](../../schemas/doctor.schema.json) · [`schemas/composition.schema.json`](../../schemas/composition.schema.json)
 
 - **Stdout / stderr:** Every non-MCP command emits one valid JSON document on stdout (`hollyblood <cmd> --help` emits structured JSON usage).
 - **Exit codes:** `0` clean success, `1` validation/usage/runtime error, `2` completed media QA audit with findings.

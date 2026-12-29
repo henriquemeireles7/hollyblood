@@ -1,7 +1,0 @@
-public_packages = [
-    "hollyblood.core",
-    "hollyblood.edit",
-    "hollyblood.gen",
-    "hollyblood.motion",
-    "hollyblood.cli",
-]
