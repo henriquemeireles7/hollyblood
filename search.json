@@ -1,0 +1,154 @@
+[
+  {
+    "id": "page-home",
+    "title": "hollyblood Overview",
+    "kind": "Page",
+    "href": "./",
+    "snippet": "100% headless video editing, BYO-key AI media generation, and 3D motion graphics engine.",
+    "keywords": "hollyblood infra Apache-2.0 home overview"
+  },
+  {
+    "id": "page-playground",
+    "title": "hollyblood Interactive Playground",
+    "kind": "Playground",
+    "href": "playground/",
+    "snippet": "Zero-install browser playground to test hollyblood workflows live with zero network calls.",
+    "keywords": "playground interactive demo try browser live"
+  },
+  {
+    "id": "page-compare",
+    "title": "hollyblood vs Remotion & Raw FFmpeg",
+    "kind": "Page",
+    "href": "compare/",
+    "snippet": "100% headless Blood video composition, 3D motion & BYO-key AI media engine vs React/Chromium video rendering and raw CLI flags.",
+    "keywords": "compare vs alternatives tradeoffs Remotion Raw FFmpeg CLI"
+  },
+  {
+    "id": "page-features",
+    "title": "hollyblood Features",
+    "kind": "Page",
+    "href": "features/",
+    "snippet": "Deterministic Video & 4-Aspect Ad Kits · Zero-React 2D Motion & Cinema 3D · BYO-Key AI Media With $0 Dry-Run Guard · Closed-Loop Frame QA & Distributed Shards",
+    "keywords": "features capabilities layer"
+  },
+  {
+    "id": "page-use-cases",
+    "title": "hollyblood Use Cases",
+    "kind": "Page",
+    "href": "use-cases/",
+    "snippet": "Blood & Spine Builders · Open-Source Maintainers · Self-Hosted Engineering Fleets",
+    "keywords": "use cases audience workflows"
+  },
+  {
+    "id": "page-materials",
+    "title": "hollyblood Materials & Specs",
+    "kind": "Page",
+    "href": "materials/",
+    "snippet": "hollyblood Quickstart & Source README · Agent Context (/llms.txt & /llms-full.txt) · Honest Comparison & Trade-Offs",
+    "keywords": "materials specs llms architecture"
+  },
+  {
+    "id": "page-docs",
+    "title": "hollyblood Documentation & Quickstart",
+    "kind": "Page",
+    "href": "docs/",
+    "snippet": "Install, build, verify, and run hollyblood locally.",
+    "keywords": "docs quickstart install readme cli"
+  },
+  {
+    "id": "page-llms",
+    "title": "Agent Context (/llms.txt)",
+    "kind": "Page",
+    "href": "llms.txt",
+    "snippet": "Concise machine-readable index for AI coding agents consuming hollyblood.",
+    "keywords": "llms.txt ai agent skill context mcp"
+  },
+  {
+    "id": "cmd-0",
+    "title": "Quickstart Command",
+    "kind": "Command",
+    "href": "docs/#quickstart",
+    "snippet": "mkdir -p .cache | blood build hollyblood.cli.main --dev -o .cache/hollyblood-dev",
+    "keywords": "mkdir -p .cache\nblood build hollyblood.cli.main --dev -o .cache/hollyblood-dev\n\n# 1. Check FFmpeg/FFprobe readiness, motion templates, and AI adapters (JSON)\n.cache/hollyblood-dev doctor --json\n\n# 2. Validate the bundled quickstart composition spec (<10 ms, no rendering)\n.cache/hollyblood-dev validate composition --spec examples/quickstart/composition.json\n\n# 3. Render an offline 3D PNG frame & execute a $0 AI dry-run receipt\nTMP_OUT=\"$(mktemp -d)\"\n.cache/hollyblood-dev film still --template liquid_splash --width 640 --height 360 --fps 24 --duration-ms 1000 --at f12 --grade agx_punchy --out \"$TMP_OUT/hero.png\"\n.cache/hollyblood-dev gen run --modality image --provider openai --model gpt-image-1 --prompt \"Matte ceramic podium\" --out \"$TMP_OUT/receipt.json\"\nrm -rf \"$TMP_OUT\" cli shell command"
+  },
+  {
+    "id": "cmd-1",
+    "title": "Example Workflow 2",
+    "kind": "Command",
+    "href": "docs/#quickstart",
+    "snippet": ".cache/hollyblood-dev validate composition --spec examples/quickstart/composition.json",
+    "keywords": ".cache/hollyblood-dev validate composition --spec examples/quickstart/composition.json cli shell command"
+  },
+  {
+    "id": "cmd-2",
+    "title": "Example Workflow 3",
+    "kind": "Command",
+    "href": "docs/#quickstart",
+    "snippet": ".cache/hollyblood-dev gen run \\ |   --modality image --provider openai --model gpt-image-1 \\",
+    "keywords": ".cache/hollyblood-dev gen run \\\n  --modality image --provider openai --model gpt-image-1 \\\n  --prompt \"Matte ceramic monolith on slate podium\" --out /tmp/receipt.json cli shell command"
+  },
+  {
+    "id": "ex-0",
+    "title": "Deterministic Video & 4-Aspect Ad Kits",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Integer-ms TimelineSpec JSON, silence cutting, ASS word captions, BS.1770 -14 LUFS loudness, beat-grid ducking, and platform safe zones.",
+    "keywords": "Deterministic Video & 4-Aspect Ad Kits Integer-ms TimelineSpec JSON, silence cutting, ASS word captions, BS.1770 -14 LUFS loudness, beat-grid ducking, and platform safe zones."
+  },
+  {
+    "id": "ex-1",
+    "title": "Zero-React 2D Motion & Cinema 3D",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Frame-pure Composition/Sequence/spring motion, bloodui straight-alpha plates, and AgX filmic 3D scenes with zero Node/Remotion bloat.",
+    "keywords": "Zero-React 2D Motion & Cinema 3D Frame-pure Composition/Sequence/spring motion, bloodui straight-alpha plates, and AgX filmic 3D scenes with zero Node/Remotion bloat."
+  },
+  {
+    "id": "ex-2",
+    "title": "BYO-Key AI Media With $0 Dry-Run Guard",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Unified image, video, voice, and music adapters with mandatory --dry-run default, vault keys, and SQLite idempotency.",
+    "keywords": "BYO-Key AI Media With $0 Dry-Run Guard Unified image, video, voice, and music adapters with mandatory --dry-run default, vault keys, and SQLite idempotency."
+  },
+  {
+    "id": "ex-3",
+    "title": "Closed-Loop Frame QA & Distributed Shards",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Programmatic pixel/luminance QA and deterministic frame-range sharding across bloodserver Metal/Linux workers.",
+    "keywords": "Closed-Loop Frame QA & Distributed Shards Programmatic pixel/luminance QA and deterministic frame-range sharding across bloodserver Metal/Linux workers."
+  },
+  {
+    "id": "faq-0",
+    "title": "Is hollyblood free and open-source?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Yes. hollyblood is released under Apache-2.0 at github.com/henriquemeireles7/hollyblood with 100% of core functionality available for local and self-hosted use.",
+    "keywords": "Is hollyblood free and open-source? Yes. hollyblood is released under Apache-2.0 at github.com/henriquemeireles7/hollyblood with 100% of core functionality available for local and self-hosted use. faq help"
+  },
+  {
+    "id": "faq-1",
+    "title": "Does hollyblood collect telemetry or require an account?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "No. hollyblood ships with zero background telemetry and runs completely locally without sign-ups or cloud lock-in.",
+    "keywords": "Does hollyblood collect telemetry or require an account? No. hollyblood ships with zero background telemetry and runs completely locally without sign-ups or cloud lock-in. faq help"
+  },
+  {
+    "id": "faq-2",
+    "title": "What is the status of optional managed Cloud (hollyblood.getzeny.app)?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Self-hosting from GitHub is the primary supported path today. Optional managed hosting on hollyblood.getzeny.app is planned later for teams that want hands-off hosting while keeping the same open-source core.",
+    "keywords": "What is the status of optional managed Cloud (hollyblood.getzeny.app)? Self-hosting from GitHub is the primary supported path today. Optional managed hosting on hollyblood.getzeny.app is planned later for teams that want hands-off hosting while keeping the same open-source core. faq help"
+  },
+  {
+    "id": "faq-3",
+    "title": "How do AI coding agents learn hollyblood?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Point any agent at /llms.txt (concise index) or /llms-full.txt (full README + SKILL.md) on this site, or read skills/hollyblood/SKILL.md in the repository.",
+    "keywords": "How do AI coding agents learn hollyblood? Point any agent at /llms.txt (concise index) or /llms-full.txt (full README + SKILL.md) on this site, or read skills/hollyblood/SKILL.md in the repository. faq help"
+  }
+]

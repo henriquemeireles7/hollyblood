@@ -1,0 +1,38 @@
+# hollyblood
+
+> 100% headless video editing, BYO-key AI media generation, and 3D motion graphics engine.
+
+- Kind: infra (Layer 2)
+- License: Apache-2.0
+- Stage: core
+- Repository: https://github.com/henriquemeireles7/hollyblood
+- Website: https://henriquemeireles7.github.io/hollyblood/
+- Telemetry: none (local-first, fail-closed defaults)
+
+## Documentation & Machine-Readable Endpoints
+
+- [Full Agent Context (README + SKILL)](https://henriquemeireles7.github.io/hollyblood/llms-full.txt): Complete single-file context for coding agents.
+- [Docs & Quickstart](https://henriquemeireles7.github.io/hollyblood/docs/): Build commands, local verification, and FAQs.
+- [Interactive Playground](https://henriquemeireles7.github.io/hollyblood/playground/): Zero-install browser simulator.
+- [Honest Comparison](https://henriquemeireles7.github.io/hollyblood/compare/): Side-by-side matrix and explicit trade-offs.
+- [Search Index JSON](https://henriquemeireles7.github.io/hollyblood/search.json): Structured page, command, and FAQ index.
+- [Repository Agent Skill](https://github.com/henriquemeireles7/hollyblood/blob/main/skills/hollyblood/SKILL.md): Canonical read-only-first workflow.
+
+## Quickstart
+
+```sh
+mkdir -p .cache
+blood build hollyblood.cli.main --dev -o .cache/hollyblood-dev
+
+# 1. Check FFmpeg/FFprobe readiness, motion templates, and AI adapters (JSON)
+.cache/hollyblood-dev doctor --json
+
+# 2. Validate the bundled quickstart composition spec (<10 ms, no rendering)
+.cache/hollyblood-dev validate composition --spec examples/quickstart/composition.json
+
+# 3. Render an offline 3D PNG frame & execute a $0 AI dry-run receipt
+TMP_OUT="$(mktemp -d)"
+.cache/hollyblood-dev film still --template liquid_splash --width 640 --height 360 --fps 24 --duration-ms 1000 --at f12 --grade agx_punchy --out "$TMP_OUT/hero.png"
+.cache/hollyblood-dev gen run --modality image --provider openai --model gpt-image-1 --prompt "Matte ceramic podium" --out "$TMP_OUT/receipt.json"
+rm -rf "$TMP_OUT"
+```

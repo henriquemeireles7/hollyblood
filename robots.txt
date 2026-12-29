@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://henriquemeireles7.github.io/hollyblood/sitemap.xml
