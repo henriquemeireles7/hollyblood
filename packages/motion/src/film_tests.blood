@@ -1,0 +1,281 @@
+/// Comprehensive offline tests for Cinema 3D AgX tone mapping, `--set` FilmParams validation,
+/// Bloodshot backend probe, millisecond verify/QA gates, beat grids, manifests, and measure metrics.
+namespace hollyblood.motion
+
+test "agx tone mapping rolls off highlights smoothly and inverse solver round-trips sRGB hex" {
+    let mid = agx_tonemap_rgb(Rgb.new(0.18f32, 0.18f32, 0.18f32), 0.0f32, false)
+    let hi = agx_tonemap_rgb(Rgb.new(8.0f32, 4.0f32, 1.0f32), 0.0f32, false)
+    let extreme = agx_tonemap_rgb(Rgb.new(50.0f32, 50.0f32, 50.0f32), 0.0f32, false)
+    assert mid.r > 0.05f32 && mid.r < 0.6f32
+    assert (mid.r - mid.g).abs() < 0.005f32 && (mid.g - mid.b).abs() < 0.005f32
+    assert hi.r > mid.r && hi.r <= 1.0f32
+    assert extreme.r >= hi.r && extreme.r <= 1.0f32
+    assert std.f32.is_finite(extreme.r) && std.f32.is_finite(extreme.g) && std.f32.is_finite(extreme.b)
+
+    let punchy = agx_tonemap_rgb(Rgb.new(0.4f32, 0.12f32, 0.08f32), 0.0f32, true)
+    assert punchy.r > punchy.g && punchy.r <= 1.0f32
+
+    let solved_in_gamut = film_measure_solve_color("#4B8FB8", 0.0f32, false)
+    assert solved_in_gamut is .Ok(_)
+    if solved_in_gamut is .Ok(res) {
+        assert res.linear_r > 0.0f32 && res.linear_b > res.linear_r
+        assert res.roundtrip_max_err_u8 <= 2u8
+    }
+
+    let solved_celadon = film_measure_solve_color("#7FA694", 0.0f32, false)
+    assert solved_celadon is .Ok(_)
+    if solved_celadon is .Ok(res) {
+        assert res.linear_g > res.linear_r
+        assert res.roundtrip_max_err_u8 <= 2u8
+    }
+
+    // Near-peak-white neon cyan (#38BDF8) sits beyond AgX's path-to-white Rec.709 inset gamut;
+    // solver returns finite non-negative linear Rec.709 and honestly reports gamut roundtrip error.
+    let solved_sat = film_measure_solve_color("#38BDF8", 0.0f32, false)
+    assert solved_sat is .Ok(_)
+    if solved_sat is .Ok(res) {
+        assert res.linear_r >= 0.0f32 && res.linear_b > res.linear_g
+        assert std.f32.is_finite(res.linear_b)
+    }
+
+    let solved_warm = film_measure_solve_color("#C87544", 0.5f32, false)
+    assert solved_warm is .Ok(_)
+    if solved_warm is .Ok(res) {
+        assert res.roundtrip_max_err_u8 <= 2u8
+    }
+    assert film_measure_solve_color("not-a-hex", 0.0f32, false) is .Err(_)
+}
+
+test "film_param parsing validates allowlist, numeric bounds, and rejects injection payloads" {
+    let p1 = parse_film_param_kv("glaze=0.85")
+    assert p1 is .Ok(_)
+    let p2 = parse_film_param_kv("splash_height=1.4")
+    assert p2 is .Ok(_)
+    let p3 = parse_film_param_kv("droplet_count=24")
+    assert p3 is .Ok(_)
+    let p4 = parse_film_param_kv("accent_hex=#FF4D6D")
+    assert p4 is .Ok(_)
+    let p5 = parse_film_param_kv("grade=agx_punchy")
+    assert p5 is .Ok(_)
+
+    // Reject unknown keys, out-of-bounds, NaN/Inf, shell metachars, control bytes, path traversal
+    assert parse_film_param_kv("evil_key=1.0") is .Err(_)
+    assert parse_film_param_kv("glaze=1.5") is .Err(_)
+    assert parse_film_param_kv("splash_height=NaN") is .Err(_)
+    assert parse_film_param_kv("exposure=Infinity") is .Err(_)
+    assert parse_film_param_kv("droplet_count=999") is .Err(_)
+    assert parse_film_param_kv("accent_hex=#ZZZZZZ") is .Err(_)
+    assert parse_film_param_kv("glaze=0.5;rm -rf /") is .Err(_)
+    assert parse_film_param_kv("glaze=../etc/passwd") is .Err(_)
+    assert parse_film_param_kv("glaze=0.5\nfoo=1") is .Err(_)
+    assert parse_film_param_kv("no_equals_sign") is .Err(_)
+}
+
+test "cinema3d templates render distinct non-black frames for liquid_splash, openpbr_product, celadon, and copper_relay" {
+    let templates: [str; 4] = ["liquid_splash", "openpbr_product", "celadon", "copper_relay"]
+    let prev_buf: Option<FrameBuffer> = .None
+    for tmpl in templates {
+        let spec = FilmSpec {
+            template: tmpl.clone(),
+            width: 160u32,
+            height: 90u32,
+            fps: 24u32,
+            duration_ms: 1000u64,
+            grade: "agx",
+            params: [FilmParam { key: "glaze", value: "0.75" }],
+        }
+        let resolved = validate_film_spec(spec)
+        assert resolved is .Ok(_)
+        if resolved is .Ok(r) {
+            let fb0 = render_cinema3d_frame_resolved(spec, r, 0u64, 24u64)
+            let fb12 = render_cinema3d_frame_resolved(spec, r, 12u64, 24u64)
+            let (mean0, peak0, _) = film_buffer_luma_stats(fb0)
+            assert mean0 > 0.01 && peak0 > 0.12
+            let diff_t = film_measure_diff_buffers(fb0, fb12)
+            assert diff_t is .Ok(_)
+            if diff_t is .Ok(d) {
+                assert !d.identical
+                assert d.rmse_u8 > 0.5
+            }
+            if prev_buf is .Some(pb) {
+                let cross = film_measure_diff_buffers(pb, fb0)
+                if cross is .Ok(cd) {
+                    assert !cd.identical
+                }
+            }
+            prev_buf = .Some(fb0)
+        }
+    }
+}
+
+test "film_verify and film_qa pass on Cinema 3D specs and catch black, frozen, and flashing frames" {
+    provide { std.sys.Host } {
+        let spec = FilmSpec {
+            template: "liquid_splash",
+            width: 1280u32,
+            height: 720u32,
+            fps: 30u32,
+            duration_ms: 1500u64,
+            params: [
+                FilmParam { key: "splash_height", value: "1.25" },
+                FilmParam { key: "glaze", value: "0.8" },
+            ],
+        }
+        let vres = film_verify(spec)
+        assert vres is .Ok(_)
+        if vres is .Ok(v) {
+            assert v.passed
+            assert v.total_frames == 45u64
+            assert v.probe_mean_luma > 0.01
+            assert v.elapsed_ms < 2000u64
+        }
+        let qres = film_qa(spec, 4u32)
+        assert qres is .Ok(_)
+        if qres is .Ok(q) {
+            assert q.passed
+            assert q.black_frames == 0u64
+            assert q.photosensitivity_safe
+            assert q.contrast_ratio > 1.5
+        }
+
+        // Synthetic black-frame QA failure test
+        let black_a = FrameBuffer.new(64u32, 36u32, Rgba8.new(0u8, 0u8, 0u8, 255u8))
+        let black_b = FrameBuffer.new(64u32, 36u32, Rgba8.new(1u8, 1u8, 1u8, 255u8))
+        let qa_black = film_qa_buffers([black_a, black_b], 64u32, 36u32, 30u32, 1u64)
+        assert !qa_black.passed
+        assert qa_black.black_frames == 2u64
+
+        // Synthetic ITU-R BT.1702 photosensitivity alternating flash failure test
+        let d0 = FrameBuffer.new(64u32, 36u32, Rgba8.new(20u8, 20u8, 20u8, 255u8))
+        let w1 = FrameBuffer.new(64u32, 36u32, Rgba8.new(250u8, 250u8, 250u8, 255u8))
+        let d2 = FrameBuffer.new(64u32, 36u32, Rgba8.new(20u8, 20u8, 20u8, 255u8))
+        let w3 = FrameBuffer.new(64u32, 36u32, Rgba8.new(250u8, 250u8, 250u8, 255u8))
+        let d4 = FrameBuffer.new(64u32, 36u32, Rgba8.new(20u8, 20u8, 20u8, 255u8))
+        let qa_flash = film_qa_buffers([d0, w1, d2, w3, d4], 64u32, 36u32, 30u32, 1u64)
+        assert !qa_flash.passed
+        assert !qa_flash.photosensitivity_safe
+        assert qa_flash.flash_transitions >= 3u64
+    }
+}
+
+test "film_beats math, project manifest round-trip, and bloodshot backend probe work deterministically" {
+    provide { std.sys.Host } {
+        let spec = FilmSpec {
+            template: "openpbr_product",
+            width: 1920u32,
+            height: 1080u32,
+            fps: 30u32,
+            duration_ms: 2000u64,
+            bpm: 120.0,
+            beats_per_bar: 4u32,
+            grade: "agx",
+            params: [FilmParam { key: "metallic", value: "0.6" }],
+        }
+        let bres = film_beats(spec)
+        assert bres is .Ok(_)
+        if bres is .Ok(b) {
+            assert b.beat_count == 4u64
+            assert b.beats[0u64].time_ms == 0u64
+            assert b.beats[0u64].is_downbeat
+            assert b.beats[1u64].time_ms == 500u64
+            assert b.beats[1u64].frame_idx == 15u64
+            assert b.beats[2u64].time_ms == 1000u64
+            assert b.beats[2u64].accent_weight > 0.6
+        }
+
+        let probe = probe_bloodshot_backend()
+        assert !probe.selected_backend.is_empty()
+        assert !probe.diagnostic.is_empty()
+
+        let bs_argv = build_bloodshot_cli_args(true, "still", spec, "/tmp/out.png", "f12")
+        assert bs_argv.len() >= 12u64
+        assert bs_argv[0u64] == "balance" && bs_argv[1u64] == "bloodshot" && bs_argv[2u64] == "still"
+
+        let proj_init = film_project_init(spec, "")
+        assert proj_init is .Ok(_)
+        if proj_init is .Ok(pi) {
+            let encoded = std.json.encode(pi.manifest)
+            let checked = film_project_check(encoded, "validate", "memory")
+            assert checked is .Ok(_)
+            if checked is .Ok(pc) {
+                assert pc.valid
+                assert pc.total_frames == 60u64
+                assert pc.params_count == 1u64
+            }
+        }
+        assert film_project_check("{\"schema_version\":\"wrong\"}", "validate", "bad") is .Err(_)
+    }
+}
+
+test "c3d rgb24 and rgba sessions match single-frame render across multi-frame dirty-span resets" {
+    let templates: [str; 4] = ["liquid_splash", "openpbr_product", "celadon", "copper_relay"]
+    for tmpl in templates {
+        let spec = FilmSpec {
+            template: tmpl.clone(),
+            width: 160u32,
+            height: 90u32,
+            fps: 24u32,
+            duration_ms: 1000u64,
+            grade: "agx",
+            params: [FilmParam { key: "glaze", value: "0.75" }],
+        }
+        let .Ok(resolved) = validate_film_spec(spec) else { assert false; return }
+        let rgb_sess = c3d_rgb24_session_new(spec, resolved)
+        let rgba_sess = c3d_session_new(spec, resolved)
+        let frames: [u64; 5] = [0u64, 5u64, 12u64, 18u64, 23u64]
+        let fi: u64 = 0u64
+        while fi < frames.len {
+            let f = frames[fi]
+            c3d_rgb24_session_render_frame(mut rgb_sess, resolved, f, 24u64, fi > 0u64)
+            c3d_session_render_frame(mut rgba_sess, resolved, f, 24u64, fi > 0u64)
+            let ref_fb = render_cinema3d_frame_resolved(spec, resolved, f, 24u64)
+            let px_count = (spec.width * spec.height).to_u64()
+            assert rgb_sess.rgb24.len() == px_count * 3u64
+            assert rgba_sess.fb.rgba.len() == px_count * 4u64
+            let p: u64 = 0u64
+            while p < px_count {
+                let o3 = p * 3u64
+                let o4 = p * 4u64
+                assert rgb_sess.rgb24[o3] == ref_fb.rgba[o4]
+                assert rgb_sess.rgb24[o3 + 1u64] == ref_fb.rgba[o4 + 1u64]
+                assert rgb_sess.rgb24[o3 + 2u64] == ref_fb.rgba[o4 + 2u64]
+                assert rgba_sess.fb.rgba[o4] == ref_fb.rgba[o4]
+                assert rgba_sess.fb.rgba[o4 + 1u64] == ref_fb.rgba[o4 + 1u64]
+                assert rgba_sess.fb.rgba[o4 + 2u64] == ref_fb.rgba[o4 + 2u64]
+                assert rgba_sess.fb.rgba[o4 + 3u64] == 255u8
+                p += 1u64
+            }
+            fi += 1u64
+        }
+    }
+
+    // Verify epoch wraparound (> 64 consecutive frames) leaves zero ghost pixels.
+    let long_spec = FilmSpec {
+        template: "liquid_splash",
+        width: 160u32,
+        height: 90u32,
+        fps: 30u32,
+        duration_ms: 2500u64,
+        grade: "agx",
+        params: [FilmParam { key: "glaze", value: "0.75" }],
+    }
+    let .Ok(long_res) = validate_film_spec(long_spec) else { assert false; return }
+    let sess = c3d_rgb24_session_new(long_spec, long_res)
+    let total = film_total_frames(long_spec)
+    let f: u64 = 0u64
+    while f < total {
+        c3d_rgb24_session_render_frame(mut sess, long_res, f, total, f > 0u64)
+        if f == 0u64 || f == 63u64 || f == 64u64 || f == 65u64 || f == total - 1u64 {
+            let ref_fb = render_cinema3d_frame_resolved(long_spec, long_res, f, total)
+            let px_n = (long_spec.width * long_spec.height).to_u64()
+            let p: u64 = 0u64
+            while p < px_n {
+                assert sess.rgb24[p * 3u64] == ref_fb.rgba[p * 4u64]
+                assert sess.rgb24[p * 3u64 + 1u64] == ref_fb.rgba[p * 4u64 + 1u64]
+                assert sess.rgb24[p * 3u64 + 2u64] == ref_fb.rgba[p * 4u64 + 2u64]
+                p += 1u64
+            }
+        }
+        f += 1u64
+    }
+}

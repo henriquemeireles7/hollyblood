@@ -1,0 +1,19 @@
+namespace hollyblood.cli
+
+test "tracking CLI: reject mixed cut sources and overwrites, identify complete sentences" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-track-cli-")?
+        defer { let _ = try td.close() }
+        let path = std.path.join(td.path(), "sample.json")
+        let words = "[{\"text\":\"HOW?\",\"start_ms\":0,\"end_ms\":200,\"confidence\":1,\"is_filler\":false}]"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(words).view_of())?
+        let (ok, body) = run_cli(["edit","highlights","--transcript",path.clone()])
+        assert ok == 0u8 && body.contains("\"score\":60")
+        let (bad, _) = run_cli(["edit","highlights","--transcript",path.clone(),"--out",path.clone()])
+        assert bad != 0u8 && std.sys.Fs.read_text(path)? == words
+        let track = "{\"active\":[],\"cuts_ms\":[1000]}"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(track).view_of())?
+        let (mixed, why) = run_cli(["edit","reframe","--in","a.mp4","--out","b.mp4","--track",path.clone(),"--auto-cuts"])
+        assert mixed != 0u8 && why.contains("choose auto-cuts")
+    }
+}

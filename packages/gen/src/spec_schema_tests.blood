@@ -1,0 +1,38 @@
+namespace hollyblood.gen
+
+/// Mirrors the cli `storyboard_tests` fixtures (film bridge into an orbiting AI shot, a single clip).
+priv fn schema_storyboard_fixtures() -> Vec<StoryboardSpec> {
+    let film = StoryboardShotSpec { kind: "film", duration_ms: 750u64, keyframes: StartEndKeyframes { end: "bridge.png" } }
+    let ai = StoryboardShotSpec { kind: "ai", duration_ms: 1000u64, prompt: "turntable", camera: CameraMotionSpec { kind: "orbit", amount: 40.0 } }
+    let clip = StoryboardShotSpec { kind: "clip", duration_ms: 1000u64, media: "file.mp4" }
+    [
+        StoryboardSpec { shots: [film, ai], references: ReferenceSheet { product: "pack.png", seed: 39i64 } },
+        StoryboardSpec { shots: [clip] },
+    ]
+}
+
+priv fn decodes_storyboard(t: str) -> bool { (try std.json.decode<StoryboardSpec>(t)).is_ok() }
+
+test "storyboard schema: test fixtures validate and schema and decoder agree field by field" {
+    let schema = storyboard_json_schema()
+    for spec in schema_storyboard_fixtures() {
+        let raw = std.json.encode(spec)
+        assert hollyblood.core.check_spec_json(schema, raw).errors.is_empty()
+        assert check_storyboard_spec(raw).is_ok()
+    }
+    let parity = hollyblood.core.spec_schema_parity(schema, std.json.encode(schema_storyboard_fixtures()[0u64])) { t => decodes_storyboard(t) }
+    if !parity.failures.is_empty() { let _ = dbg(parity.failures.clone()) }
+    assert parity.failures.is_empty() && parity.cases > 50u64
+}
+
+test "storyboard check reports decoder and plan errors" {
+    let .Err(dec) = check_storyboard_spec(r#"{"shots": [{"kind": "ai"}]}"#) else { assert false; return }
+    assert dec.contains("duration_ms")
+    let .Err(plan) = check_storyboard_spec(r#"{"shots": [{"kind": "clip", "duration_ms": 1000, "media": "../leak.mp4"}]}"#) else { assert false; return }
+    assert !plan.is_empty()
+    let r = hollyblood.core.check_spec_json(storyboard_json_schema(), r#"{"shots": [{"kind": 3, "duration_ms": -1}], "references": {"seed": "7"}}"#)
+    assert r.errors.len() == 3u64
+    assert r.errors[0u64].pointer == "/shots/0/kind"
+    assert r.errors[1u64].pointer == "/shots/0/duration_ms"
+    assert r.errors[2u64].pointer == "/references/seed"
+}

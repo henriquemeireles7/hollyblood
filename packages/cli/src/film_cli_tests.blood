@@ -1,0 +1,110 @@
+/// End-to-end CLI tests for `hollyblood film` (`build|verify|beats|render|still|project|qa|measure`)
+/// including live 1080p `liquid_splash` PNG + short MP4 render verified via `bloodkit.visual` and `edit probe`.
+namespace hollyblood.cli
+
+test "cli film build, verify, beats, project, qa, and measure return valid JSON and reject bad --set params" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-cli-film-")?
+        defer { let _ = try td.close() }
+        let manifest_path = std.path.join(td.path(), "splash_project.json")
+
+        let (c_build, out_build) = run_cli([
+            "film", "build",
+            "--template", "liquid_splash",
+            "--width", "1280",
+            "--height", "720",
+            "--fps", "30",
+            "--duration-ms", "1500",
+            "--set", "glaze=0.72",
+            "--set", "splash_height=1.15",
+            "--out", manifest_path.clone(),
+        ])
+        assert c_build == 0u8
+        assert out_build.contains("\"ok\":true")
+        assert out_build.contains("\"params_applied\":2")
+        assert out_build.contains("\"grade\":\"agx\"")
+
+        let (c_val, out_val) = run_cli(["film", "project", "validate", "--file", manifest_path.clone()])
+        assert c_val == 0u8
+        assert out_val.contains("\"valid\":true")
+        assert out_val.contains("\"total_frames\":45")
+
+        let (c_ver, out_ver) = run_cli(["film", "verify", "--project", manifest_path.clone()])
+        assert c_ver == 0u8
+        assert out_ver.contains("\"passed\":true")
+
+        let (c_beats, out_beats) = run_cli(["film", "beats", "--bpm", "120", "--duration-ms", "2000", "--fps", "30"])
+        assert c_beats == 0u8
+        assert out_beats.contains("\"beat_count\":4")
+
+        let (c_qa, out_qa) = run_cli(["film", "qa", "--template", "openpbr_product", "--width", "1280", "--height", "720", "--samples", "4"])
+        assert c_qa == 0u8
+        assert out_qa.contains("\"passed\":true")
+        assert out_qa.contains("\"photosensitivity_safe\":true")
+
+        let (c_sc, out_sc) = run_cli(["film", "measure", "solve-color", "--hex", "#38BDF8"])
+        assert c_sc == 0u8
+        assert out_sc.contains("\"target_hex\":\"#38BDF8\"")
+
+        let (c_pr, out_pr) = run_cli(["film", "measure", "probe", "--template", "celadon", "--width", "160", "--height", "90", "--at", "f5"])
+        assert c_pr == 0u8
+        assert out_pr.contains("\"frame_idx\":5")
+
+        let (c_df, out_df) = run_cli(["film", "measure", "diff", "--template", "copper_relay", "--width", "160", "--height", "90", "--a", "f0", "--b", "f10"])
+        assert c_df == 0u8
+        assert out_df.contains("\"identical\":false")
+
+        // Injection / disallowed --set parameter must fail closed with exit 1
+        let (c_bad, out_bad) = run_cli(["film", "verify", "--set", "glaze=0.5;rm -rf /"])
+        assert c_bad == 1u8
+        assert out_bad.contains("\"ok\":false")
+    }
+}
+
+test "cli film renders live 1080p liquid_splash PNG and short 1080p MP4 verified with bloodkit.visual and edit probe" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-cli-film-1080p-")?
+        defer { let _ = try td.close() }
+
+        let still_png = std.path.join(td.path(), "splash_1080p.png")
+        let (c_still, out_still) = run_cli([
+            "film", "still",
+            "--template", "liquid_splash",
+            "--width", "1920",
+            "--height", "1080",
+            "--fps", "24",
+            "--duration-ms", "1000",
+            "--at", "500ms",
+            "--set", "glaze=0.65",
+            "--set", "splash_height=1.2",
+            "--out", still_png.clone(),
+        ])
+        assert c_still == 0u8
+        assert out_still.contains("\"width\":1920")
+        assert out_still.contains("\"height\":1080")
+        let info = bloodkit.visual.inspect_png_file(still_png)?
+        assert info.width == 1920u32
+        assert info.height == 1080u32
+
+        let clip_mp4 = std.path.join(td.path(), "splash_1080p.mp4")
+        let (c_ren, out_ren) = run_cli([
+            "film", "render",
+            "--template", "liquid_splash",
+            "--width", "1920",
+            "--height", "1080",
+            "--fps", "10",
+            "--duration-ms", "300",
+            "--set", "glaze=0.65",
+            "--set", "splash_height=1.2",
+            "--out", clip_mp4.clone(),
+        ])
+        assert c_ren == 0u8
+        assert out_ren.contains("\"frame_count\":3")
+
+        let (c_probe, out_probe) = run_cli(["edit", "probe", clip_mp4])
+        assert c_probe == 0u8
+        assert out_probe.contains("\"width\":1920")
+        assert out_probe.contains("\"height\":1080")
+        assert out_probe.contains("\"has_video\":true")
+    }
+}

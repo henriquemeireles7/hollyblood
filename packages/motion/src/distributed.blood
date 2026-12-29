@@ -1,0 +1,761 @@
+/// Deterministic frame-range split, `bloodserver` worker probe, range rendering,
+/// and FFmpeg concat stream-copy stitching for distributed GPU/CPU rendering.
+namespace hollyblood.motion
+
+pub const MAX_DISTRIBUTED_SHARDS: u64 = 64u64
+priv const BLOODSERVER_STATUS_TIMEOUT_MS: u64 = 5_000u64
+priv const SHARD_ENCODE_TIMEOUT_MS: u64 = 120_000u64
+priv const STITCH_TIMEOUT_MS: u64 = 120_000u64
+
+/// Execution mode for distributed frame-range rendering.
+@derive(Copy, Eq, Show)
+pub enum ShardExecMode {
+    PlanOnly
+    LocalDirect
+    LocalParallel
+    BloodserverBalance
+}
+
+/// Deterministic specification for a single contiguous `[start_frame, end_frame)` shard.
+@derive(std.Json, Eq, Show)
+pub struct RenderShardSpec {
+    pub shard_idx: u64 = 0u64
+    pub total_shards: u64 = 1u64
+    pub start_frame: u64 = 0u64
+    pub end_frame: u64 = 0u64
+    pub frame_count: u64 = 0u64
+    pub output_path: str = ""
+    pub hollyblood_args: Vec<str> = []
+    pub bloodserver_args: Vec<str> = []
+}
+
+/// Live or fallback summary of `bloodserver` fleet workers and artifact locality.
+@derive(std.Json, Eq, Show)
+pub struct BloodserverWorkerSummary {
+    pub available: bool = false
+    pub binary_path: str = ""
+    pub worker_count: u64 = 0u64
+    pub raw_status_json: str = ""
+    pub artifact_locality_note: str = ""
+}
+
+/// Complete deterministic shard plan, concat manifest, and worker snapshot.
+@derive(std.Json, Eq, Show)
+pub struct DistributedRenderPlan {
+    pub job_id: str = ""
+    pub pipeline: str = ""
+    pub template: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub fps: u32 = 0u32
+    pub total_frames: u64 = 0u64
+    pub shard_count: u64 = 0u64
+    pub output_path: str = ""
+    pub shard_dir: str = ""
+    pub artifact_locality: str = "local_shared"
+    pub concat_manifest: str = ""
+    pub shards: Vec<RenderShardSpec> = []
+    pub workers: BloodserverWorkerSummary = BloodserverWorkerSummary {}
+}
+
+/// Result of rendering a single `[start_frame, end_frame)` shard MP4.
+@derive(std.Json, Eq, Show)
+pub struct ShardRenderResult {
+    pub output_path: str = ""
+    pub start_frame: u64 = 0u64
+    pub end_frame: u64 = 0u64
+    pub frame_count: u64 = 0u64
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub fps: u32 = 0u32
+    pub bytes_written: u64 = 0u64
+    pub elapsed_ms: u64 = 0u64
+}
+
+/// Result of stream-copy stitching ordered shard MP4s into a final MP4.
+@derive(std.Json, Eq, Show)
+pub struct StitchShardsResult {
+    pub output_path: str = ""
+    pub shard_count: u64 = 0u64
+    pub bytes_written: u64 = 0u64
+    pub elapsed_ms: u64 = 0u64
+}
+
+/// End-to-end result of a distributed motion or Cinema 3D film render job.
+@derive(std.Json, Eq, Show)
+pub struct DistributedRenderResult {
+    pub ok: bool = true
+    pub mode: str = ""
+    pub plan: DistributedRenderPlan = DistributedRenderPlan {}
+    pub shard_results: Vec<ShardRenderResult> = []
+    pub stitched_output_path: str = ""
+    pub stitched_bytes: u64 = 0u64
+    pub total_elapsed_ms: u64 = 0u64
+    pub pool_workers: u64 = 0u64
+    pub pool_peak_concurrency: u64 = 0u64
+}
+
+@derive(std.Json)
+priv struct DistBloodserverNode {
+    id: str = ""
+    arch: str = ""
+    transport: str = "local"
+    cores: i64 = 0i64
+    up: bool = false
+    available: bool = false
+    active_jobs: i64 = 0i64
+    max_jobs: i64 = 0i64
+}
+
+pub fn parse_shard_exec_mode(raw: str) -> Result<ShardExecMode, str> {
+    let norm = hollyblood.core.ascii_lower_trim(raw)
+    match norm {
+        "plan_only" | "plan-only" | "plan" => .Ok(ShardExecMode.PlanOnly)
+        "local_direct" | "local-direct" | "local" => .Ok(ShardExecMode.LocalDirect)
+        "local_parallel" | "local-parallel" | "parallel" => .Ok(ShardExecMode.LocalParallel)
+        "bloodserver_balance" | "bloodserver-balance" | "bloodserver" | "balance" => {
+            .Ok(ShardExecMode.BloodserverBalance)
+        }
+        _ => .Err("unsupported shard exec mode: ${raw} (expected plan_only|local_direct|local_parallel|bloodserver_balance)")
+    }
+}
+
+pub fn shard_exec_mode_name(mode: ShardExecMode) -> str {
+    match mode {
+        ShardExecMode.PlanOnly => "plan_only"
+        ShardExecMode.LocalDirect => "local_direct"
+        ShardExecMode.LocalParallel => "local_parallel"
+        ShardExecMode.BloodserverBalance => "bloodserver_balance"
+    }
+}
+
+// ── Path Hygiene, Deterministic IDs, and Partition Helpers ───────────────────────────────────
+
+priv fn dist_has_single_quote(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == 39u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dist_validate_shard_path(path: str) -> Result<str, str> {
+    let safe = validate_safe_output_path(path)?
+    if dist_has_single_quote(safe) { return .Err("blocked single quote in shard/concat path") }
+    .Ok(safe)
+}
+
+priv fn dist_strip_trailing_slashes(path: str) -> str {
+    let bs: [u8] = path
+    let end = bs.len
+    while end > 1u64 && bs[end - 1u64] == '/' { end -= 1u64 }
+    path[0u64..end].clone()
+}
+
+priv fn dist_pad4(n: u64) -> str {
+    if n < 10u64 { return "000${n}" }
+    if n < 100u64 { return "00${n}" }
+    if n < 1000u64 { return "0${n}" }
+    "${n}"
+}
+
+priv fn dist_job_hash_hex(seed_str: str) -> str {
+    let bs: [u8] = seed_str
+    let digest = std.crypto.sha256(bs)
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let b = digest[i]
+        let hi = (b >> 4u8) & 15u8
+        let lo = b & 15u8
+        out.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
+        out.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn dist_validate_pipeline_and_template(pipeline: str, template: str) -> Result<(str, str), str> {
+    let pipe = hollyblood.core.ascii_lower_trim(pipeline)
+    let tmpl = hollyblood.core.ascii_lower_trim(template)
+    if pipe == "motion" {
+        let _ = parse_motion_template(tmpl)?
+        return .Ok((pipe, tmpl))
+    }
+    if pipe == "film" {
+        if !bs_is_valid_template(tmpl) { return .Err("unsupported film template for distributed plan: ${template}") }
+        return .Ok((pipe, tmpl))
+    }
+    .Err("unsupported distributed pipeline: ${pipeline} (expected motion|film)")
+}
+
+priv fn dist_validate_plan_bounds(
+    width: u32, height: u32, fps: u32, total_frames: u64, shard_count: u64,
+) -> Result<u64, str> {
+    if width < MIN_MOTION_WIDTH || width > MAX_MOTION_WIDTH {
+        return .Err("width must be in ${MIN_MOTION_WIDTH}..=${MAX_MOTION_WIDTH}")
+    }
+    if height < MIN_MOTION_HEIGHT || height > MAX_MOTION_HEIGHT {
+        return .Err("height must be in ${MIN_MOTION_HEIGHT}..=${MAX_MOTION_HEIGHT}")
+    }
+    if (width % 2u32) != 0u32 || (height % 2u32) != 0u32 {
+        return .Err("width and height must be even for YUV420 H.264 compatibility")
+    }
+    if fps < MIN_MOTION_FPS || fps > MAX_MOTION_FPS {
+        return .Err("fps must be in ${MIN_MOTION_FPS}..=${MAX_MOTION_FPS}")
+    }
+    if total_frames == 0u64 || total_frames > MAX_MOTION_TOTAL_FRAMES {
+        return .Err("total_frames (${total_frames}) must be in 1..=${MAX_MOTION_TOTAL_FRAMES}")
+    }
+    let pixels = width.to_u64() * height.to_u64() * total_frames
+    if pixels > MAX_MOTION_TOTAL_PIXELS {
+        return .Err("total pixel budget (${pixels}) exceeds DoS cap (${MAX_MOTION_TOTAL_PIXELS})")
+    }
+    if shard_count == 0u64 || shard_count > MAX_DISTRIBUTED_SHARDS {
+        return .Err("shard_count (${shard_count}) must be in 1..=${MAX_DISTRIBUTED_SHARDS}")
+    }
+    .Ok(if shard_count > total_frames { total_frames } else { shard_count })
+}
+
+priv fn dist_build_shard_args(
+    pipeline: str, template: str, width: u32, height: u32, fps: u32,
+    total_frames: u64, start_frame: u64, end_frame: u64, shard_out: str,
+) -> (Vec<str>, Vec<str>) {
+    let ms = (total_frames * 1000u64 + fps.to_u64() / 2u64) / fps.to_u64()
+    let hb: Vec<str> = [pipeline.clone()]
+    if pipeline == "film" { hb.push("shards") }
+    let rest: Vec<str> = ["render-range", "--template", template.clone(),
+        "--width", "${width}", "--height", "${height}", "--fps", "${fps}",
+        "--duration-ms", "${ms}", "--start", "${start_frame}",
+        "--end", "${end_frame}", "--out", shard_out.clone()]
+    for a in rest { hb.push(a.clone()) }
+    let bs: Vec<str> = Vec.with_capacity(hb.len() + 2u64)
+    bs.push("balance")
+    bs.push("hollyblood")
+    let i: u64 = 0u64
+    while i < hb.len() {
+        bs.push(hb[i].clone())
+        i += 1u64
+    }
+    (move hb, move bs)
+}
+
+/// Pure deterministic frame-range shard planner.
+/// Splits `0..total_frames` into exact contiguous non-overlapping `[start_frame, end_frame)` shards,
+/// distributing remainder frames 1 each to the earliest shards so sum(frame_count) == total_frames.
+pub fn plan_frame_shards(
+    pipeline: str, template: str, width: u32, height: u32, fps: u32,
+    total_frames: u64, shard_count: u64, out_mp4: str, shard_dir: str,
+) -> Result<DistributedRenderPlan, str> {
+    let (pipe, tmpl) = dist_validate_pipeline_and_template(pipeline, template)?
+    let eff_shards = dist_validate_plan_bounds(width, height, fps, total_frames, shard_count)?
+    let safe_out = dist_validate_shard_path(out_mp4)?
+    let safe_dir = dist_strip_trailing_slashes(dist_validate_shard_path(shard_dir)?)
+
+    let job_key = "${pipe}:${tmpl}:${width}x${height}@${fps}:${total_frames}:${eff_shards}:${safe_out}"
+    let job_id = "hb-${dist_job_hash_hex(job_key)}"
+    let base = total_frames / eff_shards
+    let rem = total_frames % eff_shards
+    let shards: Vec<RenderShardSpec> = Vec.with_capacity(eff_shards)
+    let manifest_buf = std.bytes.Bytes.with_capacity(eff_shards * 64u64)
+
+    let cursor: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < eff_shards {
+        let count = base + (if idx < rem { 1u64 } else { 0u64 })
+        let start_f = cursor
+        let end_f = cursor + count
+        cursor = end_f
+        let shard_out = "${safe_dir}/shard_${dist_pad4(idx)}.mp4"
+        let (hb_args, bs_args) = dist_build_shard_args(
+            pipe, tmpl, width, height, fps, total_frames, start_f, end_f, shard_out,
+        )
+        manifest_buf.push_str("file '")
+        manifest_buf.push_str(shard_out)
+        manifest_buf.push_str("'\n")
+        shards.push(RenderShardSpec {
+            shard_idx: idx, total_shards: eff_shards, start_frame: start_f, end_frame: end_f,
+            frame_count: count, output_path: shard_out,
+            hollyblood_args: move hb_args, bloodserver_args: move bs_args,
+        })
+        idx += 1u64
+    }
+
+    let workers = BloodserverWorkerSummary {
+        available: false, binary_path: "", worker_count: 0u64, raw_status_json: "",
+        artifact_locality_note: "local_shared: pure plan (call probe_bloodserver_workers() for live fleet snapshot)",
+    }
+    .Ok(DistributedRenderPlan {
+        job_id, pipeline: pipe, template: tmpl, width, height, fps, total_frames,
+        shard_count: eff_shards, output_path: safe_out, shard_dir: safe_dir,
+        artifact_locality: "local_shared",
+        concat_manifest: std.bytes.Bytes.into_str_lossy(move manifest_buf),
+        shards: move shards, workers,
+    })
+}
+
+// ── Live `bloodserver` Worker Probe ────────────────────────────────────────────────────────
+
+priv fn dist_parse_worker_nodes(raw_json: str) -> (u64, bool) {
+    let dec = try std.json.decode<Vec<DistBloodserverNode>>(raw_json)
+    let .Ok(nodes) = dec else { return (0u64, false) }
+    let up_count: u64 = 0u64
+    let has_remote = false
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let n = nodes[i]
+        if n.up {
+            up_count += 1u64
+            let tr = hollyblood.core.ascii_lower_trim(n.transport)
+            if !tr.is_empty() && tr != "local" { has_remote = true }
+        }
+        i += 1u64
+    }
+    (up_count, has_remote)
+}
+
+/// Discovers `bloodserver` and probes `bloodserver status --json` safely with a 5s timeout.
+/// Reports accurate artifact locality because `bloodserver.maybe_pull_cloud_artifact` currently
+/// pulls artifacts only for `blood build`, not `JobClass.Media`.
+pub fn probe_bloodserver_workers() -> BloodserverWorkerSummary needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bin = bs_find_bloodserver()
+    if bin.is_empty() {
+        return BloodserverWorkerSummary {
+            available: false, binary_path: "", worker_count: 0u64, raw_status_json: "",
+            artifact_locality_note: "local_shared: bloodserver binary not found; shards render and stitch locally",
+        }
+    }
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: [bin.clone()], allow_leading_dash_args: true, allow_path_traversal: false,
+        max_output_bytes: 65_536u64, timeout_ms: BLOODSERVER_STATUS_TIMEOUT_MS,
+    }
+    let args: [str; 2] = ["status", "--json"]
+    let res = bloodkit.proc.run_sandboxed(policy, bin, args)
+    let raw = res.stdout.trim().clone()
+    if !res.ok || raw.is_empty() {
+        return BloodserverWorkerSummary {
+            available: false, binary_path: bin, worker_count: 0u64, raw_status_json: raw,
+            artifact_locality_note: "local_shared: bloodserver status probe unavailable; fallback to local shard execution",
+        }
+    }
+    let (worker_count, has_remote) = dist_parse_worker_nodes(raw)
+    let note = if has_remote {
+        "remote_pull_required: bloodserver remote workers detected; maybe_pull_cloud_artifact pulls only blood build artifacts (not JobClass.Media) — enforce BLOOD_LOCAL=1 or shared filesystem before stitching"
+    } else {
+        "local_shared: bloodserver workers are local-only; shards remain locally accessible for ffmpeg concat stitching"
+    }
+    BloodserverWorkerSummary {
+        available: true, binary_path: bin, worker_count, raw_status_json: raw, artifact_locality_note: note,
+    }
+}
+
+// ── Deterministic Frame-Range MP4 Renderers ────────────────────────────────────────────────
+
+priv fn dist_encode_shard_rgb24(
+    ffmpeg_bin: str, raw_path: str, out_mp4_path: str, width: u32, height: u32, fps: u32,
+) -> Result<bool, str> needs { std.sys.Env, std.sys.Process } {
+    let fps_arg = "${fps}"
+    let args: [str; 30] = [
+        "-y", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "rgb24",
+        "-video_size", "${width}x${height}", "-framerate", fps_arg.clone(), "-i", raw_path.clone(),
+        "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        "-g", fps_arg, "-keyint_min", "1", "-sc_threshold", "0",
+        "-video_track_timescale", "90000", "-movflags", "+faststart", out_mp4_path.clone(),
+    ]
+    bs_run_proc_checked(ffmpeg_bin, args, SHARD_ENCODE_TIMEOUT_MS, "ffmpeg shard encode")
+}
+
+priv fn dist_stream_motion_range(
+    spec: MotionSceneSpec, tmpl: MotionTemplate, start_frame: u64, end_frame: u64, total_frames: u64, raw_path: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let fd_res = try std.sys.Fs.open(raw_path, .Append)
+    let .Ok(fd) = move fd_res else { return .Err("failed opening temp shard RGB24 stream: ${raw_path}") }
+    let rgb_buf = bs_alloc_zero_vec(spec.width.to_u64() * spec.height.to_u64() * 3u64)
+    let f = start_frame
+    while f < end_frame {
+        let fb = render_template_frame(spec, tmpl, f, total_frames)
+        pack_rgba_into_rgb24(fb.rgba.view_of(), mut rgb_buf)
+        let wr = try std.sys.Fs.write_all(fd, rgb_buf.view_of())
+        if wr is .Err(_) {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err("failed writing motion shard frame ${f}")
+        }
+        f += 1u64
+    }
+    let cl = try std.sys.Fs.close(move fd)
+    if cl is .Err(_) { return .Err("failed closing motion shard RGB24 stream") }
+    .Ok(true)
+}
+
+priv fn dist_stream_film_range(
+    spec: FilmSpec, resolved: ResolvedFilmParams, start_frame: u64, end_frame: u64, total_frames: u64, raw_path: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let fd_res = try std.sys.Fs.open(raw_path, .Append)
+    let .Ok(fd) = move fd_res else { return .Err("failed opening temp film shard RGB24 stream: ${raw_path}") }
+    let sess = c3d_rgb24_session_new(spec, resolved)
+    let f = start_frame
+    while f < end_frame {
+        c3d_rgb24_session_render_frame(mut sess, resolved, f, total_frames, f > start_frame)
+        let wr = try std.sys.Fs.write_all(fd, sess.rgb24.view_of())
+        if wr is .Err(_) {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err("failed writing film shard frame ${f}")
+        }
+        f += 1u64
+    }
+    let cl = try std.sys.Fs.close(move fd)
+    if cl is .Err(_) { return .Err("failed closing film shard RGB24 stream") }
+    .Ok(true)
+}
+
+priv fn dist_validate_frame_range(start_frame: u64, end_frame: u64, total_frames: u64) -> Result<u64, str> {
+    if start_frame >= end_frame {
+        return .Err("invalid frame range: start_frame (${start_frame}) must be < end_frame (${end_frame})")
+    }
+    if end_frame > total_frames {
+        return .Err("frame range end_frame (${end_frame}) exceeds total_frames (${total_frames})")
+    }
+    .Ok(end_frame - start_frame)
+}
+
+priv fn dist_verify_written_mp4(path: str, label: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let st_res = try std.sys.Fs.stat(path)
+    let .Ok(st) = st_res else { return .Err("${label} missing after encode: ${path}") }
+    if st.len == 0u64 { return .Err("${label} is empty: ${path}") }
+    .Ok(st.len)
+}
+
+priv fn dist_finalize_shard_mp4(
+    ffmpeg_bin: str, raw_path: str, safe_path: str, label: str,
+    start_frame: u64, end_frame: u64, frame_count: u64,
+    width: u32, height: u32, fps: u32, t0: u64,
+) -> Result<ShardRenderResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let _ = dist_encode_shard_rgb24(ffmpeg_bin, raw_path, safe_path, width, height, fps)?
+    let bytes_written = dist_verify_written_mp4(safe_path, label)?
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(ShardRenderResult {
+        output_path: safe_path.clone(), start_frame, end_frame, frame_count,
+        width, height, fps, bytes_written, elapsed_ms,
+    })
+}
+
+/// Renders ONLY `[start_frame, end_frame)` of `spec` using the full scene `total_frames` timeline
+/// so every frame `k` is bit-for-bit identical to a full render, encoded for stream-copy concat.
+pub fn render_motion_frame_range_mp4(
+    spec: MotionSceneSpec, start_frame: u64, end_frame: u64, out_mp4_path: str,
+) -> Result<ShardRenderResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let safe_path = dist_validate_shard_path(out_mp4_path)?
+    let _ = validate_motion_spec(spec)?
+    let tmpl = parse_motion_template(spec.template)?
+    let total_frames = motion_total_frames(spec)
+    let frame_count = dist_validate_frame_range(start_frame, end_frame, total_frames)?
+    let ffmpeg_bin = resolve_ffmpeg_bin()?
+    let _ = ensure_parent_dir(safe_path)?
+
+    let tmp_dir = "${temp_root_dir()}/hb-mshard-${t0}-${spec.seed}-${start_frame}-${end_frame}"
+    let mk = try std.sys.Fs.make_dir_all(tmp_dir)
+    if mk is .Err(_) { return .Err("failed creating temp shard dir: ${tmp_dir}") }
+    defer {
+        let _ = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let raw_path = "${tmp_dir}/shard.rgb24"
+    let _ = dist_stream_motion_range(spec, tmpl, start_frame, end_frame, total_frames, raw_path)?
+    dist_finalize_shard_mp4(
+        ffmpeg_bin, raw_path, safe_path, "motion shard MP4",
+        start_frame, end_frame, frame_count, spec.width, spec.height, spec.fps, t0,
+    )
+}
+
+/// Renders ONLY `[start_frame, end_frame)` of a Cinema 3D `FilmSpec` using the full `total_frames`
+/// timeline (`resolve_film_params` + `render_cinema3d_frame_resolved`), encoded for stream-copy concat.
+pub fn render_film_frame_range_mp4(
+    spec: FilmSpec, start_frame: u64, end_frame: u64, out_mp4_path: str,
+) -> Result<ShardRenderResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let safe_path = dist_validate_shard_path(out_mp4_path)?
+    let resolved = validate_film_spec(spec)?
+    let total_frames = film_total_frames(spec)
+    let frame_count = dist_validate_frame_range(start_frame, end_frame, total_frames)?
+    let ffmpeg_bin = resolve_ffmpeg_bin()?
+    let _ = ensure_parent_dir(safe_path)?
+
+    let tmp_dir = "${temp_root_dir()}/hb-fshard-${t0}-${spec.seed}-${start_frame}-${end_frame}"
+    let mk = try std.sys.Fs.make_dir_all(tmp_dir)
+    if mk is .Err(_) { return .Err("failed creating temp film shard dir: ${tmp_dir}") }
+    defer {
+        let _ = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let raw_path = "${tmp_dir}/shard.rgb24"
+    let _ = dist_stream_film_range(spec, resolved, start_frame, end_frame, total_frames, raw_path)?
+    dist_finalize_shard_mp4(
+        ffmpeg_bin, raw_path, safe_path, "film shard MP4",
+        start_frame, end_frame, frame_count, spec.width, spec.height, spec.fps, t0,
+    )
+}
+
+// ── Deterministic FFmpeg Concat Stream-Copy Stitcher ───────────────────────────────────────
+
+priv fn dist_build_verified_concat_list(shard_paths: [str], safe_out: str) -> Result<str, str> needs { std.sys.Fs } {
+    if shard_paths.len == 0u64 { return .Err("shard_paths must not be empty") }
+    if shard_paths.len > MAX_DISTRIBUTED_SHARDS {
+        return .Err("shard_paths count (${shard_paths.len}) exceeds max cap (${MAX_DISTRIBUTED_SHARDS})")
+    }
+    let buf = std.bytes.Bytes.with_capacity(shard_paths.len * 64u64)
+    let i: u64 = 0u64
+    while i < shard_paths.len {
+        let p = dist_validate_shard_path(shard_paths[i])?
+        if p == safe_out { return .Err("shard path must not match stitched output path: ${p}") }
+        let st_res = try std.sys.Fs.stat(p)
+        let .Ok(st) = st_res else { return .Err("shard ${i} missing: ${p}") }
+        if st.len == 0u64 { return .Err("shard ${i} is empty: ${p}") }
+        buf.push_str("file '")
+        buf.push_str(p)
+        buf.push_str("'\n")
+        i += 1u64
+    }
+    .Ok(std.bytes.Bytes.into_str_lossy(move buf))
+}
+
+/// Deterministically stitches ordered shard MP4s via FFmpeg concat demuxer (`-c copy -movflags +faststart`).
+pub fn stitch_shard_mp4s(
+    shard_paths: [str], out_mp4_path: str,
+) -> Result<StitchShardsResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let safe_out = dist_validate_shard_path(out_mp4_path)?
+    let list_text = dist_build_verified_concat_list(shard_paths, safe_out)?
+    let ffmpeg_bin = resolve_ffmpeg_bin()?
+    let _ = ensure_parent_dir(safe_out)?
+
+    // FFmpeg resolves relative paths against the manifest directory.
+    let relative = false
+    for p in shard_paths { if !p.starts_with("/") { relative = true } }
+    let root = if relative { "." } else { temp_root_dir() }
+    let list_path = "${root}/hb-stitch-${t0}-${shard_paths.len}.txt"
+    let wr = try std.sys.Fs.write_atomic(list_path, std.bytes.of_str(list_text))
+    if wr is .Err(_) { return .Err("failed writing concat manifest: ${list_path}") }
+
+    defer { let _ = try std.sys.Fs.remove(list_path) }
+    let args: [str; 14] = [
+        "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+        "-i", list_path.clone(), "-c", "copy", "-movflags", "+faststart", safe_out.clone(),
+    ]
+    let _ = bs_run_proc_checked(ffmpeg_bin, args, STITCH_TIMEOUT_MS, "ffmpeg concat stitch")?
+    let bytes_written = dist_verify_written_mp4(safe_out, "stitched MP4")?
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(StitchShardsResult {
+        output_path: safe_out, shard_count: shard_paths.len, bytes_written, elapsed_ms,
+    })
+}
+
+// ── End-to-End Distributed Orchestrators ───────────────────────────────────────────────────
+
+priv fn dist_build_child_env(force_local: bool) -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let filtered = bloodkit.proc.filter_env_pairs(vars.view_of())
+    let env_out: Vec<str> = Vec.with_capacity(filtered.len() + 1u64)
+    let ei: u64 = 0u64
+    while ei < filtered.len() {
+        let entry = filtered[ei]
+        if !(force_local && entry.starts_with("BLOOD_LOCAL=")) {
+            env_out.push(entry.clone())
+        }
+        ei += 1u64
+    }
+    if force_local { env_out.push("BLOOD_LOCAL=1") }
+    env_out
+}
+
+priv fn dist_run_bloodserver_shard(
+    bs_bin: str, shard: RenderShardSpec, width: u32, height: u32, fps: u32, force_local: bool,
+) -> Result<ShardRenderResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: [bs_bin.clone()], allow_leading_dash_args: true, allow_path_traversal: false,
+        max_output_bytes: 65_536u64, timeout_ms: SHARD_ENCODE_TIMEOUT_MS,
+    }
+    let argv = shard.bloodserver_args.view_of()
+    let _ = bloodkit.proc.validate_command(policy, bs_bin, argv)?
+    let cmd = std.sys.command(bs_bin.trim())
+    for a in argv { cmd.args.push(a.clone()) }
+    std.sys.timeout(mut cmd, SHARD_ENCODE_TIMEOUT_MS * 1_000_000u64)
+    cmd.env = .Some(dist_build_child_env(force_local))
+
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o
+        .Err(std.sys.IoError { path, .. }) => return .Err("failed spawning bloodserver shard ${shard.shard_idx}: ${path}")
+    }
+    let code = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 0i32 - number.to_i32()
+        .Unknown => -1i32
+    }
+    if code != 0i32 || out.timed_out {
+        return .Err("bloodserver balance shard ${shard.shard_idx} failed (exit ${code}): ${bs_first_line(out.stderr)}")
+    }
+    let st_res = try std.sys.Fs.stat(shard.output_path)
+    let .Ok(st) = st_res else {
+        return .Err("shard ${shard.shard_idx} missing locally after bloodserver offload (${shard.output_path}): bloodserver maybe_pull_cloud_artifact does not pull JobClass.Media artifacts; use BLOOD_LOCAL=1 or shared filesystem")
+    }
+    if st.len == 0u64 { return .Err("shard ${shard.shard_idx} is empty after bloodserver offload: ${shard.output_path}") }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(ShardRenderResult {
+        output_path: shard.output_path.clone(), start_frame: shard.start_frame, end_frame: shard.end_frame,
+        frame_count: shard.frame_count, width, height, fps, bytes_written: st.len, elapsed_ms,
+    })
+}
+
+priv fn dist_attach_live_workers(mut plan: DistributedRenderPlan, mode: ShardExecMode) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let workers = probe_bloodserver_workers()
+    let remote_flag = workers.artifact_locality_note.starts_with("remote_pull_required")
+    let allow_remote = std.sys.Env.var("HOLLYBLOOD_ALLOW_REMOTE_SHARD") is .Some(v) && v.trim() == "1"
+    plan.artifact_locality = match mode {
+        ShardExecMode.LocalDirect | ShardExecMode.LocalParallel => "local_shared"
+        ShardExecMode.PlanOnly => if remote_flag { "remote_pull_required" } else { "local_shared" }
+        ShardExecMode.BloodserverBalance => if remote_flag && allow_remote { "remote_pull_required" } else { "local_shared" }
+    }
+    plan.workers = move workers
+}
+
+priv fn dist_ensure_shard_dir(dir: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let mk = try std.sys.Fs.make_dir_all(dir)
+    if mk is .Err(_) { return .Err("failed creating shard directory: ${dir}") }
+    .Ok(true)
+}
+
+priv fn dist_exec_bloodserver_shards(
+    plan: DistributedRenderPlan, spec_json: str,
+) -> Result<Vec<ShardRenderResult>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let bs_bin = if !plan.workers.binary_path.is_empty() { plan.workers.binary_path.clone() } else { bs_find_bloodserver() }
+    if bs_bin.is_empty() { return .Err("bloodserver binary not found for bloodserver_balance execution") }
+    let _ = dist_ensure_shard_dir(plan.shard_dir)?
+    let force_local = plan.artifact_locality == "local_shared"
+    let now = std.sys.Clock.now()
+    let spec_path = "${plan.shard_dir}/shard_spec_${now}.json"
+    let wr = try std.sys.Fs.write_atomic(spec_path, std.bytes.of_str(spec_json))
+    if wr is .Err(_) { return .Err("failed writing shared shard spec") }
+    defer { let _ = try std.sys.Fs.remove(spec_path) }
+    let results: Vec<ShardRenderResult> = Vec.with_capacity(plan.shards.len())
+    let i: u64 = 0u64
+    while i < plan.shards.len() {
+        let shard = plan.shards[i].clone()
+        shard.bloodserver_args.push("--spec")
+        shard.bloodserver_args.push(spec_path.clone())
+        let r = dist_run_bloodserver_shard(bs_bin, shard, plan.width, plan.height, plan.fps, force_local)?
+        results.push(move r)
+        i += 1u64
+    }
+    .Ok(move results)
+}
+
+priv fn dist_exec_motion_local(
+    spec: MotionSceneSpec, plan: DistributedRenderPlan,
+) -> Result<Vec<ShardRenderResult>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let _ = dist_ensure_shard_dir(plan.shard_dir)?
+    let rs: Vec<ShardRenderResult> = Vec.with_capacity(plan.shards.len())
+    let i: u64 = 0u64
+    while i < plan.shards.len() {
+        let s = plan.shards[i]
+        rs.push(render_motion_frame_range_mp4(spec, s.start_frame, s.end_frame, s.output_path)?)
+        i += 1u64
+    }
+    .Ok(move rs)
+}
+
+priv fn dist_exec_film_local(
+    spec: FilmSpec, plan: DistributedRenderPlan,
+) -> Result<Vec<ShardRenderResult>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let _ = dist_ensure_shard_dir(plan.shard_dir)?
+    let rs: Vec<ShardRenderResult> = Vec.with_capacity(plan.shards.len())
+    let i: u64 = 0u64
+    while i < plan.shards.len() {
+        let s = plan.shards[i]
+        rs.push(render_film_frame_range_mp4(spec, s.start_frame, s.end_frame, s.output_path)?)
+        i += 1u64
+    }
+    .Ok(move rs)
+}
+
+priv fn dist_plan_only_result(move plan: DistributedRenderPlan, t0: u64) -> DistributedRenderResult needs { std.sys.Clock } {
+    let elapsed = (std.sys.Clock.now() - t0) / 1_000_000u64
+    DistributedRenderResult {
+        ok: true, mode: shard_exec_mode_name(ShardExecMode.PlanOnly), plan: move plan,
+        shard_results: [], stitched_output_path: "", stitched_bytes: 0u64, total_elapsed_ms: elapsed,
+    }
+}
+
+priv fn dist_stitch_and_finish(
+    mode: ShardExecMode, move plan: DistributedRenderPlan, move shard_results: Vec<ShardRenderResult>, t0: u64,
+) -> Result<DistributedRenderResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let paths: Vec<str> = Vec.with_capacity(shard_results.len())
+    let i: u64 = 0u64
+    while i < shard_results.len() {
+        paths.push(shard_results[i].output_path.clone())
+        i += 1u64
+    }
+    let stitch = stitch_shard_mp4s(paths.view_of(), plan.output_path)?
+    let total_elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(DistributedRenderResult {
+        ok: true, mode: shard_exec_mode_name(mode), plan: move plan,
+        shard_results: move shard_results, stitched_output_path: stitch.output_path,
+        stitched_bytes: stitch.bytes_written, total_elapsed_ms,
+    })
+}
+
+/// Orchestrates distributed frame-range rendering and stitching for a `MotionSceneSpec`.
+pub fn execute_distributed_motion_render(
+    spec: MotionSceneSpec, shard_count: u64, mode: ShardExecMode, out_mp4: str, shard_dir: str,
+) -> Result<DistributedRenderResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if mode == ShardExecMode.LocalParallel {
+        return execute_parallel_motion_render(spec, shard_count, out_mp4, shard_dir, ShardPoolOptions {})
+    }
+    let t0 = std.sys.Clock.now()
+    let plan = dist_plan_motion(spec, shard_count, out_mp4, shard_dir)?
+    dist_attach_live_workers(mut plan, mode)
+    if mode == ShardExecMode.PlanOnly { return .Ok(dist_plan_only_result(move plan, t0)) }
+    let shard_results = if mode == ShardExecMode.LocalDirect {
+        dist_exec_motion_local(spec, plan)?
+    } else {
+        dist_exec_bloodserver_shards(plan, std.json.encode(spec))?
+    }
+    dist_stitch_and_finish(mode, move plan, move shard_results, t0)
+}
+
+/// Orchestrates distributed frame-range rendering and stitching for a Cinema 3D `FilmSpec`.
+pub fn execute_distributed_film_render(
+    spec: FilmSpec, shard_count: u64, mode: ShardExecMode, out_mp4: str, shard_dir: str,
+) -> Result<DistributedRenderResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if mode == ShardExecMode.LocalParallel {
+        return execute_parallel_film_render(spec, shard_count, out_mp4, shard_dir, ShardPoolOptions {})
+    }
+    let t0 = std.sys.Clock.now()
+    let plan = dist_plan_film(spec, shard_count, out_mp4, shard_dir)?
+    dist_attach_live_workers(mut plan, mode)
+    if mode == ShardExecMode.PlanOnly { return .Ok(dist_plan_only_result(move plan, t0)) }
+    let shard_results = if mode == ShardExecMode.LocalDirect {
+        dist_exec_film_local(spec, plan)?
+    } else {
+        dist_exec_bloodserver_shards(plan, std.json.encode(spec))?
+    }
+    dist_stitch_and_finish(mode, move plan, move shard_results, t0)
+}
+
+priv fn dist_plan_motion(spec: MotionSceneSpec, shard_count: u64, out_mp4: str, shard_dir: str) -> Result<DistributedRenderPlan, str> {
+    let _ = validate_motion_spec(spec)?
+    plan_frame_shards(
+        "motion", spec.template, spec.width, spec.height, spec.fps,
+        motion_total_frames(spec), shard_count, out_mp4, shard_dir,
+    )
+}
+
+priv fn dist_plan_film(spec: FilmSpec, shard_count: u64, out_mp4: str, shard_dir: str) -> Result<DistributedRenderPlan, str> {
+    let _ = validate_film_spec(spec)?
+    plan_frame_shards(
+        "film", spec.template, spec.width, spec.height, spec.fps,
+        film_total_frames(spec), shard_count, out_mp4, shard_dir,
+    )
+}

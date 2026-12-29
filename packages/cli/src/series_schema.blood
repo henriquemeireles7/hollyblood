@@ -1,0 +1,60 @@
+/// Hand-written JSON Schema (draft 2020-12) for the `series` spec kind consumed by
+/// `series plan|render --spec`, plus a decode-and-plan check that renders nothing.
+/// Parity tests in `spec_schema_cli_tests.blood` prove schema and decoder agree.
+namespace hollyblood.cli
+
+priv const SERIES_SPEC_SCHEMA_DEF: str = r##""TransitionSeriesSpec": {"type": "object", "required": ["export"], "properties": {
+      "schema_version": {"type": "string"},
+      "id": {"type": "string"},
+      "title": {"type": "string"},
+      "width": {"$ref": "#/$defs/u32"},
+      "height": {"$ref": "#/$defs/u32"},
+      "fps": {"$ref": "#/$defs/u32"},
+      "scenes": {"type": "array", "items": {"$ref": "#/$defs/SeriesScene"}},
+      "layers": {"type": "array", "items": {"$ref": "#/$defs/MediaLayer"}},
+      "export": {"$ref": "#/$defs/ExportSpec"},
+      "work_dir": {"type": "string"},
+      "emit_progress_ndjson": {"type": "boolean"}
+    }}"##
+
+priv const SERIES_SCENE_SCHEMA_DEF: str = r##""SeriesScene": {"type": "object", "properties": {
+      "id": {"type": "string"},
+      "kind": {"type": "string"},
+      "source_path": {"type": "string"},
+      "source_start_ms": {"$ref": "#/$defs/u64"},
+      "duration_ms": {"$ref": "#/$defs/u64"},
+      "transition_in": {"$ref": "#/$defs/TransitionSpec"},
+      "mute": {"type": "boolean"}
+    }}"##
+
+priv const MEDIA_LAYER_SCHEMA_DEF: str = r##""MediaLayer": {"type": "object", "properties": {
+      "id": {"type": "string"},
+      "kind": {"type": "string"},
+      "source_path": {"type": "string"},
+      "start_ms": {"$ref": "#/$defs/u64"},
+      "duration_ms": {"$ref": "#/$defs/u64"},
+      "x": {"$ref": "#/$defs/i32"},
+      "y": {"$ref": "#/$defs/i32"},
+      "width": {"$ref": "#/$defs/u32"},
+      "height": {"$ref": "#/$defs/u32"},
+      "opacity": {"type": "number"},
+      "fit_mode": {"type": "string"},
+      "gain_db": {"type": "number"}
+    }}"##
+
+/// JSON Schema for a `TransitionSeriesSpec` (`series plan|render --spec`).
+pub fn series_json_schema() -> str {
+    let defs = [
+        SERIES_SPEC_SCHEMA_DEF, SERIES_SCENE_SCHEMA_DEF, MEDIA_LAYER_SCHEMA_DEF,
+        hollyblood.edit.TRANSITION_SPEC_SCHEMA_DEF, hollyblood.edit.EXPORT_SPEC_SCHEMA_DEF,
+    ]
+    hollyblood.core.spec_schema_doc("series", "hollyblood.series.v1 (series plan|render --spec)", "TransitionSeriesSpec", defs)
+}
+
+/// Decodes, validates and compiles a series to its v2 timeline as `series plan` does, without rendering.
+pub fn check_series_spec(raw: str) -> Result<bool, str> {
+    let spec = hollyblood.core.decode_spec<TransitionSeriesSpec>(raw)?
+    let paths = planned_series_scene_paths(spec)
+    let tl = compile_series_to_timeline(spec, paths.view_of())?
+    hollyblood.edit.validate_timeline_v2(tl)
+}

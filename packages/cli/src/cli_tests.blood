@@ -1,0 +1,176 @@
+/// End-to-end offline tests for the unified `hollyblood` JSON CLI across `edit`, `motion`, and `gen`.
+namespace hollyblood.cli
+
+test "cli version, doctor, motion templates, and gen catalog/estimate/dry-run return valid JSON with $0 spend" {
+    provide { std.sys.Host } {
+        let (c_ver, out_ver) = run_cli(["version"])
+        assert c_ver == 0u8
+        assert out_ver.contains("\"headless\":true")
+        assert out_ver.contains("\"hollyblood.edit\"")
+        assert out_ver.contains("\"hollyblood.motion\"")
+        assert out_ver.contains("\"hollyblood.gen\"")
+
+        let (c_doc, out_doc) = run_cli(["doctor"])
+        assert c_doc == 0u8
+        assert out_doc.contains("\"ffmpeg_ready\":true")
+        assert out_doc.contains("\"motion_templates\":4")
+        let (c_doc_json, out_doc_json) = run_cli(["doctor", "--json"])
+        assert c_doc_json == 0u8
+        assert out_doc_json == out_doc
+
+        let (c_tmpl, out_tmpl) = run_cli(["motion", "templates"])
+        assert c_tmpl == 0u8
+        assert out_tmpl.contains("product_reveal_3d")
+        assert out_tmpl.contains("anomalyco/bloodshot")
+
+        let (c_cat, out_cat) = run_cli(["gen", "catalog", "--modality", "image"])
+        assert c_cat == 0u8
+        assert out_cat.contains("gpt-image-1")
+
+        let (c_est, out_est) = run_cli(["gen", "estimate", "--modality", "video", "--provider", "google", "--model", "veo-3", "--prompt", "Studio orbit", "--duration-sec", "4"])
+        assert c_est == 0u8
+        assert out_est.contains("\"estimated_cents\":140")
+
+        let td = std.r#test.TempDir.with_prefix("hb-cli-gen-")?
+        defer { let _ = try td.close() }
+        let receipt_path = std.path.join(td.path(), "gen_receipt.json")
+        let otel_path = std.path.join(td.path(), "gen_otel.jsonl")
+        let (c_run, out_run) = run_cli([
+            "gen", "run",
+            "--modality", "image",
+            "--prompt", "Product hero monolith",
+            "--out", receipt_path.clone(),
+            "--otel", otel_path.clone(),
+        ])
+        assert c_run == 0u8
+        assert out_run.contains("\"mode\":\"dry_run\"")
+        assert out_run.contains("\"spent_cents\":0")
+        assert std.sys.Fs.read_text(receipt_path)?.contains("\"spent_cents\":0")
+        assert std.sys.Fs.read_text(otel_path)?.contains("hollyblood.gen")
+
+        // Attempting live spend without opt-in fails closed with exit 1 and $0 spend
+        let (c_blk, out_blk) = run_cli(["gen", "run", "--modality", "image", "--prompt", "Test", "--no-dry-run"])
+        assert c_blk == 1u8
+        assert out_blk.contains("\"mode\":\"blocked\"")
+        assert out_blk.contains("\"spent_cents\":0")
+    }
+}
+
+test "cli end-to-end offline motion PNG+MP4 render flows cleanly into edit probe, captions, and 9:16 Shorts export" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-cli-e2e-")?
+        defer { let _ = try td.close() }
+
+        // 1. Render a real 3D PNG frame via CLI and verify header with bloodkit.visual
+        let png_path = std.path.join(td.path(), "hero.png")
+        let (c_png, out_png) = run_cli([
+            "motion", "frame",
+            "--template", "product_reveal_3d",
+            "--title", "HOLLYBLOOD",
+            "--subtitle", "CLI E2E",
+            "--width", "320",
+            "--height", "180",
+            "--fps", "10",
+            "--duration-ms", "300",
+            "--frame", "1",
+            "--out", png_path.clone(),
+        ])
+        assert c_png == 0u8
+        assert out_png.contains("\"width\":320")
+        let png_info = bloodkit.visual.inspect_png_file(png_path)?
+        assert png_info.width == 320u32
+        assert png_info.height == 180u32
+
+        // 2. Render a real H.264 MP4 via CLI motion pipeline
+        let motion_mp4 = std.path.join(td.path(), "reveal.mp4")
+        let (c_mp4, out_mp4) = run_cli([
+            "motion", "render",
+            "--template", "animated_title",
+            "--title", "STUDIO",
+            "--width", "320",
+            "--height", "180",
+            "--fps", "10",
+            "--duration-ms", "400",
+            "--out", motion_mp4.clone(),
+        ])
+        assert c_mp4 == 0u8
+        assert out_mp4.contains("\"frame_count\":4")
+
+        // 3. Probe the motion-rendered MP4 using the edit CLI subcommand (cross-pipeline check)
+        let (c_probe, out_probe) = run_cli(["edit", "probe", motion_mp4.clone()])
+        assert c_probe == 0u8
+        assert out_probe.contains("\"width\":320")
+        assert out_probe.contains("\"height\":180")
+        assert out_probe.contains("\"has_video\":true")
+
+        // 4. Generate ASS captions from JSON words via CLI and export a 9:16 Short from the motion MP4
+        let words_json = std.path.join(td.path(), "words.json")
+        let words: Vec<hollyblood.edit.WordToken> = [
+            hollyblood.edit.WordToken { text: "Hollyblood", start_ms: 0u64, end_ms: 200u64, confidence: 0.99, is_filler: false },
+            hollyblood.edit.WordToken { text: "Live", start_ms: 200u64, end_ms: 400u64, confidence: 0.99, is_filler: false },
+        ]
+        std.sys.write_text(words_json, std.json.encode(words))?
+        let ass_path = std.path.join(td.path(), "short.ass")
+        let (c_cap, out_cap) = run_cli([
+            "edit", "captions",
+            "--words-json", words_json,
+            "--preset", "HormoziBold",
+            "--width", "1080",
+            "--height", "1920",
+            "--out", ass_path.clone(),
+        ])
+        assert c_cap == 0u8
+        assert out_cap.contains("\"word_count\":2")
+
+        let short_mp4 = std.path.join(td.path(), "short_9x16.mp4")
+        let (c_exp, out_exp) = run_cli([
+            "edit", "export",
+            "--in", motion_mp4,
+            "--out", short_mp4.clone(),
+            "--ratio", "9:16",
+            "--ass", ass_path,
+            "--no-loudnorm",
+            "--fps", "10",
+            "--crf", "28",
+            "--preset", "ultrafast",
+        ])
+        assert c_exp == 0u8
+        assert out_exp.contains("\"width\":1080")
+        assert out_exp.contains("\"height\":1920")
+        assert out_exp.contains("\"captions_burned\":true")
+
+        let frame_png = std.path.join(td.path(), "exported_frame.png")
+        let .Ok(exported_png) = hollyblood.edit.extract_frame_png_and_inspect(short_mp4, 100u64, frame_png) else {
+            assert false
+            return
+        }
+        assert exported_png.width == 1080u32
+        assert exported_png.height == 1920u32
+    }
+}
+
+test "security: CLI rejects path traversal, FFmpeg protocol injection, leading-dash outputs, and secret leaks in errors" {
+    provide { std.sys.Host } {
+        let (c1, _) = run_cli(["edit", "probe", "http://169.254.169.254/latest/meta-data"])
+        assert c1 == 1u8
+        let (c2, _) = run_cli(["motion", "frame", "--out", "-y", "--template", "animated_title"])
+        assert c2 == 1u8
+        let (c3, _) = run_cli(["motion", "render", "--out", "../escape.mp4", "--template", "animated_title"])
+        assert c3 == 1u8
+        let (c4, out4) = run_cli(["gen", "run", "--modality", "image", "--prompt", "ok", "--out", "../bad.json"])
+        assert c4 == 1u8
+        assert out4.contains("\"ok\":false")
+        let fake_tok = "sk${"-cli-leak-test-99999999"}"
+        let (c5, out5) = run_cli(["unknown_${fake_tok}"])
+        assert c5 == 1u8
+        assert !out5.contains(fake_tok)
+        assert out5.contains("[REDACTED]")
+    }
+}
+
+test "cli runtime deps v0.2.0 wired" {
+    let deps = cli_runtime_deps()
+    assert deps.len() == 3u64
+    assert hollyblood.gen.gen_runtime_deps().len() == 2u64
+    assert hollyblood.motion.motion_cache_backend() == "bloodkit.sqlite"
+}

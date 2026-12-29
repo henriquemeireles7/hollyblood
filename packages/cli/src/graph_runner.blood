@@ -1,0 +1,495 @@
+/// Content-addressed DAG execution engine for `hollyblood` supporting `plate`, `film`,
+/// `audio`, `motion`, `edit`, `$0` dry-run `gen`, and sandboxed loopback-only `comfyui`.
+namespace hollyblood.cli
+
+@derive(std.Json, Eq, Show)
+pub struct GraphNodeOutput {
+    pub node_id: str
+    pub kind: str
+    pub topo_index: u64
+    pub content_hash: str
+    pub cache_hit: bool
+    pub artifact_path: str
+    pub bytes: u64
+    pub elapsed_ms: u64
+    pub provenance_json: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GraphRunResult {
+    pub ok: bool = true
+    pub graph_id: str
+    pub cache_dir: str
+    pub cache_db_path: str
+    pub total_nodes: u64
+    pub cache_hits: u64
+    pub cache_misses: u64
+    pub ms_saved: u64
+    pub elapsed_ms: u64
+    pub node_outputs: Vec<GraphNodeOutput> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GraphGenParams {
+    pub modality: str = "image"
+    pub provider: str = ""
+    pub model: str = ""
+    pub prompt: str = ""
+    pub negative_prompt: str = ""
+    pub width: i64 = 1024i64
+    pub height: i64 = 1024i64
+    pub duration_sec: f64 = 5.0
+    pub count: i64 = 1i64
+    pub voice_id: str = ""
+    pub seed: i64 = 0i64
+    pub max_cost_cents: i64 = 500i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ComfyUiNodeParams {
+    pub base_url: str = "http://127.0.0.1:8188"
+    pub allow_loopback_comfyui: bool = false
+    pub workflow_json: str = "{}"
+    pub client_id: str = "hollyblood"
+    pub timeout_ms: i64 = 3000i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ComfyUiBridgeReceipt {
+    pub ok: bool = true
+    pub status: str = ""
+    pub armed: bool = false
+    pub endpoint: str = ""
+    pub http_status: u16 = 0u16
+    pub client_id: str = ""
+    pub workflow_json: str = ""
+    pub response_body: str = ""
+    pub note: str = ""
+}
+
+priv fn push_json_str_body(mut out: std.bytes.Bytes, s: str) {
+    if std.json.find_escape(s, 0u64) == s.len() {
+        out.push_str(s)
+        return
+    }
+    let encoded = std.json.encode(s)
+    let eb: [u8] = encoded
+    out.push_bytes(eb[1u64..eb.len - 1u64])
+}
+
+priv fn lookup_node_artifact(outputs: [GraphNodeOutput], node_id: str) -> Option<str> {
+    for o in outputs {
+        if o.node_id == node_id { return .Some(o.artifact_path.clone()) }
+    }
+    .None
+}
+
+/// Replaces `{{node:<id>}}` placeholders in `params_json` with JSON-escaped upstream artifact paths.
+pub fn substitute_node_refs(params_json: str, outputs: [GraphNodeOutput]) -> Result<str, str> {
+    let .Ok(first_pos) = try std.text.find_from(params_json, "{{node:", 0u64) else {
+        return .Ok(params_json.clone())
+    }
+    let bs: [u8] = params_json
+    let out = std.bytes.Bytes.with_capacity(bs.len + 64u64)
+    let span_start: u64 = 0u64
+    let pos = first_pos
+    while true {
+        if pos > span_start { out.push_bytes(bs[span_start..pos]) }
+        let id_start = pos + 7u64
+        let .Ok(close_pos) = try std.text.find_from(params_json, "}}", id_start) else {
+            return .Err("unclosed {{node:...}} placeholder in params_json")
+        }
+        let ref_id = params_json[id_start..close_pos].trim()
+        let .Some(art_path) = lookup_node_artifact(outputs, ref_id) else {
+            return .Err("unresolved upstream node reference '{{node:${ref_id}}}'")
+        }
+        push_json_str_body(mut out, art_path)
+        span_start = close_pos + 2u64
+        let .Ok(next_pos) = try std.text.find_from(params_json, "{{node:", span_start) else {
+            break
+        }
+        pos = next_pos
+    }
+    if span_start < bs.len { out.push_bytes(bs[span_start..bs.len]) }
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Validates that a ComfyUI bridge URL strictly targets loopback (`127.0.0.1` or `localhost`),
+/// rejecting arbitrary external, private, metadata, obfuscated, or CRLF-injected URLs.
+pub fn validate_comfyui_bridge_url(base_url: str) -> Result<str, str> {
+    let trimmed = base_url.trim()
+    if trimmed.is_empty() {
+        return .Err("comfyui base_url must not be empty")
+    }
+    let parsed = bloodkit.http.validate_client_url(trimmed, true)?
+    if parsed.host != "127.0.0.1" && parsed.host != "localhost" {
+        return .Err("SSRF blocked: comfyui bridge only permits 127.0.0.1 or localhost (got '${parsed.host}')")
+    }
+    .Ok("${parsed.scheme}://${parsed.host_header}")
+}
+
+priv fn exec_plate_node(
+    params_json: str,
+    artifact_path: str,
+    prov_comment: str,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let spec = match try std.json.decode<hollyblood.motion.PlateSpec>(params_json) {
+        .Ok(s) => s
+        .Err(_) => return .Err("invalid plate node params_json")
+    }
+    let _res = hollyblood.motion.render_plate_png(spec, artifact_path)?
+    let _emb = embed_png_provenance_text(artifact_path, prov_comment)?
+    .Ok(true)
+}
+
+priv fn exec_film_node(
+    params_json: str,
+    artifact_path: str,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let spec = match try std.json.decode<hollyblood.motion.FilmSpec>(params_json) {
+        .Ok(s) => s
+        .Err(_) => return .Err("invalid film node params_json")
+    }
+    let _res = hollyblood.motion.film_render(spec, artifact_path)?
+    .Ok(true)
+}
+
+priv fn exec_audio_node(
+    params_json: str,
+    artifact_path: str,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let spec = match try std.json.decode<hollyblood.edit.BeatAudioSpec>(params_json) {
+        .Ok(s) => s
+        .Err(_) => return .Err("invalid audio node params_json")
+    }
+    let _res = hollyblood.edit.synthesize_beat_audio(spec, artifact_path)?
+    .Ok(true)
+}
+
+priv fn exec_motion_node(
+    params_json: str,
+    artifact_path: str,
+    output_ext: str,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if params_json.contains("\"layers\"") {
+        let comp = hollyblood.motion.parse_composition_json(params_json)?
+        if output_ext == "png" {
+            let _r = hollyblood.motion.render_composition_frame_png(comp, 0u64, artifact_path)?
+        } else {
+            let _r = hollyblood.motion.render_composition_mp4(comp, artifact_path)?
+        }
+        return .Ok(true)
+    }
+    let spec = hollyblood.motion.parse_motion_spec_json(params_json)?
+    if output_ext == "png" {
+        let _r = hollyblood.motion.render_frame_png(spec, 0u64, artifact_path)?
+    } else {
+        let _r = hollyblood.motion.render_motion_mp4(spec, artifact_path)?
+    }
+    .Ok(true)
+}
+
+priv fn exec_edit_node(
+    params_json: str,
+    artifact_path: str,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let spec = hollyblood.edit.parse_timeline_json(params_json)?
+    spec.export.output_path = artifact_path.clone()
+    let _res = hollyblood.edit.render_timeline(spec)?
+    .Ok(true)
+}
+
+priv fn exec_gen_node(
+    params_json: str,
+    artifact_path: str,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    let p = match try std.json.decode<GraphGenParams>(params_json) {
+        .Ok(v) => v
+        .Err(_) => return .Err("invalid gen node params_json")
+    }
+    let modality = hollyblood.gen.parse_modality(p.modality)?
+    let req = hollyblood.gen.GenRequest {
+        modality: modality,
+        provider: p.provider,
+        model: p.model,
+        prompt: p.prompt,
+        negative_prompt: p.negative_prompt,
+        width: p.width,
+        height: p.height,
+        duration_sec: p.duration_sec,
+        count: p.count,
+        voice_id: p.voice_id,
+        seed: p.seed,
+        dry_run: true,
+        allow_live_spend: false,
+        max_cost_cents: p.max_cost_cents,
+        output_path: artifact_path.clone(),
+    }
+    let guard = hollyblood.gen.SpendGuardPolicy.default_safe()
+    let now_ms = graph_now_ms()
+    let res = hollyblood.gen.execute_generation(req, mut guard, "", now_ms)?
+    if !res.ok {
+        return .Err("gen node failed: ${res.error}")
+    }
+    if hollyblood.edit.fs_file_size(artifact_path) == 0u64 {
+        let encoded = std.json.encode(res)
+        if (try std.sys.Fs.write_atomic(artifact_path, std.bytes.of_str(encoded).view_of())) is .Err(_) {
+            return .Err("failed writing gen receipt: ${artifact_path}")
+        }
+    }
+    .Ok(true)
+}
+
+priv fn build_comfyui_prompt_body(client_id: str, workflow_json: str) -> str {
+    let wf = workflow_json.trim()
+    let safe_wf = if wf.is_empty() { "{}" } else { wf }
+    let out = std.bytes.Bytes.with_capacity(client_id.len() + safe_wf.len() + 32u64)
+    out.push_str("{\"client_id\":")
+    std.json.push_str(mut out, client_id)
+    out.push_str(",\"prompt\":")
+    out.push_str(safe_wf)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn write_comfyui_receipt(artifact_path: str, receipt: ComfyUiBridgeReceipt) -> Result<bool, str> needs { std.sys.Fs } {
+    let encoded = std.json.encode(receipt)
+    match try std.sys.Fs.write_atomic(artifact_path, std.bytes.of_str(encoded).view_of()) {
+        .Ok(_) => .Ok(true)
+        .Err(_) => .Err("failed writing comfyui receipt: ${artifact_path}")
+    }
+}
+
+priv fn exec_comfyui_node(
+    params_json: str,
+    artifact_path: str,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let p = match try std.json.decode<ComfyUiNodeParams>(params_json) {
+        .Ok(v) => v
+        .Err(_) => return .Err("invalid comfyui node params_json")
+    }
+    let clean_base = validate_comfyui_bridge_url(p.base_url)?
+    let endpoint = "${clean_base}/prompt"
+    if !p.allow_loopback_comfyui {
+        return write_comfyui_receipt(artifact_path, ComfyUiBridgeReceipt {
+            ok: true,
+            status: "dry_run_plan",
+            armed: false,
+            endpoint: endpoint,
+            client_id: p.client_id,
+            workflow_json: p.workflow_json,
+            note: "dry-run plan only; set allow_loopback_comfyui=true to dispatch to local ComfyUI",
+        })
+    }
+    let timeout = if p.timeout_ms <= 0i64 || p.timeout_ms > 30_000i64 { 3000i64 } else { p.timeout_ms }
+    let body = build_comfyui_prompt_body(p.client_id, p.workflow_json)
+    let opts = bloodkit.http.ClientOptions {
+        allow_loopback: true,
+        timeout_ms: timeout,
+        max_response_bytes: 1_048_576u64,
+        max_redirects: 0u64,
+        headers: [bloodkit.http.HttpHeader { name: "Content-Type", value: "application/json" }],
+    }
+    match bloodkit.http.http_request_safe("POST", endpoint, body, opts) {
+        .Ok(resp) => write_comfyui_receipt(artifact_path, ComfyUiBridgeReceipt {
+            ok: resp.status >= 200u16 && resp.status < 300u16,
+            status: "submitted",
+            armed: true,
+            endpoint: endpoint,
+            http_status: resp.status,
+            client_id: p.client_id,
+            workflow_json: p.workflow_json,
+            response_body: resp.body,
+            note: "dispatched to loopback ComfyUI bridge",
+        })
+        .Err(err_msg) => write_comfyui_receipt(artifact_path, ComfyUiBridgeReceipt {
+            ok: true,
+            status: "dry_run_unreachable",
+            armed: true,
+            endpoint: endpoint,
+            client_id: p.client_id,
+            workflow_json: p.workflow_json,
+            note: "local ComfyUI unreachable (${err_msg}); fell back to dry-run plan",
+        })
+    }
+}
+
+priv fn dispatch_graph_node(
+    node: hollyblood.core.CompiledNode,
+    resolved_params: str,
+    artifact_path: str,
+    prov_comment: str,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    match node.kind {
+        "plate" => exec_plate_node(resolved_params, artifact_path, prov_comment)
+        "film" => exec_film_node(resolved_params, artifact_path)
+        "audio" => exec_audio_node(resolved_params, artifact_path)
+        "motion" => exec_motion_node(resolved_params, artifact_path, node.output_ext)
+        "edit" => exec_edit_node(resolved_params, artifact_path)
+        "gen" => exec_gen_node(resolved_params, artifact_path)
+        "comfyui" => exec_comfyui_node(resolved_params, artifact_path)
+        _ => .Err("unsupported graph node kind: ${node.kind}")
+    }
+}
+
+priv fn ensure_cache_dirs(cache_dir: str) -> Result<(str, str), str> needs { std.sys.Fs } {
+    if !hollyblood.edit.is_safe_media_path(cache_dir) {
+        return .Err("unsafe cache_dir path: ${cache_dir}")
+    }
+    let artifacts_dir = std.path.join(cache_dir, "artifacts")
+    if (try std.sys.Fs.make_dir_all(artifacts_dir)) is .Err(_) {
+        return .Err("failed creating cache artifacts directory: ${artifacts_dir}")
+    }
+    let db_path = std.path.join(cache_dir, GRAPH_CACHE_DB_FILENAME)
+    .Ok((artifacts_dir, db_path))
+}
+
+priv fn filter_declared_dep_outputs(
+    depends_on: [str],
+    outputs: [GraphNodeOutput],
+) -> Vec<GraphNodeOutput> {
+    let allowed: Vec<GraphNodeOutput> = Vec.with_capacity(depends_on.len)
+    for dep_id in depends_on {
+        for o in outputs {
+            if o.node_id == dep_id {
+                allowed.push(o.clone())
+                break
+            }
+        }
+    }
+    allowed
+}
+
+priv fn build_cache_disabled_set(spec: hollyblood.core.RenderGraphSpec) -> Set<str> {
+    let disabled: Set<str> = Set.new()
+    for n in spec.nodes {
+        if !n.cache_enabled { disabled.insert(n.id.clone()) }
+    }
+    disabled
+}
+
+priv fn execute_or_fetch_node(
+    mut db: bsqlite.Database,
+    mut lookup_st: bsqlite.Statement,
+    spec: hollyblood.core.RenderGraphSpec,
+    cache_disabled: Set<str>,
+    node: hollyblood.core.CompiledNode,
+    artifacts_dir: str,
+    outputs: [GraphNodeOutput],
+    mut pending_hits: Vec<PendingCacheHit>,
+) -> Result<(GraphNodeOutput, u64), str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    let use_cache = !cache_disabled.contains(node.id)
+    if use_cache {
+        if cache_lookup_stmt_no_touch(mut db, mut lookup_st, node.content_hash) is .Some(hit) {
+            pending_hits.push(PendingCacheHit { node_hash: node.content_hash.clone(), hit_ms: graph_now_ms() })
+            let saved = provenance_exec_ms(hit.provenance_json)
+            let out = GraphNodeOutput {
+                node_id: node.id.clone(),
+                kind: node.kind.clone(),
+                topo_index: node.topo_index,
+                content_hash: node.content_hash.clone(),
+                cache_hit: true,
+                artifact_path: hit.artifact_path,
+                bytes: hit.bytes,
+                elapsed_ms: 0u64,
+                provenance_json: hit.provenance_json,
+            }
+            return .Ok((out, saved))
+        }
+    }
+    let dep_outputs = filter_declared_dep_outputs(node.depends_on.view_of(), outputs)
+    let resolved_params = substitute_node_refs(node.params_json, dep_outputs.view_of())?
+    let artifact_path = std.path.join(artifacts_dir, "${node.content_hash}.${node.output_ext}")
+    let prov_comment = build_provenance_comment(spec.id, node.id, node.content_hash)
+    let t0 = std.sys.Clock.now()
+    let _ok = dispatch_graph_node(node, resolved_params, artifact_path, prov_comment)?
+    let node_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    let file_bytes = hollyblood.edit.fs_file_size(artifact_path)
+    if file_bytes == 0u64 {
+        return .Err("node '${node.id}' produced missing or empty artifact: ${artifact_path}")
+    }
+    let prov_full = build_provenance_with_exec_ms(spec.id, node.id, node.content_hash, node_ms)
+    let _sc = write_provenance_sidecar(artifact_path, prov_full)?
+    if use_cache {
+        let now_ms = graph_now_ms()
+        let _put = cache_put(mut db, CacheEntry {
+            node_hash: node.content_hash.clone(),
+            node_id: node.id.clone(),
+            kind: node.kind.clone(),
+            artifact_path: artifact_path.clone(),
+            bytes: file_bytes,
+            provenance_json: prov_full.clone(),
+            created_ms: now_ms,
+            last_hit_ms: now_ms,
+        })?
+    }
+    let out = GraphNodeOutput {
+        node_id: node.id.clone(),
+        kind: node.kind.clone(),
+        topo_index: node.topo_index,
+        content_hash: node.content_hash.clone(),
+        cache_hit: false,
+        artifact_path: artifact_path,
+        bytes: file_bytes,
+        elapsed_ms: node_ms,
+        provenance_json: prov_full,
+    }
+    .Ok((out, 0u64))
+}
+
+/// Compiles and executes a `RenderGraphSpec` in topological order with content-addressed SQLite caching.
+pub fn run_render_graph(
+    spec: hollyblood.core.RenderGraphSpec,
+    cache_dir: str,
+) -> Result<GraphRunResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    let t0 = std.sys.Clock.now()
+    let compiled = hollyblood.core.compile_render_graph(spec)?
+    let (artifacts_dir, db_path) = ensure_cache_dirs(cache_dir)?
+    let db = open_graph_cache(db_path)?
+    defer close_graph_cache(move db)
+    let lookup_st = match move try db.prepare(DAG_CACHE_SELECT_SQL) {
+        .Ok(s) => move s
+        .Err(_) => return .Err("failed preparing dag_cache lookup")
+    }
+    let cache_disabled = build_cache_disabled_set(spec)
+    let outputs: Vec<GraphNodeOutput> = Vec.with_capacity(compiled.len())
+    let pending_hits: Vec<PendingCacheHit> = []
+    let cache_hits: u64 = 0u64
+    let cache_misses: u64 = 0u64
+    let ms_saved: u64 = 0u64
+    let loop_err = ""
+
+    let i: u64 = 0u64
+    while i < compiled.len() {
+        let (node_out, saved) = match execute_or_fetch_node(
+            mut db, mut lookup_st, spec, cache_disabled, compiled[i], artifacts_dir, outputs.view_of(), mut pending_hits,
+        ) {
+            .Ok(pair) => pair
+            .Err(e) => { loop_err = e; break }
+        }
+        if node_out.cache_hit {
+            cache_hits += 1u64
+            ms_saved += saved
+        } else {
+            cache_misses += 1u64
+        }
+        outputs.push(node_out)
+        i += 1u64
+    }
+    bloodkit.sqlite.finish_statement_quiet(move lookup_st, mut db)
+    touch_cache_hits_batch(mut db, pending_hits.view_of())
+    if !loop_err.is_empty() { return .Err(loop_err) }
+    let total_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(GraphRunResult {
+        ok: true,
+        graph_id: spec.id.clone(),
+        cache_dir: cache_dir.clone(),
+        cache_db_path: db_path,
+        total_nodes: compiled.len(),
+        cache_hits: cache_hits,
+        cache_misses: cache_misses,
+        ms_saved: ms_saved,
+        elapsed_ms: total_ms,
+        node_outputs: outputs,
+    })
+}

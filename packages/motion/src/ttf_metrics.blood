@@ -1,0 +1,292 @@
+/// Clean-room sfnt (TrueType / CFF OpenType / first face of a TTC) glyph-metric reader: `head`,
+/// `hhea`, `hmtx`, `cmap` (formats 4 and 12) and `name`, used for exact text-width auto-fit.
+/// Every read is bounds-checked and returns 0 past the end, so hostile font bytes never trap.
+namespace hollyblood.motion
+
+pub const MAX_TTF_BYTES: u64 = 33_554_432u64
+priv const TTF_LATIN_CACHE: u64 = 256u64
+
+pub struct TtfMetrics {
+    pub family: str
+    pub units_per_em: u32
+    pub ascender: i32
+    pub descender: i32
+    pub line_gap: i32
+    pub num_hmetrics: u32
+    pub cmap_format: u32
+    pub data: Vec<u8>
+    pub hmtx_off: u64
+    pub hmtx_len: u64
+    pub cmap_off: u64
+    pub latin_adv: Vec<u32>
+}
+
+@inline
+priv fn ttf_u8(d: [u8], at: u64) -> u32 {
+    if at < d.len { d[at].to_u32() } else { 0u32 }
+}
+
+@inline
+priv fn ttf_u16(d: [u8], at: u64) -> u32 {
+    (ttf_u8(d, at) << 8u32) | ttf_u8(d, at + 1u64)
+}
+
+@inline
+priv fn ttf_u32(d: [u8], at: u64) -> u32 {
+    (ttf_u16(d, at) << 16u32) | ttf_u16(d, at + 2u64)
+}
+
+@inline
+priv fn ttf_i16(d: [u8], at: u64) -> i32 {
+    let v = ttf_u16(d, at)
+    if v >= 32768u32 { v.to_i32() - 65536i32 } else { v.to_i32() }
+}
+
+/// Byte offset of the sfnt offset table (handles `ttcf` collections by taking face 0).
+priv fn ttf_face_offset(d: [u8]) -> Result<u64, str> {
+    if d.len < 12u64 { return .Err("font file too short for an sfnt header") }
+    let tag = ttf_u32(d, 0u64)
+    if tag == 0x74746366u32 {
+        if ttf_u32(d, 8u64) == 0u32 { return .Err("TTC collection has no faces") }
+        return .Ok(ttf_u32(d, 12u64).to_u64())
+    }
+    if tag == 0x00010000u32 || tag == 0x4F54544Fu32 || tag == 0x74727565u32 { return .Ok(0u64) }
+    .Err("not a TrueType/OpenType font (bad sfnt version)")
+}
+
+/// Finds table `tag` in the face directory; returns `(offset, length)` or `(0, 0)` when absent.
+priv fn ttf_find_table(d: [u8], face: u64, tag: u32) -> (u64, u64) {
+    let n = ttf_u16(d, face + 4u64).to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let rec = face + 12u64 + i * 16u64
+        if rec + 16u64 > d.len { return (0u64, 0u64) }
+        if ttf_u32(d, rec) == tag {
+            let off = ttf_u32(d, rec + 8u64).to_u64()
+            let len = ttf_u32(d, rec + 12u64).to_u64()
+            if off + len > d.len { return (0u64, 0u64) }
+            return (off, len)
+        }
+        i += 1u64
+    }
+    (0u64, 0u64)
+}
+
+/// Picks the best Unicode cmap subtable: (3,10)/(0,4+) format 12 first, then (3,1)/(0,x) format 4.
+priv fn ttf_pick_cmap(d: [u8], cmap: u64) -> (u64, u32) {
+    let n = ttf_u16(d, cmap + 2u64).to_u64()
+    let best_off: u64 = 0u64
+    let best_fmt: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let rec = cmap + 4u64 + i * 8u64
+        let plat = ttf_u16(d, rec)
+        let enc = ttf_u16(d, rec + 2u64)
+        let sub = cmap + ttf_u32(d, rec + 4u64).to_u64()
+        let fmt = ttf_u16(d, sub)
+        let unicode = plat == 0u32 || (plat == 3u32 && (enc == 1u32 || enc == 10u32))
+        if unicode && sub < d.len {
+            if fmt == 12u32 { return (sub, 12u32) }
+            if fmt == 4u32 && best_fmt == 0u32 {
+                best_off = sub
+                best_fmt = 4u32
+            }
+        }
+        i += 1u64
+    }
+    (best_off, best_fmt)
+}
+
+priv fn ttf_cmap4_lookup(d: [u8], sub: u64, cp: u32) -> u32 {
+    if cp > 0xFFFFu32 { return 0u32 }
+    let seg_count = ttf_u16(d, sub + 6u64).to_u64() / 2u64
+    let ends = sub + 14u64
+    let starts = ends + seg_count * 2u64 + 2u64
+    let deltas = starts + seg_count * 2u64
+    let ranges = deltas + seg_count * 2u64
+    // Binary search for the first segment whose endCode >= cp.
+    let lo: u64 = 0u64
+    let hi: u64 = seg_count
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if ttf_u16(d, ends + mid * 2u64) < cp { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo >= seg_count { return 0u32 }
+    let start = ttf_u16(d, starts + lo * 2u64)
+    if start > cp { return 0u32 }
+    let delta = ttf_u16(d, deltas + lo * 2u64)
+    let ro_at = ranges + lo * 2u64
+    let ro = ttf_u16(d, ro_at)
+    if ro == 0u32 { return (cp + delta) & 0xFFFFu32 }
+    let g = ttf_u16(d, ro_at + ro.to_u64() + (cp - start).to_u64() * 2u64)
+    if g == 0u32 { 0u32 } else { (g + delta) & 0xFFFFu32 }
+}
+
+priv fn ttf_cmap12_lookup(d: [u8], sub: u64, cp: u32) -> u32 {
+    let groups = ttf_u32(d, sub + 12u64).to_u64()
+    let lo: u64 = 0u64
+    let hi: u64 = groups
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let g = sub + 16u64 + mid * 12u64
+        let s = ttf_u32(d, g)
+        let e = ttf_u32(d, g + 4u64)
+        if cp < s { hi = mid } else if cp > e { lo = mid + 1u64 } else {
+            return ttf_u32(d, g + 8u64) + (cp - s)
+        }
+    }
+    0u32
+}
+
+priv fn ttf_glyph_for(d: [u8], sub: u64, fmt: u32, cp: u32) -> u32 {
+    if fmt == 12u32 { ttf_cmap12_lookup(d, sub, cp) } else if fmt == 4u32 { ttf_cmap4_lookup(d, sub, cp) } else { 0u32 }
+}
+
+priv fn ttf_advance_for_glyph(d: [u8], hmtx: u64, hmtx_len: u64, num_h: u32, gid: u32) -> u32 {
+    if num_h == 0u32 { return 0u32 }
+    let idx = if gid < num_h { gid } else { num_h - 1u32 }
+    let at = idx.to_u64() * 4u64
+    if at + 2u64 > hmtx_len { return 0u32 }
+    ttf_u16(d, hmtx + at)
+}
+
+/// Keeps only bytes that are safe inside an SVG/CSS `font-family` attribute.
+priv fn ttf_safe_family(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let bs: [u8] = raw
+    for b in bs {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == ' ' || b == '-' || b == '_'
+        if ok && out.len() < 96u64 { out.push_byte(b) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out).trim()
+}
+
+priv fn ttf_decode_family(d: [u8], off: u64, len: u64, plat: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let j: u64 = 0u64
+    if plat == 1u32 {
+        while j < len { out.push_byte(d[off + j]); j += 1u64 }
+    } else {
+        while j + 1u64 < len {
+            let hi = d[off + j]
+            if hi == 0u8 { out.push_byte(d[off + j + 1u64]) }
+            j += 2u64
+        }
+    }
+    ttf_safe_family(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Reads the font family from `name` (prefers ID 16 typographic family, then ID 1).
+priv fn ttf_family_name(d: [u8], name: u64, name_len: u64) -> str {
+    if name_len < 6u64 { return "" }
+    let count = ttf_u16(d, name + 2u64).to_u64()
+    let strings = name + ttf_u16(d, name + 4u64).to_u64()
+    let best = ""
+    let best_rank: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        let rec = name + 6u64 + i * 12u64
+        if rec + 12u64 > name + name_len { break }
+        let plat = ttf_u16(d, rec)
+        let nid = ttf_u16(d, rec + 6u64)
+        let len = ttf_u16(d, rec + 8u64).to_u64()
+        let off = strings + ttf_u16(d, rec + 10u64).to_u64()
+        let rank = (if nid == 16u32 { 4u32 } else if nid == 1u32 { 2u32 } else { 0u32 }) + (if plat == 3u32 { 1u32 } else { 0u32 })
+        if rank >= 2u32 && rank > best_rank && (plat == 3u32 || plat == 1u32 || plat == 0u32) && off + len <= name + name_len {
+            let fam = ttf_decode_family(d, off, len, plat)
+            if !fam.is_empty() {
+                best = fam
+                best_rank = rank
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Parses glyph metrics from raw sfnt bytes (TTF, CFF-flavoured OTF, or face 0 of a TTC).
+pub fn parse_ttf_metrics(move bytes: Vec<u8>) -> Result<TtfMetrics, str> {
+    if bytes.len() > MAX_TTF_BYTES { return .Err("font file exceeds ${MAX_TTF_BYTES} bytes") }
+    let d = bytes.view_of()
+    let face = ttf_face_offset(d)?
+    let (head, head_len) = ttf_find_table(d, face, 0x68656164u32)
+    let (hhea, hhea_len) = ttf_find_table(d, face, 0x68686561u32)
+    let (hmtx, hmtx_len) = ttf_find_table(d, face, 0x686D7478u32)
+    let (cmap, cmap_len) = ttf_find_table(d, face, 0x636D6170u32)
+    let (name, name_len) = ttf_find_table(d, face, 0x6E616D65u32)
+    if head_len < 54u64 { return .Err("font is missing a valid head table") }
+    if hhea_len < 36u64 { return .Err("font is missing a valid hhea table") }
+    if hmtx_len < 4u64 { return .Err("font is missing a valid hmtx table") }
+    if cmap_len < 4u64 { return .Err("font is missing a cmap table") }
+    let upem = ttf_u16(d, head + 18u64)
+    if upem < 16u32 || upem > 16384u32 { return .Err("font unitsPerEm ${upem} is out of range") }
+    let num_h = ttf_u16(d, hhea + 34u64)
+    if num_h == 0u32 || num_h.to_u64() * 4u64 > hmtx_len { return .Err("font hhea.numberOfHMetrics does not fit hmtx") }
+    let (sub, fmt) = ttf_pick_cmap(d, cmap)
+    if fmt == 0u32 { return .Err("font has no Unicode cmap subtable (format 4 or 12)") }
+    let latin: Vec<u32> = Vec.with_capacity(TTF_LATIN_CACHE)
+    let cp: u32 = 0u32
+    while cp.to_u64() < TTF_LATIN_CACHE {
+        let gid = ttf_glyph_for(d, sub, fmt, cp)
+        latin.push(ttf_advance_for_glyph(d, hmtx, hmtx_len, num_h, gid))
+        cp += 1u32
+    }
+    let family = ttf_family_name(d, name, name_len)
+    let asc = ttf_i16(d, hhea + 4u64)
+    let desc = ttf_i16(d, hhea + 6u64)
+    let gap = ttf_i16(d, hhea + 8u64)
+    .Ok(TtfMetrics {
+        family, units_per_em: upem, ascender: asc, descender: desc, line_gap: gap,
+        num_hmetrics: num_h, cmap_format: fmt, data: move bytes, hmtx_off: hmtx, hmtx_len,
+        cmap_off: sub, latin_adv: move latin,
+    })
+}
+
+/// Reads and parses a font file from disk.
+pub fn load_ttf_metrics(path: str) -> Result<TtfMetrics, str> needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.stat(path) {
+        .Ok(s) => s
+        .Err(_) => return .Err("font not found: ${path}")
+    }
+    if st.len > MAX_TTF_BYTES { return .Err("font file exceeds ${MAX_TTF_BYTES} bytes: ${path}") }
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(b) => b
+        .Err(_) => return .Err("failed reading font: ${path}")
+    }
+    parse_ttf_metrics(move bytes)
+}
+
+/// Glyph id for a Unicode scalar (0 = `.notdef`, i.e. the face has no glyph for it).
+pub fn ttf_glyph_id(m: TtfMetrics, cp: u32) -> u32 {
+    ttf_glyph_for(m.data.view_of(), m.cmap_off, m.cmap_format, cp)
+}
+
+/// Advance width of one Unicode scalar in font units.
+pub fn ttf_advance_units(m: TtfMetrics, cp: u32) -> u32 {
+    if cp.to_u64() < TTF_LATIN_CACHE { return m.latin_adv[cp.to_u64()] }
+    let d = m.data.view_of()
+    let gid = ttf_glyph_for(d, m.cmap_off, m.cmap_format, cp)
+    ttf_advance_for_glyph(d, m.hmtx_off, m.hmtx_len, m.num_hmetrics, gid)
+}
+
+/// Advance-sum width of `text` at `size_px` (no kerning, so it is an upper bound for most faces),
+/// plus `letter_spacing_px` after every scalar when positive (matching CSS/SVG letter-spacing).
+pub fn ttf_text_width_px(m: TtfMetrics, text: str, size_px: f32, letter_spacing_px: f32) -> f32 {
+    let units: u64 = 0u64
+    let n: u64 = 0u64
+    for c in std.text.chars(text) {
+        units += ttf_advance_units(m, c).to_u64()
+        n += 1u64
+    }
+    let scale = size_px / m.units_per_em.to_f32()
+    let w = units.to_f32() * scale
+    if letter_spacing_px > 0.0f32 { w + letter_spacing_px * n.to_f32() } else { w }
+}
+
+/// Ascent and descent (both positive) in pixels at `size_px`.
+pub fn ttf_vertical_px(m: TtfMetrics, size_px: f32) -> (f32, f32) {
+    let upem = m.units_per_em.to_f32()
+    let asc = std.num.max<i32>(m.ascender, 0i32).to_f32() * size_px / upem
+    let desc = std.num.max<i32>(0i32 - m.descender, 0i32).to_f32() * size_px / upem
+    (asc, desc)
+}

@@ -1,0 +1,27 @@
+{
+  "width": 640,
+  "height": 360,
+  "fps": 12,
+  "duration_in_frames": 24,
+  "sequences": [
+    {
+      "kind": "chart",
+      "id": "quickstart_bars",
+      "chart": {
+        "style": "bar",
+        "points": [
+          { "label": "W1", "value": 18 },
+          { "label": "W2", "value": 42 },
+          { "label": "W3", "value": 68 },
+          { "label": "W4", "value": 95 }
+        ]
+      },
+      "x_pct": 0.1,
+      "y_pct": 0.1,
+      "width_px": 512,
+      "height_px": 288,
+      "duration_in_frames": 24,
+      "exit_frames": 2
+    }
+  ]
+}

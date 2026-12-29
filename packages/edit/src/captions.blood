@@ -1,0 +1,325 @@
+namespace hollyblood.edit
+
+pub const MAX_CAPTION_WORD_BYTES: u64 = 256u64
+
+@derive(Eq, Show)
+pub enum CaptionPreset {
+    HormoziBold
+    CleanEditorial
+    KineticNeon
+}
+
+/// Parses a caption preset name (case-insensitive) into a `CaptionPreset`.
+pub fn parse_caption_preset(name: str) -> Result<CaptionPreset, str> {
+    let key = hollyblood.core.ascii_lower_trim(name)
+    match key {
+        "hormozi" | "hormozibold" | "hormozi_bold" => .Ok(.HormoziBold)
+        "clean" | "cleaneditorial" | "clean_editorial" => .Ok(.CleanEditorial)
+        "kinetic" | "kineticneon" | "kinetic_neon" => .Ok(.KineticNeon)
+        _ => .Err("unsupported caption preset: ${name}")
+    }
+}
+
+priv struct PresetStyle {
+    name: str
+    font: str
+    font_size: u32
+    primary: str
+    highlight: str
+    outline_color: str
+    back_color: str
+    bold: i64
+    outline: u32
+    shadow: u32
+    uppercase: bool
+    pop_tag: str
+}
+
+priv fn preset_style(preset: CaptionPreset, height: u32) -> PresetStyle {
+    let base_size = if height >= 1600u32 { 76u32 } else if height >= 1000u32 { 58u32 } else { 36u32 }
+    match preset {
+        .HormoziBold => PresetStyle {
+            name: "HormoziBold",
+            font: "DejaVu Sans",
+            font_size: base_size,
+            primary: "&H00FFFFFF",
+            highlight: "&H0000FFFF",
+            outline_color: "&H00000000",
+            back_color: "&H80000000",
+            bold: -1,
+            outline: 6u32,
+            shadow: 3u32,
+            uppercase: true,
+            pop_tag: "\\fscx112\\fscy112",
+        }
+        .CleanEditorial => PresetStyle {
+            name: "CleanEditorial",
+            font: "DejaVu Sans",
+            font_size: if base_size > 8u32 { base_size - 8u32 } else { base_size },
+            primary: "&H00F8FAFC",
+            highlight: "&H0060D2FF",
+            outline_color: "&H001E293B",
+            back_color: "&H64000000",
+            bold: -1,
+            outline: 3u32,
+            shadow: 1u32,
+            uppercase: false,
+            pop_tag: "",
+        }
+        .KineticNeon => PresetStyle {
+            name: "KineticNeon",
+            font: "DejaVu Sans",
+            font_size: base_size,
+            primary: "&H00FFFFFF",
+            highlight: "&H00FFE500",
+            outline_color: "&H00180928",
+            back_color: "&H80000000",
+            bold: -1,
+            outline: 5u32,
+            shadow: 2u32,
+            uppercase: true,
+            pop_tag: "\\fscx108\\fscy108",
+        }
+    }
+}
+
+priv fn push_two_digits(mut buf: std.bytes.Bytes, v: u64) {
+    buf.push_byte((48u64 + (v / 10u64)).to_u8())
+    buf.push_byte((48u64 + (v % 10u64)).to_u8())
+}
+
+priv fn push_ass_timestamp(mut buf: std.bytes.Bytes, ms: u64) {
+    let total_cs = ms / 10u64
+    let cs = total_cs % 100u64
+    let total_sec = total_cs / 100u64
+    let sec = total_sec % 60u64
+    let total_min = total_sec / 60u64
+    let min = total_min % 60u64
+    let hrs = total_min / 60u64
+    buf.push_u64(hrs)
+    buf.push_byte(58u8)
+    push_two_digits(mut buf, min)
+    buf.push_byte(58u8)
+    push_two_digits(mut buf, sec)
+    buf.push_byte(46u8)
+    push_two_digits(mut buf, cs)
+}
+
+/// Formats milliseconds into ASS timestamp format `H:MM:SS.CC`.
+pub fn format_ass_timestamp(ms: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(12u64)
+    push_ass_timestamp(mut buf, ms)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn push_sanitized_ass(mut buf: std.bytes.Bytes, text: str, uppercase: bool) {
+    let len = text.len()
+    let start: u64 = 0u64
+    while start < len && text.byte(start) <= 32u8 { start += 1u64 }
+    let stop = len
+    while stop > start && text.byte(stop - 1u64) <= 32u8 { stop -= 1u64 }
+    let cap_stop = std.num.min<u64>(stop, start + MAX_CAPTION_WORD_BYTES)
+    let i = start
+    while i < cap_stop {
+        let b = text.byte(i)
+        if b < 32u8 || b == 127u8 || b == 123u8 || b == 125u8 || b == 92u8 {
+            buf.push_byte(32u8)
+        } else if uppercase && b >= 97u8 && b <= 122u8 {
+            buf.push_byte(b - 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+/// Sanitizes word text for safe ASS dialogue embedding (blocks `{...}` override-tag & newline injection).
+pub fn sanitize_ass_text(text: str, uppercase: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    push_sanitized_ass(mut out, text, uppercase)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ends_sentence(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 { return false }
+    let last = s.byte(n - 1u64)
+    last == 46u8 || last == 33u8 || last == 63u8
+}
+
+priv fn compute_margins(width: u32, height: u32) -> (u32, u32) {
+    let margin_lr = width / 10u32
+    let margin_v = if height > width { (height * 22u32) / 100u32 } else { (height * 10u32) / 100u32 }
+    (margin_lr, margin_v)
+}
+
+priv fn next_group_end(words: [WordToken], start: u64) -> u64 {
+    let n = words.len
+    let i = start
+    let g_chars: u64 = 0u64
+    while i < n && (i - start) < 3u64 {
+        let wt = words[i].text
+        let next_chars = g_chars + wt.len() + (if i > start { 1u64 } else { 0u64 })
+        if i > start && next_chars > 22u64 { break }
+        if i > start && words[i].start_ms > words[i - 1u64].end_ms + 350u64 { break }
+        g_chars = next_chars
+        i += 1u64
+        if ends_sentence(wt) { break }
+    }
+    if i == start { start + 1u64 } else { i }
+}
+
+priv fn emit_caption_group(
+    mut out: std.bytes.Bytes,
+    words: [WordToken],
+    g_start: u64,
+    g_end: u64,
+    st: PresetStyle,
+    hi_prefix: str,
+    dlg_mid: str,
+) {
+    let active = g_start
+    while active < g_end {
+        let aw = words[active]
+        let end_ms = if aw.end_ms > aw.start_ms { aw.end_ms } else { aw.start_ms + 120u64 }
+        out.push_str("Dialogue: 0,")
+        push_ass_timestamp(mut out, aw.start_ms)
+        out.push_byte(44u8)
+        push_ass_timestamp(mut out, end_ms)
+        out.push_str(dlg_mid)
+        let j = g_start
+        while j < g_end {
+            if j > g_start { out.push_byte(32u8) }
+            if j == active {
+                out.push_str(hi_prefix)
+                push_sanitized_ass(mut out, words[j].text, st.uppercase)
+                out.push_str("{\\r}")
+            } else {
+                push_sanitized_ass(mut out, words[j].text, st.uppercase)
+            }
+            j += 1u64
+        }
+        out.push_byte(10u8)
+        active += 1u64
+    }
+}
+
+/// Generates a complete ASS v4+ subtitle script with explicit safe-zone margins (`MarginL`, `MarginR`, `MarginV`).
+pub fn generate_ass_subtitles_with_margins(
+    words: [WordToken],
+    preset: CaptionPreset,
+    width: u32,
+    height: u32,
+    margin_l: u32,
+    margin_r: u32,
+    margin_v: u32,
+) -> str {
+    let w = if width == 0u32 { 1080u32 } else { width }
+    let h = if height == 0u32 { 1920u32 } else { height }
+    let st = preset_style(preset, h)
+
+    let n = std.num.min<u64>(words.len, MAX_CAPTION_WORDS)
+    let out = std.bytes.Bytes.with_capacity(n * 116u64 + 512u64)
+    out.push_str("[Script Info]\nScriptType: v4.00+\nWrapStyle: 0\nScaledBorderAndShadow: yes\nPlayResX: ")
+    out.push_u64(w.to_u64())
+    out.push_str("\nPlayResY: ")
+    out.push_u64(h.to_u64())
+    out.push_str("\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: ")
+    out.push_str("${st.name},${st.font},${st.font_size},${st.primary},${st.highlight},${st.outline_color},${st.back_color},${st.bold},0,0,0,100,100,0,0,1,${st.outline},${st.shadow},2,${margin_l},${margin_r},${margin_v},1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+
+    let hi_prefix = "{\\c${st.highlight}&${st.pop_tag}}"
+    let dlg_mid = ",${st.name},,0,0,0,,"
+    let capped = words[0u64..n]
+    let i: u64 = 0u64
+    while i < n {
+        let g_end = next_group_end(capped, i)
+        emit_caption_group(mut out, capped, i, g_end, st, hi_prefix, dlg_mid)
+        i = g_end
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Generates a complete ASS v4+ subtitle script with word-level active highlight timing.
+pub fn generate_ass_subtitles(words: [WordToken], preset: CaptionPreset, width: u32, height: u32) -> str {
+    let w = if width == 0u32 { 1080u32 } else { width }
+    let h = if height == 0u32 { 1920u32 } else { height }
+    let (margin_lr, margin_v) = compute_margins(w, h)
+    generate_ass_subtitles_with_margins(words, preset, w, h, margin_lr, margin_lr, margin_v)
+}
+
+pub fn validate_caption_words(words: [WordToken]) -> Result<bool, str> {
+    if words.len > MAX_CAPTION_WORDS {
+        return .Err("caption word count (${words.len}) exceeds max cap (${MAX_CAPTION_WORDS})")
+    }
+    for w in words {
+        if w.text.len() > MAX_CAPTION_WORD_BYTES {
+            return .Err("caption word exceeds max byte length (${MAX_CAPTION_WORD_BYTES})")
+        }
+    }
+    .Ok(true)
+}
+
+/// Generates and writes an ASS subtitle file with explicit safe-zone margins to disk,
+/// returning the byte count written.
+pub fn write_ass_subtitles_with_margins(
+    words: [WordToken],
+    preset: CaptionPreset,
+    width: u32,
+    height: u32,
+    margin_l: u32,
+    margin_r: u32,
+    margin_v: u32,
+    ass_path: str,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    if !is_safe_ffmpeg_filter_path(ass_path) { return .Err("unsafe ass_path") }
+    if width > 7680u32 || height > 4320u32 {
+        return .Err("caption canvas dimensions exceed 8K cap")
+    }
+    let _ = validate_caption_words(words)?
+    let content = generate_ass_subtitles_with_margins(words, preset, width, height, margin_l, margin_r, margin_v)
+    let wrote = try { std.sys.write_text(ass_path, content)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return .Err("failed writing ass file: ${ass_path}") }
+    .Ok(content.len())
+}
+
+/// Generates and writes an ASS subtitle file to disk, returning the byte count written.
+pub fn write_ass_subtitles(
+    words: [WordToken],
+    preset: CaptionPreset,
+    width: u32,
+    height: u32,
+    ass_path: str,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let w = if width == 0u32 { 1080u32 } else { width }
+    let h = if height == 0u32 { 1920u32 } else { height }
+    let (margin_lr, margin_v) = compute_margins(w, h)
+    write_ass_subtitles_with_margins(words, preset, w, h, margin_lr, margin_lr, margin_v, ass_path)
+}
+
+/// Burns an ASS subtitle file into `input_video` using sandboxed `bloodkit.proc` + `-filter_script:v`.
+pub fn burn_ass_captions(
+    input_video: str,
+    ass_path: str,
+    output_video: str,
+) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !is_safe_media_path(input_video) || !is_safe_ffmpeg_filter_path(ass_path) || !is_safe_media_path(output_video) {
+        return .Err("unsafe path in burn_ass_captions")
+    }
+    if input_video == output_video || ass_path == output_video || ass_path == input_video {
+        return .Err("output_video, input_video, and ass_path must be distinct")
+    }
+    if !fs_path_exists(input_video) { return .Err("input video not found: ${input_video}") }
+    if !fs_path_exists(ass_path) { return .Err("ass file not found: ${ass_path}") }
+    let vf = "ass=${escape_ass_filter_path(ass_path)}"
+    let res = run_ffmpeg_with_script(
+        ["-y", "-loglevel", "error", "-i", input_video.clone()],
+        "-/filter:v",
+        vf,
+        ["-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", output_video.clone()],
+        DEFAULT_FFMPEG_TIMEOUT_MS,
+    )
+    if !res.ok {
+        return .Err("ffmpeg burn_ass_captions failed: ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    .Ok(res)
+}

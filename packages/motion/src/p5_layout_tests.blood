@@ -1,0 +1,215 @@
+namespace hollyblood.motion
+
+test "P5 sfnt rejects short and unrecognised fonts" {
+    assert parse_ttf_metrics([0u8, 1u8]).is_err()
+    assert parse_ttf_metrics(std.bytes.of_str("not a valid font file")).is_err()
+}
+
+test "P5 long and short headlines fit both title boxes at both ratios" {
+    provide { std.sys.Host } {
+        let font = resolve_plate_title_font()
+        let titles: [str; 3] = [
+            "Early access",
+            "A compact headline that needs a little extra space on mobile devices",
+            "This headline has twenty eight words to demonstrate the smallest display treatment when a long title needs room in both landscape and portrait video formats without clipping",
+        ]
+        let templates: [str; 2] = ["title_card", "metric_callout"]
+        for title in titles {
+            for template in templates {
+                let w: u32 = 1280u32
+                let h: u32 = 720u32
+                let i = 0u64
+                while i < 2u64 {
+                    let spec = PlateSpec { width: w, height: h, template: template.clone(), title: title.clone() }
+                    let .Ok((svg, lines, bx)) = build_fitted_plate_svg(spec, font, .Shrink) else { assert false; return }
+                    assert !lines.lines.is_empty()
+                    assert lines.measured_width <= bx.max_width_px
+                    assert lines.measured_height <= bx.max_height_px
+                    assert svg.contains("<tspan")
+                    w = 720u32
+                    h = 1280u32
+                    i += 1u64
+                }
+            }
+        }
+        if !font.path.is_empty() {
+            assert measure_text_width(font.measurer, "WWW", 40.0f32, 0.0f32) > measure_text_width(font.measurer, "iii", 40.0f32, 0.0f32)
+        }
+    }
+}
+
+test "P5 wrap and ellipsis truncate on scalar boundaries" {
+    let m = TextMeasurer.Heuristic { role: .CondensedDisplay }
+    let b = TextBoxLayout { max_width_px: 132.0f32, font_size_px: 36.0f32, max_lines: 1u32, fit_mode: .Wrap }
+    let .Ok(lines) = layout_text_box("Êté 漢字 something much longer", m, b) else { assert false; return }
+    assert lines.truncated && lines.lines.len() == 1u64 && lines.measured_width <= b.max_width_px
+    b.fit_mode = .Ellipsis
+    let .Ok(short) = layout_text_box("this is long enough to end with dots", m, b) else { assert false; return }
+    assert short.truncated && short.lines[0u64].ends_with("...")
+}
+
+test "P5 flex grow, shrink, stretch, gaps and alignment stay within bounds" {
+    let spec = FlexBoxSpec {
+        width: 420.0, height: 220.0, padding: 10.0, gap: 20.0, align: "stretch",
+        children: [FlexChildSpec { width: 100.0 }, FlexChildSpec { width: 120.0, grow: 1.0 }],
+    }
+    let .Ok(rects) = solve_flex_layout(spec) else { assert false; return }
+    assert rects[1u64].x == 130.0 && rects[1u64].w == 280.0 && rects[1u64].h == 200.0
+    spec.width = 100.0
+    let .Ok(small) = solve_flex_layout(spec) else { assert false; return }
+    assert small[1u64].x + small[1u64].w <= 90.01
+    spec.direction = "bad"
+    assert solve_flex_layout(spec).is_err()
+}
+
+test "P5 JSONL and quoted multiline CSV merge without field injection" {
+    let .Ok(rows) = parse_csv_rows("slug,title\r\nlaunch,\"A, \"\"B\"\"\nC\"\r\n") else { assert false; return }
+    assert rows.len() == 1u64 && rows[0u64].values[1u64] == "A, \"B\"\nC"
+    let .Ok(m) = merge_template_text("{\"title\":\"{{ title }}\"}", rows[0u64]) else { assert false; return }
+    let .Ok(back) = parse_jsonl_rows(m) else { assert false; return }
+    assert back[0u64].values[0u64] == rows[0u64].values[1u64]
+    assert parse_csv_rows("a,a\nx,y").is_err()
+    assert parse_csv_rows("a,b\nx,\"y").is_err()
+    assert parse_csv_rows("a,b\nx").is_err()
+    assert parse_jsonl_rows("{\"nested\":{}}").is_err()
+    assert merge_template_text("{{missing}}", rows[0u64]).is_err()
+    assert merge_template_text("{{title}}", rows[0u64]).is_err()
+    assert template_fields("{{bad").is_err()
+    assert batch_output_name("../.unsafe name.mp4", 0u64) == "unsafe-name.mp4"
+}
+
+test "P5 dry run rejects duplicate filenames and never writes an output directory" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p5-")?
+        defer { let _ = try td.close() }
+        let dir = std.path.join(td.path(), "renders")
+        let .Ok(rows) = parse_csv_rows("slug\na\na\nb") else { assert false; return }
+        let .Ok(report) = run_template_batch("{\"output\":\"{{slug}}.mp4\"}", rows, dir, 2u64, true) else { assert false; return }
+        assert !report.ok && report.failed == 1u64 && report.succeeded == 2u64
+        assert report.results[1u64].error.contains("duplicate")
+        assert !file_exists_ok(dir)
+    }
+}
+
+priv fn ref_break_long_word(meas: TextMeasurer, word: str, size: f32, ls: f32, max_w: f32, mut out: Vec<str>) -> str {
+    let cur = ""
+    for c in std.text.chars(word) {
+        let probe = std.bytes.Bytes.with_capacity(cur.len() + 4u64)
+        probe.push_str(cur)
+        let _ = probe.push_scalar(c)
+        let probe_s = std.bytes.Bytes.into_str_lossy(move probe)
+        if measure_text_width(meas, probe_s, size, ls) > max_w && !cur.is_empty() {
+            out.push(cur.clone())
+            let single = std.bytes.Bytes.with_capacity(4u64)
+            let _ = single.push_scalar(c)
+            cur = std.bytes.Bytes.into_str_lossy(move single)
+        } else {
+            cur = probe_s
+        }
+    }
+    cur
+}
+
+priv fn ref_wrap_measured(meas: TextMeasurer, text: str, size: f32, ls: f32, max_w: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for word in std.text.split_whitespace(text) {
+        let cand = if cur.is_empty() { word.clone() } else { "${cur} ${word}" }
+        if measure_text_width(meas, cand, size, ls) <= max_w {
+            cur = cand
+            continue
+        }
+        if !cur.is_empty() { out.push(cur.clone()) }
+        if measure_text_width(meas, word, size, ls) <= max_w {
+            cur = word.clone()
+        } else {
+            cur = ref_break_long_word(meas, word, size, ls, max_w, mut out)
+        }
+    }
+    if !cur.is_empty() { out.push(cur) }
+    out
+}
+
+priv fn ref_ellipsize_measured(meas: TextMeasurer, line: str, size: f32, ls: f32, max_w: f32) -> str {
+    let ell = match meas {
+        .Ttf { m } => if ttf_glyph_id(m, 0x2026u32) == 0u32 { "..." } else { ELLIPSIS }
+        .Heuristic { .. } => "..."
+    }
+    let base = line.trim().clone()
+    loop {
+        let cand = "${base}${ell}"
+        if base.is_empty() || measure_text_width(meas, cand, size, ls) <= max_w {
+            if measure_text_width(meas, cand, size, ls) <= max_w { return cand }
+            return ""
+        }
+        let cut = std.text.floor_char_boundary(base, base.len() - 1u64)
+        let head: view str = base[0u64..cut]
+        base = head.trim().clone()
+    }
+}
+
+test "10WH text_layout O(N) wrap and ellipsize match reference byte-for-byte" {
+    provide { std.sys.Host } {
+        let font = resolve_plate_title_font()
+        let measurers: Vec<TextMeasurer> = [
+            font.measurer,
+            TextMeasurer.Heuristic { role: .CondensedDisplay },
+            TextMeasurer.Heuristic { role: .Mono },
+        ]
+        let samples: [str; 5] = [
+            "Êté 漢字 🚀 café naïve headline with   extra   spaces",
+            "SupercalifragilisticexpialidociousÊté漢字1234567890",
+            "Short",
+            "   ",
+            "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda",
+        ]
+        let spacings: [f32; 3] = [-2.0f32, 0.0f32, 1.75f32]
+        let widths: [f32; 3] = [18.0f32, 95.0f32, 240.0f32]
+        for meas in measurers {
+            for s in samples {
+                for ls in spacings {
+                    for w in widths {
+                        let got_w = wrap_measured(meas, s, 28.0f32, ls, w)
+                        let exp_w = ref_wrap_measured(meas, s, 28.0f32, ls, w)
+                        assert got_w == exp_w
+                        assert wrap_fits_within(meas, s, 28.0f32, ls, w, 2u64) == (exp_w.len() <= 2u64)
+                        let got_e = ellipsize_measured(meas, s, 28.0f32, ls, w)
+                        let exp_e = ref_ellipsize_measured(meas, s, 28.0f32, ls, w)
+                        assert got_e == exp_e
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "10WH compiled merge template handles >8 fields, duplicate keys, escaping and case-insensitive batch dedup" {
+    provide { std.sys.Host } {
+        // >8 fields with duplicate key "title" (first value must win) plus quotes/UTF-8 escaping
+        let row = MergeRow {
+            keys: ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "title", "title", "slug", "note"],
+            values: ["0", "1", "2", "3", "4", "5", "6", "7", "First \"Win\"", "Second", "Item-A", "Êté\\line\n2"],
+        }
+        let tmpl = "{\"slug\":\"{{slug}}\",\"title\":\"{{ title }}\",\"note\":\"{{note}}\",\"k0\":\"{{k0}}\"}"
+        let .Ok(merged) = merge_template_text(tmpl, row) else { assert false; return }
+        let .Ok(parsed) = parse_jsonl_rows(merged) else { assert false; return }
+        assert parsed.len() == 1u64
+        assert merge_row_get(parsed[0u64], "title") == .Some("First \"Win\"")
+        assert merge_row_get(parsed[0u64], "note") == .Some("Êté\\line\n2")
+
+        // Error priority: missing field checked before unquoted check
+        let e1 = merge_template_text("{\"x\":{{nope}}}", row)
+        assert e1 is .Err(m1) && m1.contains("missing field: nope")
+        let e2 = merge_template_text("{\"x\":{{slug}}}", row)
+        assert e2 is .Err(m2) && m2.contains("inside JSON strings")
+
+        // Case-insensitive duplicate output path rejection in batch Set<str>
+        let td = std.r#test.TempDir.with_prefix("hb-10wh-batch-")?
+        defer { let _ = try td.close() }
+        let dir = std.path.join(td.path(), "out")
+        let .Ok(rows) = parse_csv_rows("slug\nAlpha\nALPHA\nbeta") else { assert false; return }
+        let .Ok(rep) = run_template_batch("{\"output\":\"{{slug}}.mp4\"}", rows, dir, 2u64, true) else { assert false; return }
+        assert !rep.ok && rep.succeeded == 2u64 && rep.failed == 1u64
+        assert rep.results[1u64].error.contains("duplicate")
+    }
+}

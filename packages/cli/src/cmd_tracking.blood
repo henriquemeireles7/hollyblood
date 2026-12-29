@@ -1,0 +1,80 @@
+namespace hollyblood.cli
+
+priv fn tracking_result(args: [str], body: str) -> (u8, str) needs { std.sys.Fs } {
+    let path = flag_str(args, "--out", "")
+    if !path.is_empty() && hollyblood.edit.fs_path_exists(path) {
+        return err_json("bad_output", "choose a new report path")
+    }
+    if write_json_out(path, body) is .Err(e) { return err_json("write_failed", e) }
+    (0u8, body.clone())
+}
+
+priv fn cmd_edit_shots(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let input = flag_str(args, "--in", "")
+    if input.is_empty() { return err_json("missing_input", "usage: edit shots --in video.mp4 [--threshold 10] [--out cuts.json]") }
+    let .Ok(t) = flag_f64(args, "--threshold", hollyblood.edit.DEFAULT_SHOT_THRESHOLD) else { return err_json("bad_flag", "invalid threshold") }
+    match hollyblood.edit.detect_shots(input, t) {
+        .Ok(report) => tracking_result(args, std.json.encode(report))
+        .Err(e) => err_json("shots_failed", e)
+    }
+}
+
+priv fn cmd_edit_highlights(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let path = flag_str(args, "--transcript", "")
+    if path.is_empty() { return err_json("missing_input", "usage: edit highlights --transcript doc.json [--top 5] [--audio speech.wav] [--out best.json]") }
+    let .Ok(k) = flag_u64(args, "--top", 5u64) else { return err_json("bad_flag", "invalid top count") }
+    let words = match load_transcript_words(path) {
+        .Ok(w) => w
+        .Err(e) => return err_json("bad_transcript", e)
+    }
+    let audio = flag_str(args, "--audio", "")
+    let peaks: Vec<f64> = []
+    let duration = 0u64
+    if !audio.is_empty() {
+        let wf = match hollyblood.edit.extract_waveform_peaks(audio, 10000u64, 8000u32) {
+            .Ok(w) => w
+            .Err(e) => return err_json("audio_failed", e)
+        }
+        peaks = wf.buckets
+        duration = wf.duration_ms
+    }
+    match hollyblood.edit.rank_highlights(words.view_of(), k, peaks.view_of(), duration) {
+        .Ok(items) => tracking_result(args, std.json.encode(items))
+        .Err(e) => err_json("highlights_failed", e)
+    }
+}
+
+priv fn cmd_edit_reframe(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let path = flag_str(args, "--track", "")
+    let input = flag_str(args, "--in", "")
+    let output = flag_str(args, "--out", "")
+    if input.is_empty() || path.is_empty() || output.is_empty() || path == output {
+        return err_json("missing_input", "usage: edit reframe --in video.mp4 --track boxes.json --out vertical.mp4 [--auto-cuts]")
+    }
+    let raw = match read_safe_text_file(path, "reframe track") {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_track", e)
+    }
+    let .Ok(track) = try std.json.decode<hollyblood.edit.ReframeTrack>(raw) else { return err_json("bad_track", "invalid ReframeTrack") }
+    if flag_bool(args, "--auto-cuts") {
+        if !track.cuts_ms.is_empty() { return err_json("bad_track", "choose auto-cuts or cuts_ms") }
+        let cuts = match hollyblood.edit.detect_shots(input, hollyblood.edit.DEFAULT_SHOT_THRESHOLD) {
+            .Ok(c) => c
+            .Err(e) => return err_json("shots_failed", e)
+        }
+        for cut in cuts.boundaries { track.cuts_ms.push(cut.at_ms) }
+    }
+    match hollyblood.edit.render_reframe(input, output, track) {
+        .Ok(plan) => (0u8, std.json.encode(plan))
+        .Err(e) => err_json("reframe_failed", e)
+    }
+}
+
+pub fn dispatch_tracking_edit(sub: str, args: [str]) -> Option<(u8, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    match sub {
+        "shots" => .Some(cmd_edit_shots(args))
+        "highlights" => .Some(cmd_edit_highlights(args))
+        "reframe" => .Some(cmd_edit_reframe(args))
+        _ => .None
+    }
+}

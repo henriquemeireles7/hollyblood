@@ -1,0 +1,307 @@
+/// Phase 7 (ElevenLabs-class audio) tests: Sfx modality, timestamped TTS parsing, line-cached
+/// multi-speaker dialogue at $0 dry-run, and an armed live run against a loopback mock (no real network).
+namespace hollyblood.gen
+
+priv fn p7_two_speaker_script() -> DialogueScriptSpec {
+    DialogueScriptSpec {
+        turns: [
+            DialogueTurn { speaker_id: "ana", voice_id: "voiceAna01", text: "Welcome back to the studio." },
+            DialogueTurn { speaker_id: "ben", voice_id: "voiceBen02", text: "Glad to be here, Ana." },
+            DialogueTurn { speaker_id: "ana", voice_id: "voiceAna01", text: "Today we cut a trailer in ten minutes." },
+            DialogueTurn { speaker_id: "ben", voice_id: "voiceBen02", text: "No timeline dragging at all?", overlap_ms: 100u64 },
+            DialogueTurn { speaker_id: "ana", voice_id: "voiceAna01", text: "None. The script drives everything.", pause_after_ms: 400u64 },
+            DialogueTurn { speaker_id: "ben", voice_id: "voiceBen02", text: "Then let us roll." },
+        ],
+    }
+}
+
+priv fn p7_with_turn_text(spec: DialogueScriptSpec, idx: u64, text: str) -> DialogueScriptSpec {
+    let out = spec.clone()
+    out.turns[idx].text = text.clone()
+    out
+}
+
+test "p7: Sfx modality resolves adapter, per-second cost cap, payload and archive extension" {
+    assert parse_modality("sfx") == .Ok(.Sfx)
+    assert parse_modality(" Foley ") == .Ok(.Sfx)
+    assert parse_modality("sound") == .Ok(.Sfx)
+    assert modality_name(.Sfx) == "sfx"
+    let sfx = list_adapters_for_modality(.Sfx)
+    assert sfx.len() == 1u64
+    assert sfx[0u64].provider == "elevenlabs"
+    assert sfx[0u64].endpoint_url.ends_with("/sound-generation")
+    assert validate_provider_endpoint_url(sfx[0u64].endpoint_url).is_ok()
+    assert ext_for_mime_and_modality("", .Sfx) == "mp3"
+
+    let req = GenRequest.default_for(.Sfx, "glass shatter, close mic")
+    req.duration_sec = 2.4
+    let .Ok(est) = estimate_cost(req) else { assert false; return }
+    assert est.modality == .Sfx
+    assert est.units == 3i64
+    assert est.estimated_cents == 6i64
+    req.duration_sec = 23.0
+    assert estimate_cost(req).is_err()
+    req.duration_sec = 0.0
+    assert estimate_cost(req).is_err()
+
+    req.duration_sec = 2.0
+    let .Ok(payload) = build_provider_payload_json(sfx[0u64], req) else { assert false; return }
+    assert payload.contains("\"text\":\"glass shatter, close mic\"")
+    assert payload.contains("\"duration_seconds\":")
+    assert payload.contains("\"prompt_influence\"")
+    // Video still uses the shared per-second estimator with its own label.
+    let vreq = GenRequest.default_for(.Video, "orbit")
+    vreq.duration_sec = 99.0
+    let verr = estimate_cost(vreq)
+    assert verr is .Err(msg) && msg.contains("video duration")
+}
+
+test "p7: timestamped TTS endpoint, payload, character alignment and forced-alignment parsing" {
+    let voice = default_adapter_for_modality(.Voice)
+    assert timestamped_tts_endpoint(voice, "voiceAna01") == .Ok("https://api.elevenlabs.io/v1/text-to-speech/voiceAna01/with-timestamps")
+    assert timestamped_tts_endpoint(voice, "../admin").is_err()
+    assert timestamped_tts_endpoint(voice, "a b").is_err()
+    let .Some(openai_tts) = find_adapter("openai", "tts-1-hd") else { assert false; return }
+    assert timestamped_tts_endpoint(openai_tts, "alloy").is_err()
+
+    let .Ok(body) = build_timestamped_tts_payload("  Hello  there ", "eleven_turbo_v2_5", "{\"stability\":0.4}") else { assert false; return }
+    assert body.contains("\"text\":\"Hello  there\"")
+    assert body.contains("\"model_id\":\"eleven_turbo_v2_5\"")
+    assert body.contains("\"voice_settings\":{\"stability\":0.4}")
+    assert build_timestamped_tts_payload("hi", "m", "{not json").is_err()
+    assert build_timestamped_tts_payload("   ", "m", "").is_err()
+
+    let raw = "{\"audio_base64\":\"AAAA\",\"alignment\":{\"characters\":[\"H\",\"i\",\" \",\"y\",\"o\",\"u\"],\"character_start_times_seconds\":[0.0,0.08,0.15,0.2,0.3,0.4],\"character_end_times_seconds\":[0.08,0.15,0.2,0.3,0.4,0.52]}}"
+    let .Ok(words) = parse_tts_alignment_json(raw, "ana") else { assert false; return }
+    assert words.len() == 2u64
+    assert words[0u64].text == "Hi" && words[0u64].start_ms == 0u64 && words[0u64].end_ms == 150u64
+    assert words[1u64].text == "you" && words[1u64].start_ms == 200u64 && words[1u64].end_ms == 520u64
+    assert words[1u64].speaker_id == "ana"
+    assert hollyblood.core.words_are_monotonic(words.view_of())
+    assert parse_tts_alignment_json("{\"alignment\":{\"characters\":[\"a\"],\"character_start_times_seconds\":[],\"character_end_times_seconds\":[0.1]}}", "x").is_err()
+    assert parse_tts_alignment_json("nope", "x").is_err()
+
+    let fa = "{\"words\":[{\"text\":\"Glad\",\"start\":0.1,\"end\":0.42,\"loss\":0.25},{\"text\":\" \",\"start\":0.42,\"end\":0.5},{\"text\":\"here\",\"start\":0.5,\"end\":0.9}]}"
+    let .Ok(fw) = parse_forced_alignment_words(fa, "ben") else { assert false; return }
+    assert fw.len() == 2u64
+    assert fw[0u64].start_ms == 100u64 && fw[0u64].end_ms == 420u64
+    assert fw[0u64].confidence == 0.8
+    assert fw[1u64].confidence == 1.0
+    assert parse_forced_alignment_words("{\"segments\":[]}", "ben").is_err()
+}
+
+test "p7: dialogue dry-run is $0, line cache hits 6/6 on rerun and 5/6 after editing one turn" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p7-dlg-")?
+        defer { let _ = try td.close() }
+        let opts = DialogueRunOptions { cache_db_path: std.path.join(td.path(), "lines.sqlite") }
+        let script = p7_two_speaker_script()
+
+        let .Ok(r1) = run_dialogue(script, opts) else { assert false; return }
+        assert r1.mode == "dry_run"
+        assert r1.line_count == 6u64 && r1.cache_misses == 6u64 && r1.cache_hits == 0u64
+        assert r1.spent_cents == 0i64
+        assert hollyblood.core.words_are_monotonic(r1.words.view_of())
+        assert r1.words.len() == 32u64
+        // Turn timing: start(i+1) = end(i) + pause(i) - overlap(i)
+        assert r1.lines[0u64].start_ms == 0u64
+        assert r1.lines[1u64].start_ms == r1.lines[0u64].end_ms + 250u64
+        assert r1.lines[4u64].start_ms == r1.lines[3u64].end_ms + 250u64 - 100u64
+        assert r1.lines[5u64].start_ms == r1.lines[4u64].end_ms + 400u64
+        assert r1.total_duration_ms == r1.lines[5u64].end_ms
+        for w in r1.words {
+            assert w.speaker_id == "ana" || w.speaker_id == "ben"
+        }
+        // Every word lies inside its own line window.
+        let first_ben = r1.words[5u64]
+        assert first_ben.speaker_id == "ben" && first_ben.text == "Glad"
+        assert first_ben.start_ms >= r1.lines[1u64].start_ms && first_ben.end_ms <= r1.lines[1u64].end_ms
+
+        let .Ok(r2) = run_dialogue(script, opts) else { assert false; return }
+        assert r2.cache_hits == 6u64 && r2.cache_misses == 0u64
+        assert r2.lines[2u64].cache_key == r1.lines[2u64].cache_key
+
+        // Whitespace-only edits normalize to the same key; a real edit misses exactly one line.
+        let cosmetic = p7_with_turn_text(script, 0u64, "  Welcome   back to the studio. ")
+        let .Ok(r3) = run_dialogue(cosmetic, opts) else { assert false; return }
+        assert r3.cache_hits == 6u64
+        let edited = p7_with_turn_text(script, 3u64, "No timeline dragging, not even once?")
+        let .Ok(r4) = run_dialogue(edited, opts) else { assert false; return }
+        assert r4.cache_hits == 5u64 && r4.cache_misses == 1u64
+        assert !r4.lines[3u64].cache_hit
+        assert r4.lines[2u64].cache_hit && r4.lines[4u64].cache_hit
+
+        // Safety rails: live requires explicit spend arming; invalid scripts are rejected.
+        assert run_dialogue(script, DialogueRunOptions { dry_run: false }).is_err()
+        let bad = p7_with_turn_text(script, 1u64, "   ")
+        assert run_dialogue(bad, opts).is_err()
+        assert parse_dialogue_script("{\"schema\":\"other\",\"turns\":[]}").is_err()
+        let .Ok(parsed) = parse_dialogue_script(std.json.encode(script)) else { assert false; return }
+        assert parsed.turns.len() == 6u64
+        assert next_turn_cursor(1000u64, 2000u64, 250u64, 500u64) == 1750u64
+        assert next_turn_cursor(1000u64, 1200u64, 0u64, 5000u64) == 1000u64
+        assert line_cache_key("dry_run", "elevenlabs", "m", "v", "", "a  b") == line_cache_key("dry_run", "elevenlabs", "m", "v", "", "a b")
+        assert line_cache_key("dry_run", "elevenlabs", "m", "v", "", "a b") != line_cache_key("live", "elevenlabs", "m", "v", "", "a b")
+    }
+}
+
+priv fn p7_read_request(conn: std.os.Fd) -> Result<bloodkit.http.HttpRequest, str> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = try std.sys.Net.recv_upto(conn, mut buf, 16_384u64)
+    let .Ok(_) = chunk else { return .Err("recv failed") }
+    let raw = std.bytes.Bytes.into_str_lossy(move buf)
+    match bloodkit.http.parse_request(raw) {
+        .Ok(req) => .Ok(req)
+        .Err(_) => .Err("parse failed")
+    }
+}
+
+priv fn p7_route(req: bloodkit.http.HttpRequest, line_no: u64, secret: str) -> bloodkit.http.HttpResponse {
+    if bloodkit.http.get_header(req, "xi-api-key") != secret {
+        return bloodkit.http.error_response(401u16, "missing xi-api-key")
+    }
+    if !req.path.ends_with("/with-timestamps") || !req.body.contains("\"model_id\"") {
+        return bloodkit.http.error_response(400u16, "expected timestamped TTS body")
+    }
+    let suffixes: [str; 7] = ["w", "x", "y", "z", "0", "1", "2"]
+    let b64 = "TU9DS19UVFNfQVVESU9fTElORV8${suffixes[line_no % 7u64]}"
+    bloodkit.http.json_response(
+        200u16,
+        "{\"audio_base64\":\"${b64}\",\"alignment\":{\"characters\":[\"H\",\"i\",\" \",\"y\",\"o\"],\"character_start_times_seconds\":[0.0,0.1,0.2,0.25,0.4],\"character_end_times_seconds\":[0.1,0.2,0.25,0.4,0.6]}}",
+    )
+}
+
+priv fn p7_mock_tts_server(listener: std.os.Fd, first_line: u64, max_requests: u64, secret: str) needs { std.sys.Net } {
+    let handled: u64 = 0u64
+    while handled < max_requests {
+        let accepted = try std.sys.Net.accept(listener)
+        let .Ok(conn) = move accepted else { break }
+        defer std.sys.Net.close_quiet(move conn)
+        let resp = match p7_read_request(conn) {
+            .Ok(req) => p7_route(req, first_line + handled, secret)
+            .Err(e) => bloodkit.http.error_response(400u16, e)
+        }
+        let _ = try bloodkit.http.write_response_to_fd(conn, resp)
+        let _ = try std.sys.Net.shutdown_write(conn)
+        handled += 1u64
+    }
+}
+
+test "p7: armed live dialogue over loopback mock archives line audio, re-synthesizes only the edited line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("hb-p7-live-")?
+        defer { let _ = try td.close() }
+        let vault_path = std.path.join(td.path(), "keys.bkv")
+        let pass = "hb-p7-vault-pass"
+        let secret = "demo_eleven_live_secret_4417"
+        let store = bloodkit.vault.open_vault_with_iterations(vault_path.clone(), pass, 2_000u32)?
+        bloodkit.vault.put_secret(mut store, "hollyblood.elevenlabs.api_key", secret.clone())?
+
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let opts = DialogueRunOptions {
+            cache_db_path: std.path.join(td.path(), "live_lines.sqlite"),
+            dry_run: false,
+            allow_live_spend: true,
+            max_cost_cents: 200i64,
+            vault_path: vault_path.clone(),
+            vault_passphrase: pass,
+            transport: LiveTransportOptions {
+                timeout_ms: 5_000i64,
+                archive_dir: std.path.join(td.path(), "lines"),
+                allow_loopback_for_tests: true,
+                endpoint_override_for_tests: "http://127.0.0.1:${port}/v1/text-to-speech/mock/with-timestamps",
+            },
+        }
+        let script = p7_two_speaker_script()
+        let edited = p7_with_turn_text(script, 3u64, "No timeline dragging, not even once?")
+
+        // Spend cap is enforced before any request: 0c budget fails with zero HTTP calls.
+        let capped = opts.clone()
+        capped.max_cost_cents = 0i64
+        assert run_dialogue(script, capped) is .Err(cap_msg) && cap_msg.contains("spend cap")
+
+        scope {
+            let srv = fork { p7_mock_tts_server(listener, 0u64, 7u64, secret) }
+            let r1 = run_dialogue(script, opts)
+            let r2 = run_dialogue(edited, opts)
+            let _ = std.tasks.Task.join(move srv)
+            assert r1 is .Ok(a) && a.mode == "live" && a.cache_misses == 6u64 && a.spent_cents == 90i64
+            assert r2 is .Ok(b) && b.cache_hits == 5u64 && b.cache_misses == 1u64 && b.spent_cents == 15i64
+            if r1 is .Ok(live1) {
+                // Mock alignment: "Hi yo" ends at 600 ms, so line i starts at sum of (600 + gaps).
+                assert live1.lines[0u64].duration_ms == 600u64
+                assert live1.lines[1u64].start_ms == 850u64
+                assert live1.words.len() == 12u64
+                assert live1.words[2u64].start_ms == 850u64 && live1.words[2u64].speaker_id == "ben"
+                assert hollyblood.core.words_are_monotonic(live1.words.view_of())
+                let first_audio = live1.lines[0u64].audio_path
+                assert !first_audio.is_empty()
+                assert (std.sys.Fs.read_text(first_audio) ?? "") == "MOCK_TTS_AUDIO_LINE_0"
+                assert !std.json.encode(live1).contains(secret)
+            }
+            if r2 is .Ok(live2) {
+                assert !live2.lines[3u64].cache_hit
+                assert (std.sys.Fs.read_text(live2.lines[3u64].audio_path) ?? "") == "MOCK_TTS_AUDIO_LINE_6"
+            }
+        }
+    }
+}
+
+test "p7: dialogue cache accounts for reading pace, colors and metadata validation" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p7-pace-")?
+        defer { let _ = try td.close() }
+        let opts = DialogueRunOptions { cache_db_path: std.path.join(td.path(), "pace.sqlite") }
+        let s = p7_two_speaker_script()
+        let .Ok(base) = run_dialogue(s, opts) else { assert false; return }
+        s.words_per_minute = 100u64
+        s.turns[0u64].caption_hex = "#0000FF"
+        let .Ok(slow) = run_dialogue(s, opts) else { assert false; return }
+        assert slow.total_duration_ms > base.total_duration_ms && slow.cache_hits == 0u64
+        assert slow.lines[0u64].caption_hex == "#0000FF"
+        s.turns[0u64].caption_hex = "bad"
+        assert run_dialogue(s, opts).is_err()
+        assert build_timestamped_tts_payload("hi", "model", "[]").is_err()
+    }
+}
+
+test "10WH dialogue dry-run batches SQLite writes, hits intra-script duplicates and persists exact rows" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-10wh-dlg-")?
+        defer { let _ = try td.close() }
+        let db_path = std.path.join(td.path(), "batched.sqlite")
+        let opts = DialogueRunOptions { cache_db_path: db_path.clone(), dry_run: true }
+        let spec = DialogueScriptSpec {
+            turns: [
+                DialogueTurn { speaker_id: "ana", voice_id: "voiceAna01", text: "Hello world." },
+                DialogueTurn { speaker_id: "ben", voice_id: "voiceBen02", text: "Second line here." },
+                DialogueTurn { speaker_id: "ana", voice_id: "voiceAna01", text: "  Hello   world. " },
+                DialogueTurn { speaker_id: "ben", voice_id: "voiceBen02", text: "Second line here." },
+            ],
+        }
+        let .Ok(r1) = run_dialogue(spec.clone(), opts) else { assert false; return }
+        assert r1.line_count == 4u64 && r1.cache_misses == 2u64 && r1.cache_hits == 2u64
+        assert !r1.lines[0u64].cache_hit && !r1.lines[1u64].cache_hit
+        assert r1.lines[2u64].cache_hit && r1.lines[3u64].cache_hit
+        assert r1.lines[2u64].cache_key == r1.lines[0u64].cache_key
+
+        // Verify persisted SQLite rows match and second run gets 4/4 DB cache hits
+        let .Ok(db) = open_line_cache(db_path.clone()) else { assert false; return }
+        let c0 = line_cache_lookup(mut db, r1.lines[0u64].cache_key)
+        let c1 = line_cache_lookup(mut db, r1.lines[1u64].cache_key)
+        assert c0 is .Some(a) && a.mode == "dry_run" && a.duration_ms == r1.lines[0u64].duration_ms
+        assert c1 is .Some(b) && b.text == "Second line here."
+        // Atomic validation in line_cache_put_batch: invalid key rejects the whole batch
+        let bad_lines: Vec<CachedLine> = [
+            CachedLine { cache_key: "short", mode: "dry_run", voice_id: "v", text: "t", duration_ms: 100u64 },
+        ]
+        assert line_cache_put_batch(mut db, bad_lines.view_of()).is_err()
+        close_line_cache(move db)
+
+        let .Ok(r2) = run_dialogue(spec, opts) else { assert false; return }
+        assert r2.cache_hits == 4u64 && r2.cache_misses == 0u64
+        assert r2.total_duration_ms == r1.total_duration_ms
+        assert r2.words == r1.words
+    }
+}

@@ -1,0 +1,455 @@
+/// End-to-end Phase 2 tests for SQLite content-addressed DAG execution, dirty-node
+/// invalidation, deleted/corrupted artifact recovery, LRU pruning, PNG provenance,
+/// and sandboxed loopback-only ComfyUI SSRF protection.
+namespace hollyblood.cli
+
+priv fn make_p2_test_graph(plate_title: str) -> hollyblood.core.RenderGraphSpec {
+    let audio_params = std.json.encode(hollyblood.edit.BeatAudioSpec {
+        bpm: 120.0,
+        beats_per_bar: 4u32,
+        duration_ms: 500u64,
+        sample_rate: 48000u32,
+        style: "pulse_minimal",
+        include_foley_clicks: false,
+        target_lufs: -14.0,
+    })
+    let plate_params = std.json.encode(hollyblood.motion.PlateSpec {
+        template: "title_card",
+        title: plate_title.clone(),
+        subtitle: "DAG Cache E2E",
+        badge: "P2",
+        kicker: "CONTENT ADDRESSED",
+        theme_preset: "obsidian",
+        theme_mode: "dark",
+        width: 320u32,
+        height: 180u32,
+        transparent_bg: false,
+        capture_backend: "librsvg",
+    })
+    let gen_params = std.json.encode(GraphGenParams {
+        modality: "image",
+        prompt: "Minimal studio hero monolith",
+        width: 512i64,
+        height: 512i64,
+    })
+    hollyblood.core.RenderGraphSpec {
+        id: "p2_e2e_graph",
+        nodes: [
+            hollyblood.core.GraphNode {
+                id: "n_audio",
+                kind: "audio",
+                depends_on: [],
+                params_json: audio_params,
+                output_ext: "wav",
+            },
+            hollyblood.core.GraphNode {
+                id: "n_gen",
+                kind: "gen",
+                depends_on: [],
+                params_json: gen_params,
+                output_ext: "json",
+            },
+            hollyblood.core.GraphNode {
+                id: "n_plate",
+                kind: "plate",
+                depends_on: ["n_audio"],
+                params_json: plate_params,
+                output_ext: "png",
+            },
+        ],
+    }
+}
+
+test "p2_graph_e2e: 3-node DAG run, partial plate mutation hits 2/3 cache, and embeds PNG provenance" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p2-dag-")?
+        defer { let _ = try td.close() }
+        let cache_dir = std.path.join(td.path(), "cache")
+
+        // 1. CLI `graph plan` compiles deterministically with zero side effects
+        let spec_v1 = make_p2_test_graph("TITLE V1")
+        let spec_v1_path = std.path.join(td.path(), "graph_v1.json")
+        std.sys.write_text(spec_v1_path, std.json.encode(spec_v1))?
+        let (c_plan, out_plan) = run_cli(["graph", "plan", "--spec", spec_v1_path.clone()])
+        assert c_plan == 0u8
+        assert out_plan.contains("\"total_nodes\":3")
+        assert out_plan.contains("\"graph_id\":\"p2_e2e_graph\"")
+
+        // 2. First real run: all 3 nodes are cache misses
+        let (c_run1, out_run1) = run_cli(["graph", "run", "--spec", spec_v1_path, "--cache-dir", cache_dir.clone()])
+        assert c_run1 == 0u8
+        let r1 = std.json.decode<GraphRunResult>(out_run1)?
+        assert r1.ok
+        assert r1.total_nodes == 3u64
+        assert r1.cache_hits == 0u64
+        assert r1.cache_misses == 3u64
+        assert r1.node_outputs.len() == 3u64
+
+        // Verify PNG artifact has valid header AND embedded provenance tEXt chunk + sidecar
+        let plate_out = r1.node_outputs[2u64]
+        assert plate_out.node_id == "n_plate"
+        let png_info = bloodkit.visual.inspect_png_file(plate_out.artifact_path)?
+        assert png_info.width == 320u32
+        assert png_info.height == 180u32
+        let png_bytes = std.sys.Fs.read(plate_out.artifact_path)?
+        let png_lossy = std.text.from_utf8_lossy(png_bytes.view_of())
+        assert png_lossy.contains("hollyblood_provenance")
+        assert png_lossy.contains(plate_out.content_hash)
+        let sidecar = std.sys.Fs.read_text("${plate_out.artifact_path}.prov.json")?
+        assert sidecar.contains("\"graph_id\":\"p2_e2e_graph\"")
+
+        // 3. Mutate ONLY the plate title -> re-run must get cache_hits == 2 and cache_misses == 1!
+        let spec_v2 = make_p2_test_graph("TITLE V2 MUTATED")
+        let spec_v2_path = std.path.join(td.path(), "graph_v2.json")
+        std.sys.write_text(spec_v2_path, std.json.encode(spec_v2))?
+        let (c_run2, out_run2) = run_cli(["graph", "run", "--spec", spec_v2_path.clone(), "--cache-dir", cache_dir.clone()])
+        assert c_run2 == 0u8
+        let r2 = std.json.decode<GraphRunResult>(out_run2)?
+        assert r2.ok
+        assert r2.cache_hits >= 2u64
+        assert r2.cache_misses == 1u64
+        assert r2.node_outputs[0u64].cache_hit
+        assert r2.node_outputs[1u64].cache_hit
+        assert !r2.node_outputs[2u64].cache_hit
+
+        // 4. Delete a cached artifact on disk -> next run auto-evicts stale row and recomputes it!
+        let audio_art = r2.node_outputs[0u64].artifact_path
+        std.sys.Fs.remove(audio_art)?
+        let (c_run3, out_run3) = run_cli(["graph", "run", "--spec", spec_v2_path.clone(), "--cache-dir", cache_dir.clone()])
+        assert c_run3 == 0u8
+        let r3 = std.json.decode<GraphRunResult>(out_run3)?
+        assert r3.cache_hits == 2u64
+        assert r3.cache_misses == 1u64
+        assert !r3.node_outputs[0u64].cache_hit
+        assert hollyblood.edit.fs_file_size(r3.node_outputs[0u64].artifact_path) > 0u64
+
+        // 5. Corrupt (truncate) a cached artifact on disk -> auto-recomputes cleanly!
+        let gen_art = r3.node_outputs[1u64].artifact_path
+        std.sys.Fs.write_atomic(gen_art, std.bytes.of_str("x").view_of())?
+        let (c_run4, out_run4) = run_cli(["graph", "run", "--spec", spec_v2_path, "--cache-dir", cache_dir.clone()])
+        assert c_run4 == 0u8
+        let r4 = std.json.decode<GraphRunResult>(out_run4)?
+        assert r4.cache_hits == 2u64
+        assert r4.cache_misses == 1u64
+        assert !r4.node_outputs[1u64].cache_hit
+        assert hollyblood.edit.fs_file_size(r4.node_outputs[1u64].artifact_path) > 10u64
+
+        // 6. LRU prune enforcing strict byte cap evicts oldest rows and deletes files
+        let (c_prune, out_prune) = run_cli(["graph", "prune", "--cache-dir", cache_dir, "--max-bytes", "1024"])
+        assert c_prune == 0u8
+        let pr = std.json.decode<CachePruneResult>(out_prune)?
+        assert pr.ok
+        assert pr.evicted_count >= 1u64
+        assert pr.remaining_bytes <= 1024u64
+    }
+}
+
+test "p2_graph_security: ComfyUI bridge rejects SSRF hosts and runs dry-run plan when unarmed" {
+    // Pure URL SSRF checks: only 127.0.0.1 and localhost allowed
+    assert validate_comfyui_bridge_url("http://127.0.0.1:8188") is .Ok(_)
+    assert validate_comfyui_bridge_url("http://localhost:8188") is .Ok(_)
+    assert validate_comfyui_bridge_url("http://169.254.169.254/latest/meta-data") is .Err(_)
+    assert validate_comfyui_bridge_url("http://10.0.0.5:8188") is .Err(_)
+    assert validate_comfyui_bridge_url("http://example.com:8188") is .Err(_)
+    assert validate_comfyui_bridge_url("http://127.0.0.2:8188") is .Err(_)
+    assert validate_comfyui_bridge_url("http://0x7f000001:8188") is .Err(_)
+    assert validate_comfyui_bridge_url("file:///etc/passwd") is .Err(_)
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p2-comfy-")?
+        defer { let _ = try td.close() }
+        let cache_dir = std.path.join(td.path(), "cache")
+
+        // Unarmed loopback ComfyUI node produces dry-run plan receipt without network I/O
+        let unarmed = hollyblood.core.RenderGraphSpec {
+            id: "comfy_dry",
+            nodes: [
+                hollyblood.core.GraphNode {
+                    id: "comfy_plan",
+                    kind: "comfyui",
+                    params_json: std.json.encode(ComfyUiNodeParams {
+                        base_url: "http://127.0.0.1:8188",
+                        allow_loopback_comfyui: false,
+                        workflow_json: "{\"3\":{\"class_type\":\"KSampler\"}}",
+                    }),
+                    output_ext: "json",
+                },
+            ],
+        }
+        let .Ok(res_dry) = run_render_graph(unarmed, cache_dir.clone()) else {
+            assert false
+            return
+        }
+        assert res_dry.total_nodes == 1u64
+        let receipt_txt = std.sys.Fs.read_text(res_dry.node_outputs[0u64].artifact_path)?
+        assert receipt_txt.contains("\"status\":\"dry_run_plan\"")
+        assert receipt_txt.contains("\"armed\":false")
+
+        // External host MUST fail closed even when allow_loopback_comfyui is true
+        let hostile = hollyblood.core.RenderGraphSpec {
+            id: "comfy_ssrf",
+            nodes: [
+                hollyblood.core.GraphNode {
+                    id: "bad_comfy",
+                    kind: "comfyui",
+                    params_json: std.json.encode(ComfyUiNodeParams {
+                        base_url: "http://169.254.169.254:80",
+                        allow_loopback_comfyui: true,
+                        workflow_json: "{}",
+                    }),
+                    output_ext: "json",
+                },
+            ],
+        }
+        assert run_render_graph(hostile, cache_dir) is .Err(_)
+    }
+}
+
+test "p2_graph_refs: {{node:<id>}} substitution escapes paths and rejects unresolved refs" {
+    let fake_out: Vec<GraphNodeOutput> = [
+        GraphNodeOutput {
+            node_id: "clip_a",
+            kind: "film",
+            topo_index: 0u64,
+            content_hash: "abc123",
+            cache_hit: false,
+            artifact_path: "/tmp/cache/abc123.mp4",
+            bytes: 100u64,
+            elapsed_ms: 10u64,
+            provenance_json: "{}",
+        },
+    ]
+    let .Ok(sub) = substitute_node_refs("{\"source_path\":\"{{node:clip_a}}\"}", fake_out.view_of()) else {
+        assert false
+        return
+    }
+    assert sub == "{\"source_path\":\"/tmp/cache/abc123.mp4\"}"
+    assert substitute_node_refs("{\"source_path\":\"{{node:missing}}\"}", fake_out.view_of()) is .Err(_)
+    assert substitute_node_refs("{\"source_path\":\"{{node:unclosed\"}", fake_out.view_of()) is .Err(_)
+}
+
+test "p2_graph_e2e_chain: motion -> edit {{node:<id>}} pipeline, cache_enabled=false, and loopback ComfyUI fallback" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p2-chain-")?
+        defer { let _ = try td.close() }
+        let cache_dir = std.path.join(td.path(), "cache")
+
+        let motion_params = std.json.encode(hollyblood.motion.MotionSceneSpec {
+            template: "animated_title",
+            title: "CHAIN",
+            subtitle: "DAG",
+            width: 320u32,
+            height: 180u32,
+            fps: 10u32,
+            duration_ms: 300u64,
+        })
+        let edit_params = std.json.encode(hollyblood.edit.TimelineSpec {
+            id: "chain_edit",
+            clips: [
+                hollyblood.edit.TimelineClip {
+                    id: "c1",
+                    source_path: "{{node:intro_motion}}",
+                    start_ms: 0u64,
+                    end_ms: 300u64,
+                },
+            ],
+            export: hollyblood.edit.ExportSpec {
+                output_path: "placeholder.mp4",
+                aspect_ratio: "16:9",
+                fps: 10u32,
+                crf: 28u32,
+                preset: "ultrafast",
+                normalize_loudness: false,
+            },
+        })
+        let comfy_armed_params = std.json.encode(ComfyUiNodeParams {
+            base_url: "http://127.0.0.1:1",
+            allow_loopback_comfyui: true,
+            workflow_json: "{\"1\":{\"class_type\":\"EmptyLatentImage\"}}",
+            timeout_ms: 500i64,
+        })
+
+        let spec = hollyblood.core.RenderGraphSpec {
+            id: "chain_graph",
+            nodes: [
+                hollyblood.core.GraphNode {
+                    id: "intro_motion",
+                    kind: "motion",
+                    params_json: motion_params,
+                    output_ext: "mp4",
+                },
+                hollyblood.core.GraphNode {
+                    id: "final_edit",
+                    kind: "edit",
+                    depends_on: ["intro_motion"],
+                    params_json: edit_params,
+                    output_ext: "mp4",
+                },
+                hollyblood.core.GraphNode {
+                    id: "local_comfy",
+                    kind: "comfyui",
+                    params_json: comfy_armed_params,
+                    output_ext: "json",
+                    cache_enabled: false,
+                },
+            ],
+        }
+        let .Ok(r1) = run_render_graph(spec.clone(), cache_dir.clone()) else {
+            assert false
+            return
+        }
+        assert r1.total_nodes == 3u64
+        assert r1.cache_hits == 0u64
+        assert r1.cache_misses == 3u64
+
+        let comfy_txt = std.sys.Fs.read_text(r1.node_outputs[2u64].artifact_path)?
+        assert comfy_txt.contains("\"status\":\"dry_run_unreachable\"")
+        assert comfy_txt.contains("\"armed\":true")
+
+        // Second run: intro_motion + final_edit hit cache, local_comfy (cache_enabled=false) recomputes
+        let .Ok(r2) = run_render_graph(spec, cache_dir) else {
+            assert false
+            return
+        }
+        assert r2.cache_hits == 2u64
+        assert r2.cache_misses == 1u64
+        assert r2.node_outputs[0u64].cache_hit
+        assert r2.node_outputs[1u64].cache_hit
+        assert !r2.node_outputs[2u64].cache_hit
+    }
+}
+
+priv fn p2_lru_gen_node(id: str, prompt: str) -> hollyblood.core.GraphNode {
+    hollyblood.core.GraphNode {
+        id: id.clone(),
+        kind: "gen",
+        params_json: std.json.encode(GraphGenParams { modality: "image", prompt: prompt.clone(), width: 256i64, height: 256i64 }),
+        output_ext: "json",
+    }
+}
+
+test "10WH graph_cache batched last_hit_ms preserves LRU pruning order and public cache_lookup parity" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-10wh-lru-")?
+        defer { let _ = try td.close() }
+        let cache_dir = std.path.join(td.path(), "cache")
+
+        let full_spec = hollyblood.core.RenderGraphSpec {
+            id: "lru_graph",
+            nodes: [
+                p2_lru_gen_node("n0", "lru zero"),
+                p2_lru_gen_node("n1", "lru one"),
+                p2_lru_gen_node("n2", "lru two"),
+                p2_lru_gen_node("n3", "lru three"),
+            ],
+        }
+        let .Ok(r1) = run_render_graph(full_spec, cache_dir.clone()) else { assert false; return }
+        assert r1.cache_misses == 4u64
+        let h0 = r1.node_outputs[0u64].content_hash
+        let h1 = r1.node_outputs[1u64].content_hash
+        let h2 = r1.node_outputs[2u64].content_hash
+        let h3 = r1.node_outputs[3u64].content_hash
+
+        // Reset all last_hit_ms to an old timestamp (1000) so subsequent touches are strictly newer
+        let .Ok(db0) = open_graph_cache(r1.cache_db_path.clone()) else { assert false; return }
+        let old_hits: Vec<PendingCacheHit> = [
+            PendingCacheHit { node_hash: h0.clone(), hit_ms: 1000i64 },
+            PendingCacheHit { node_hash: h1.clone(), hit_ms: 1000i64 },
+            PendingCacheHit { node_hash: h2.clone(), hit_ms: 1000i64 },
+            PendingCacheHit { node_hash: h3.clone(), hit_ms: 1000i64 },
+        ]
+        touch_cache_hits_batch(mut db0, old_hits.view_of())
+        // Direct public cache_lookup must still touch last_hit_ms immediately
+        let .Some(direct_hit) = cache_lookup(mut db0, h0.clone()) else { assert false; return }
+        assert direct_hit.last_hit_ms > 1000i64
+        close_graph_cache(move db0)
+
+        // Warm run touching only n1 via batched run_render_graph
+        let sub_spec = hollyblood.core.RenderGraphSpec {
+            id: "lru_graph_sub",
+            nodes: [p2_lru_gen_node("n1", "lru one")],
+        }
+        let .Ok(r2) = run_render_graph(sub_spec, cache_dir.clone()) else { assert false; return }
+        assert r2.cache_hits == 1u64
+
+        // Verify n0 and n1 have last_hit_ms > 1000 while n2 and n3 remain at 1000, and LRU evicts n2, n3 first
+        let .Ok(db1) = open_graph_cache(r1.cache_db_path) else { assert false; return }
+        let .Some(e1) = cache_lookup_no_touch(mut db1, h1.clone()) else { assert false; return }
+        let .Some(e2) = cache_lookup_no_touch(mut db1, h2.clone()) else { assert false; return }
+        assert e1.last_hit_ms > 1000i64 && e2.last_hit_ms == 1000i64
+        let keep_bytes = r1.node_outputs[0u64].bytes + r1.node_outputs[1u64].bytes
+        let .Ok(pr) = cache_prune_lru(mut db1, keep_bytes) else { assert false; return }
+        assert pr.evicted_count == 2u64 && pr.remaining_count == 2u64
+        assert cache_lookup_no_touch(mut db1, h0).is_some()
+        assert cache_lookup_no_touch(mut db1, h1).is_some()
+        assert cache_lookup_no_touch(mut db1, h2).is_none()
+        assert cache_lookup_no_touch(mut db1, h3).is_none()
+        close_graph_cache(move db1)
+    }
+}
+
+test "10WH graph_cache: under-quota fast path, rowid LRU prune order, and delete_cache_row hit/miss parity" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-10wh-gc-r16-")?
+        defer { let _ = try td.close() }
+        let db_path = std.path.join(td.path(), GRAPH_CACHE_DB_FILENAME)
+        let entries: [(str, i64, i64, u64); 6] = [
+            ("h_b", 100i64, 100i64, 500u64),
+            ("h_a", 100i64, 100i64, 500u64),
+            ("h_c", 90i64, 100i64, 500u64),
+            ("h_d", 100i64, 200i64, 500u64),
+            ("h_e", 100i64, 300i64, 500u64),
+            ("h_f", 100i64, 400i64, 500u64),
+        ]
+        for (h, _, _, sz) in entries {
+            let art = std.path.join(td.path(), "${h}.bin")
+            std.sys.Fs.write_atomic(art, std.bytes.Bytes.zeroed(sz).view_of())?
+        }
+        let .Ok(db) = open_graph_cache(db_path) else { assert false; return }
+        for (h, c_ms, hit_ms, sz) in entries {
+            let art = std.path.join(td.path(), "${h}.bin")
+            let .Ok(_) = cache_put(mut db, CacheEntry {
+                node_hash: h.clone(),
+                node_id: h.clone(),
+                kind: "gen",
+                artifact_path: art,
+                bytes: sz,
+                provenance_json: "{}",
+                created_ms: c_ms,
+                last_hit_ms: hit_ms,
+            }) else { close_graph_cache(move db); assert false; return }
+        }
+
+        // 1. Under-quota fast path: evicts 0, reports exact count & total bytes
+        let .Ok(pr_ok) = cache_prune_lru(mut db, 3000u64) else { close_graph_cache(move db); assert false; return }
+        assert pr_ok.evicted_count == 0u64
+        assert pr_ok.evicted_bytes == 0u64
+        assert pr_ok.remaining_count == 6u64
+        assert pr_ok.remaining_bytes == 3000u64
+
+        // 2. Over-quota prune to 1500 bytes: must evict h_c (created 90), h_a (hash tie), h_b in exact order
+        let .Ok(pr_ev) = cache_prune_lru(mut db, 1500u64) else { close_graph_cache(move db); assert false; return }
+        assert pr_ev.evicted_count == 3u64
+        assert pr_ev.evicted_bytes == 1500u64
+        assert pr_ev.remaining_count == 3u64
+        assert pr_ev.remaining_bytes == 1500u64
+        assert cache_lookup_no_touch(mut db, "h_c").is_none()
+        assert cache_lookup_no_touch(mut db, "h_a").is_none()
+        assert cache_lookup_no_touch(mut db, "h_b").is_none()
+        assert cache_lookup_no_touch(mut db, "h_d").is_some()
+        assert cache_lookup_no_touch(mut db, "h_e").is_some()
+        assert cache_lookup_no_touch(mut db, "h_f").is_some()
+
+        // 3. delete_cache_row miss is a clean no-op; hit deletes only the target row
+        delete_cache_row(mut db, "nonexistent_hash_xyz")
+        assert cache_lookup_no_touch(mut db, "h_d").is_some()
+        assert cache_lookup_no_touch(mut db, "h_e").is_some()
+        assert cache_lookup_no_touch(mut db, "h_f").is_some()
+
+        delete_cache_row(mut db, "h_e")
+        assert cache_lookup_no_touch(mut db, "h_d").is_some()
+        assert cache_lookup_no_touch(mut db, "h_e").is_none()
+        assert cache_lookup_no_touch(mut db, "h_f").is_some()
+        close_graph_cache(move db)
+    }
+}

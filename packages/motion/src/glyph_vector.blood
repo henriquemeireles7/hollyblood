@@ -1,0 +1,249 @@
+/// Pure-Blood smooth anti-aliased vector glyph strokes and SDF capsule rasterizer.
+/// Supports proportional advances, italic shear, condensed aspect ratio, serifs, outlines, and shadows.
+namespace hollyblood.motion
+
+@inline
+priv fn capsule_pixel_aa(wx: f32, wy: f32, vx: f32, vy: f32, inv_len2: f32, edge: f32, max_d2: f32, base_a: f32) -> u8 {
+    let t = clamp01((wx * vx + wy * vy) * inv_len2)
+    let dx = wx - vx * t
+    let dy = wy - vy * t
+    let d2 = dx * dx + dy * dy
+    if d2 >= max_d2 { return 0u8 }
+    let cov = clamp01(edge - std.f32.sqrt(d2))
+    if cov <= 0.004f32 { return 0u8 }
+    (base_a * cov + 0.5f32).to_u8()
+}
+
+/// Draws an anti-aliased line segment capsule from `(x0, y0)` to `(x1, y1)` with half-width `radius`.
+pub fn draw_aa_capsule(
+    mut fb: FrameBuffer,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    c: Rgba8,
+) {
+    if c.a == 0u8 || radius <= 0.05f32 { return }
+    let pad = radius + 1.5f32
+    let min_xf = if x0 < x1 { x0 } else { x1 }
+    let max_xf = if x0 > x1 { x0 } else { x1 }
+    let min_yf = if y0 < y1 { y0 } else { y1 }
+    let max_yf = if y0 > y1 { y0 } else { y1 }
+
+    let bx0 = std.f32.floor(min_xf - pad).to_i32()
+    let by0 = std.f32.floor(min_yf - pad).to_i32()
+    let bx1 = std.f32.ceil(max_xf + pad).to_i32()
+    let by1 = std.f32.ceil(max_yf + pad).to_i32()
+
+    let cx0 = if bx0 < 0i32 { 0i32 } else { bx0 }
+    let cy0 = if by0 < 0i32 { 0i32 } else { by0 }
+    let cx1 = if bx1 >= fb.width.to_i32() { fb.width.to_i32() - 1i32 } else { bx1 }
+    let cy1 = if by1 >= fb.height.to_i32() { fb.height.to_i32() - 1i32 } else { by1 }
+    if cx0 > cx1 || cy0 > cy1 { return }
+
+    let vx = x1 - x0
+    let vy = y1 - y0
+    let len2 = vx * vx + vy * vy
+    let inv_len2 = if len2 > 1e-6f32 { 1.0f32 / len2 } else { 0.0f32 }
+    let edge = radius + 0.65f32
+    let max_d2 = edge * edge
+    let base_a = c.a.to_f32()
+
+    let py = cy0
+    while py <= cy1 {
+        let wy = py.to_f32() + 0.5f32 - y0
+        let px = cx0
+        while px <= cx1 {
+            let aa = capsule_pixel_aa(px.to_f32() + 0.5f32 - x0, wy, vx, vy, inv_len2, edge, max_d2, base_a)
+            if aa > 0u8 {
+                blend_pixel(mut fb, px, py, Rgba8.new(c.r, c.g, c.b, aa))
+            }
+            px += 1i32
+        }
+        py += 1i32
+    }
+}
+
+priv fn coord_digit(b: u8) -> f32 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_f32() / 10.0f32
+    }
+    if b >= 'a' && b <= 'f' {
+        return (10u8 + (b - 'a')).to_f32() / 10.0f32
+    }
+    0.0f32
+}
+
+/// Proportional advance width in em units for ASCII glyphs (`0.0..1.0`).
+pub fn vector_glyph_advance_em(b: u8) -> f32 {
+    match b {
+        ' ' => 0.34f32
+        'I' | 'i' | 'l' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' => 0.36f32
+        'J' | 'j' | 'f' | 'r' | 't' | '(' | ')' | '[' | ']' | '1' | '-' => 0.48f32
+        'W' | 'M' => 0.88f32
+        'm' | 'w' | '@' | '%' => 0.84f32
+        'A' | 'G' | 'H' | 'N' | 'O' | 'Q' | 'U' | 'V' | 'X' | 'Y' => 0.72f32
+        'B' | 'C' | 'D' | 'E' | 'F' | 'K' | 'L' | 'P' | 'R' | 'S' | 'T' | 'Z' => 0.66f32
+        _ => 0.60f32
+    }
+}
+
+/// Compact 4-char-per-segment stroke encoding on `[0..a] x [0..c]` (`0..10` x `0..12`, baseline at `a` = 1.0em).
+priv fn glyph_strokes_upper(b: u8) -> str {
+    match b {
+        'A' => "0a40408a2666"
+        'B' => "101a10606072726515656587877a1a7a"
+        'C' => "8260603030131317173a3a6a6a88"
+        'D' => "101a105050838387875a1a5a"
+        'E' => "101a108015651a8a"
+        'F' => "101a10801565"
+        'G' => "8260603030131317173a3a6a6a8888855585"
+        'H' => "101a808a1585"
+        'I' => "2060404a2a6a"
+        'J' => "30806068684a4a2a2a18"
+        'K' => "101a8015358a"
+        'L' => "101a1a8a"
+        'M' => "0a00005656a0a0aa"
+        'N' => "1a10108a8a80"
+        'O' => "306060828288886a6a3a3a1818121230"
+        'P' => "101a10606082828484651565"
+        'Q' => "306060828288886a6a3a3a1818121230579b"
+        'R' => "101a10606082828484651565558a"
+        'S' => "826060303012122424767688886a6a3a3a18"
+        'T' => "0080404a"
+        'U' => "1018183a3a6a6a888880"
+        'V' => "004a4a80"
+        'W' => "002a2a54548a8aa0"
+        'X' => "108a801a"
+        'Y' => "00458045454a"
+        'Z' => "1080801a1a8a"
+        _ => ""
+    }
+}
+
+priv fn glyph_strokes_lower(b: u8) -> str {
+    match b {
+        'a' => "24545475757a77373718182a2a7a"
+        'b' => "101a155454767678785a5a1a"
+        'c' => "7554543434161618183a3a5a5a79"
+        'd' => "707a753434161618183a3a7a"
+        'e' => "177777757554543434161618183a3a7a"
+        'f' => "61404032323a1464"
+        'g' => "747b7b5c5c2c75343416161818393979"
+        'h' => "101a15444475757a"
+        'i' => "3132343a"
+        'j' => "4142444b4b2c"
+        'k' => "101a7417377a"
+        'l' => "303a"
+        'm' => "040a05343455555a55747495959a"
+        'n' => "141a15444475757a"
+        'o' => "345454767678785a5a3a3a1818161634"
+        'p' => "141c155454767678785a5a1a"
+        'q' => "747c753434161618183a3a7a"
+        'r' => "141a16444464"
+        's' => "75545424241616676779795a5a2a2a19"
+        't' => "3139395a1464"
+        'u' => "1418183a3a7a747a"
+        'v' => "144a4a74"
+        'w' => "042a2a56568a8aa4"
+        'x' => "147a741a"
+        'y' => "1449743c"
+        'z' => "1474741a1a7a"
+        _ => ""
+    }
+}
+
+priv fn glyph_strokes_digit_punct(b: u8) -> str {
+    match b {
+        '0' => "305050727278785a5a3a3a18181212302862"
+        '1' => "2240404a2a6a"
+        '2' => "1230306060727265651a1a7a"
+        '3' => "113030606072725535555577776a6a3a3a19"
+        '4' => "6a6060161676"
+        '5' => "7010101414646476766a6a3a3a19"
+        '6' => "603030131318183a3a6a6a7878656515"
+        '7' => "1070703a"
+        '8' => "3050507272555535351212303517173a3a5a5a777755"
+        '9' => "6a77777272505020201212252575"
+        '.' => "293a"
+        ',' => "392b"
+        ':' => "33343839"
+        ';' => "3334382b"
+        '!' => "3037393a"
+        '?' => "12303060607272545446494a"
+        '-' => "1565"
+        '_' => "0a7a"
+        '+' => "15754248"
+        '=' => "14741777"
+        '/' => "1a60"
+        '\\' => "106a"
+        '|' => "303a"
+        '(' => "50333337375a"
+        ')' => "20434347472a"
+        '[' => "5020202a2a5a"
+        ']' => "2050505a5a2a"
+        '\'' => "3033"
+        '"' => "20235053"
+        '&' => "6a131330305151434317173a3a686875"
+        '%' => "1a7021226869"
+        '#' => "202a606a03830787"
+        '$' => "404b7251512121131366667878595929"
+        '@' => "785a5a2a2a1717131331316161737377775757454554"
+        _ => ""
+    }
+}
+
+priv fn glyph_strokes_for(b: u8) -> str {
+    if b >= 'A' && b <= 'Z' { return glyph_strokes_upper(b) }
+    if b >= 'a' && b <= 'z' { return glyph_strokes_lower(b) }
+    glyph_strokes_digit_punct(b)
+}
+
+/// Renders one vector glyph at `(gx, gy)` with font height `size_px`, horizontal scale `aspect_x`,
+/// italic shear `shear_x` (negative leans top right), stroke half-width `radius`, and optional serifs.
+pub fn rasterize_vector_glyph(
+    mut fb: FrameBuffer,
+    b: u8,
+    gx: f32,
+    gy: f32,
+    size_px: f32,
+    aspect_x: f32,
+    shear_x: f32,
+    radius: f32,
+    add_serifs: bool,
+    c: Rgba8,
+) {
+    let strokes = glyph_strokes_for(b)
+    if strokes.is_empty() || c.a == 0u8 { return }
+    let bs: [u8] = strokes
+    let n = bs.len / 4u64
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 4u64
+        let u0 = coord_digit(bs[base])
+        let v0 = coord_digit(bs[base + 1u64])
+        let u1 = coord_digit(bs[base + 2u64])
+        let v1 = coord_digit(bs[base + 3u64])
+
+        // Shear relative to baseline (v = 1.0) so top leans right when shear_x < 0
+        let sx0 = gx + (u0 * aspect_x - (1.0f32 - v0) * shear_x) * size_px
+        let sy0 = gy + v0 * size_px
+        let sx1 = gx + (u1 * aspect_x - (1.0f32 - v1) * shear_x) * size_px
+        let sy1 = gy + v1 * size_px
+        draw_aa_capsule(mut fb, sx0, sy0, sx1, sy1, radius, c)
+
+        // Subtle horizontal serif ticks on near-vertical stems at cap-height or baseline
+        if add_serifs && (u1 - u0).abs() < 0.06f32 && (v1 - v0).abs() >= 0.45f32 {
+            let sw = size_px * 0.11f32 * aspect_x
+            let sr = radius * 0.72f32
+            if v0 <= 0.05f32 || (v0 >= 0.35f32 && v0 <= 0.45f32) {
+                draw_aa_capsule(mut fb, sx0 - sw, sy0, sx0 + sw, sy0, sr, c)
+            }
+            if v1 >= 0.95f32 && v1 <= 1.05f32 {
+                draw_aa_capsule(mut fb, sx1 - sw, sy1, sx1 + sw, sy1, sr, c)
+            }
+        }
+        i += 1u64
+    }
+}

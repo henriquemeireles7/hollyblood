@@ -1,0 +1,365 @@
+/// Headless JSON CLI subcommands for `hollyblood film` (`build|verify|beats|render|still|project|qa|measure`).
+namespace hollyblood.cli
+
+/// Collects every repeatable `--flag <value>` occurrence in order (e.g. multiple `--set k=v` flags).
+pub fn flag_all_str(args: [str], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len {
+        if args[i] == name && (i + 1u64) < args.len {
+            out.push(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn parse_set_params(args: [str]) -> Result<Vec<hollyblood.motion.FilmParam>, str> {
+    let raw_sets = flag_all_str(args, "--set")
+    if raw_sets.len() > hollyblood.motion.FILM_MAX_PARAMS {
+        return .Err("too many --set params (max ${hollyblood.motion.FILM_MAX_PARAMS})")
+    }
+    let out: Vec<hollyblood.motion.FilmParam> = Vec.with_capacity(raw_sets.len())
+    let i: u64 = 0u64
+    while i < raw_sets.len() {
+        out.push(hollyblood.motion.parse_film_param_kv(raw_sets[i])?)
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+priv fn build_film_spec_from_flags(args: [str]) -> Result<hollyblood.motion.FilmSpec, str> needs { std.sys.Fs } {
+    let cli_params = parse_set_params(args)?
+    let spec_path = flag_str(args, "--spec", "")
+    if !spec_path.is_empty() {
+        let raw = read_safe_text_file(spec_path, "film_spec")?
+        let dec = try std.json.decode<hollyblood.motion.FilmSpec>(raw)
+        return match dec {
+            .Ok(spec) => .Ok(spec)
+            .Err(std.json.Bad { at, .. }) => .Err("invalid film spec JSON at byte ${at}")
+        }
+    }
+    let proj_path = flag_str(args, "--project", "")
+    if !proj_path.is_empty() {
+        let raw = read_safe_text_file(proj_path, "film_project")?
+        let checked = hollyblood.motion.film_project_check(raw, "load", proj_path)?
+        let merged = checked.manifest.spec
+        let i: u64 = 0u64
+        while i < cli_params.len() {
+            merged.params.push(hollyblood.motion.FilmParam {
+                key: cli_params[i].key.clone(),
+                value: cli_params[i].value.clone(),
+            })
+            i += 1u64
+        }
+        return .Ok(merged)
+    }
+    let width = flag_u32(args, "--width", 1280u32)?
+    let height = flag_u32(args, "--height", 720u32)?
+    let fps = flag_u32(args, "--fps", 30u32)?
+    let duration_ms = flag_u64(args, "--duration-ms", 2000u64)?
+    let bpm = flag_f64(args, "--bpm", 120.0)?
+    let beats_per_bar = flag_u32(args, "--beats-per-bar", 4u32)?
+    let seed = flag_u64(args, "--seed", 42u64)?
+    .Ok(hollyblood.motion.FilmSpec {
+        template: flag_str(args, "--template", "liquid_splash"),
+        width,
+        height,
+        fps,
+        duration_ms,
+        bpm,
+        beats_per_bar,
+        seed,
+        grade: flag_str(args, "--grade", "agx"),
+        backend: flag_str(args, "--backend", "auto"),
+        params: move cli_params,
+    })
+}
+
+priv fn cmd_film_build(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let spec = match build_film_spec_from_flags(args) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_film_spec", e)
+    }
+    let out_path = flag_str(args, "--out", "")
+    match hollyblood.motion.film_build(spec, out_path) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("film_build_failed", e)
+    }
+}
+
+priv fn cmd_film_verify(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Clock } {
+    let spec = match build_film_spec_from_flags(args) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_film_spec", e)
+    }
+    match hollyblood.motion.film_verify(spec) {
+        .Ok(res) => {
+            let code = if res.passed { 0u8 } else { 1u8 }
+            (code, std.json.encode(res))
+        }
+        .Err(e) => err_json("film_verify_failed", e)
+    }
+}
+
+priv fn cmd_film_beats(args: [str]) -> (u8, str) needs { std.sys.Fs } {
+    let spec = match build_film_spec_from_flags(args) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_film_spec", e)
+    }
+    match hollyblood.motion.film_beats(spec) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("film_beats_failed", e)
+    }
+}
+
+priv fn cmd_film_still(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out_png = flag_str(args, "--out", "")
+    if out_png.is_empty() {
+        return err_json("missing_out", "usage: hollyblood film still --out <png_path> [--template <name>] [--at fN|Nms] [--set k=v ...] [--draft]")
+    }
+    let spec = match build_film_spec_from_flags(args) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_film_spec", e)
+    }
+    let at_raw = flag_str(args, "--at", "")
+    let selector = if !at_raw.is_empty() { at_raw } else { flag_str(args, "--frame", "0") }
+    let quality = hollyblood.core.render_quality_from_flag(flag_bool(args, "--draft"))
+    match hollyblood.motion.film_still_quality(spec, selector, out_png, quality) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("film_still_failed", e)
+    }
+}
+
+priv fn cmd_film_render(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out_mp4 = flag_str(args, "--out", "")
+    if out_mp4.is_empty() {
+        return err_json("missing_out", "usage: hollyblood film render --out <mp4_path> [--template <name>] [--set k=v ...] [--draft]")
+    }
+    let spec = match build_film_spec_from_flags(args) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_film_spec", e)
+    }
+    let quality = hollyblood.core.render_quality_from_flag(flag_bool(args, "--draft"))
+    match hollyblood.motion.film_render_quality(spec, out_mp4, quality) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("film_render_failed", e)
+    }
+}
+
+priv fn cmd_film_project(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if args.is_empty() {
+        return err_json("missing_subcommand", "usage: hollyblood film project <init|validate|inspect> ...")
+    }
+    let action = hollyblood.core.ascii_lower_trim(args[0u64])
+    let rest = slice_args(args, 1u64)
+    let rest_view = rest.view_of()
+    match action {
+        "init" => {
+            let spec = match build_film_spec_from_flags(rest_view) {
+                .Ok(s) => s
+                .Err(e) => return err_json("bad_film_spec", e)
+            }
+            let out_path = flag_str(rest_view, "--out", "")
+            match hollyblood.motion.film_project_init(spec, out_path) {
+                .Ok(res) => (0u8, std.json.encode(res))
+                .Err(e) => err_json("film_project_failed", e)
+            }
+        }
+        "validate" | "inspect" => {
+            let file_path = flag_str(rest_view, "--file", "")
+            let target = if !file_path.is_empty() { file_path } else if rest_view.len > 0u64 && !rest_view[0u64].starts_with("-") { rest_view[0u64].clone() } else { "" }
+            if target.is_empty() {
+                return err_json("missing_file", "usage: hollyblood film project ${action} --file <manifest.json>")
+            }
+            let raw = match read_safe_text_file(target, "film_project") {
+                .Ok(txt) => txt
+                .Err(e) => return err_json("film_project_read_failed", e)
+            }
+            match hollyblood.motion.film_project_check(raw, action, target) {
+                .Ok(res) => (0u8, std.json.encode(res))
+                .Err(e) => err_json("film_project_invalid", e)
+            }
+        }
+        _ => err_json("unknown_subcommand", "unknown film project action: ${args[0u64]} (expected init|validate|inspect)")
+    }
+}
+
+priv fn cmd_film_qa(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Clock } {
+    let spec = match build_film_spec_from_flags(args) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_film_spec", e)
+    }
+    let samples = match flag_u32(args, "--samples", 5u32) {
+        .Ok(v) => v
+        .Err(e) => return err_json("bad_flag", e)
+    }
+    match hollyblood.motion.film_qa(spec, samples) {
+        .Ok(res) => {
+            let code = if res.passed { 0u8 } else { 1u8 }
+            (code, std.json.encode(res))
+        }
+        .Err(e) => err_json("film_qa_failed", e)
+    }
+}
+
+priv fn cmd_film_measure(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Clock } {
+    if args.is_empty() {
+        return err_json("missing_subcommand", "usage: hollyblood film measure <solve-color|probe|diff> ...")
+    }
+    let action = hollyblood.core.ascii_lower_trim(args[0u64])
+    let rest = slice_args(args, 1u64)
+    let rv = rest.view_of()
+    match action {
+        "solve-color" | "solve_color" => {
+            let hex = flag_str(rv, "--hex", "")
+            let target = if !hex.is_empty() { hex } else if rv.len > 0u64 && !rv[0u64].starts_with("-") { rv[0u64].clone() } else { "" }
+            if target.is_empty() {
+                return err_json("missing_hex", "usage: hollyblood film measure solve-color --hex #RRGGBB [--exposure 0.0] [--punchy]")
+            }
+            let exp = match flag_f64(rv, "--exposure", 0.0) {
+                .Ok(v) => v.to_f32()
+                .Err(e) => return err_json("bad_flag", e)
+            }
+            let punchy = flag_bool(rv, "--punchy")
+            match hollyblood.motion.film_measure_solve_color(target, exp, punchy) {
+                .Ok(res) => (0u8, std.json.encode(res))
+                .Err(e) => err_json("film_measure_failed", e)
+            }
+        }
+        "probe" => {
+            let spec = match build_film_spec_from_flags(rv) {
+                .Ok(s) => s
+                .Err(e) => return err_json("bad_film_spec", e)
+            }
+            let at_raw = flag_str(rv, "--at", "f0")
+            match hollyblood.motion.film_measure_probe_frame(spec, at_raw) {
+                .Ok(res) => (0u8, std.json.encode(res))
+                .Err(e) => err_json("film_measure_failed", e)
+            }
+        }
+        "diff" => {
+            let spec = match build_film_spec_from_flags(rv) {
+                .Ok(s) => s
+                .Err(e) => return err_json("bad_film_spec", e)
+            }
+            let at_a = flag_str(rv, "--a", "f0")
+            let at_b = flag_str(rv, "--b", "f1")
+            match hollyblood.motion.film_measure_diff_spec(spec, at_a, at_b) {
+                .Ok(res) => (0u8, std.json.encode(res))
+                .Err(e) => err_json("film_measure_failed", e)
+            }
+        }
+        _ => err_json("unknown_subcommand", "unknown film measure action: ${args[0u64]} (expected solve-color|probe|diff)")
+    }
+}
+
+priv fn cmd_film_shards_range(rv: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out_mp4 = flag_str(rv, "--out", "")
+    if out_mp4.is_empty() {
+        return err_json("missing_out", "usage: hollyblood film shards render-range --start <n> --end <n> --out <mp4> [--template liquid_splash ...]")
+    }
+    let spec = match build_film_spec_from_flags(rv) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_film_spec", e)
+    }
+    let start_f = match flag_u64(rv, "--start", 0u64) {
+        .Ok(v) => v
+        .Err(e) => return err_json("bad_flag", e)
+    }
+    let end_f = match flag_u64(rv, "--end", 1u64) {
+        .Ok(v) => v
+        .Err(e) => return err_json("bad_flag", e)
+    }
+    match hollyblood.motion.render_film_frame_range_mp4(spec, start_f, end_f, out_mp4) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("film_shard_range_failed", e)
+    }
+}
+
+priv fn cmd_film_shards_run(rv: [str], mode_override: str) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out_mp4 = flag_str(rv, "--out", "")
+    let shard_dir = flag_str(rv, "--shard-dir", "")
+    if out_mp4.is_empty() || shard_dir.is_empty() {
+        return err_json("missing_args", "usage: hollyblood film shards <plan|run> --out <mp4> --shard-dir <dir> [--shards 4] [--workers N] [--mode plan_only|local_direct|local_parallel|bloodserver_balance]")
+    }
+    let spec = match build_film_spec_from_flags(rv) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_film_spec", e)
+    }
+    let shard_count = match flag_u64(rv, "--shards", 4u64) {
+        .Ok(v) => v
+        .Err(e) => return err_json("bad_flag", e)
+    }
+    let mode_raw = if !mode_override.is_empty() { mode_override } else { flag_str(rv, "--mode", "local_direct") }
+    let mode = match hollyblood.motion.parse_shard_exec_mode(mode_raw) {
+        .Ok(m) => m
+        .Err(e) => return err_json("bad_flag", e)
+    }
+    let workers = match flag_u64(rv, "--workers", 0u64) {
+        .Ok(v) => v
+        .Err(e) => return err_json("bad_flag", e)
+    }
+    let run = if mode == hollyblood.motion.ShardExecMode.LocalParallel {
+        hollyblood.motion.execute_parallel_film_render(
+            spec, shard_count, out_mp4, shard_dir, hollyblood.motion.ShardPoolOptions { max_workers: workers },
+        )
+    } else {
+        hollyblood.motion.execute_distributed_film_render(spec, shard_count, mode, out_mp4, shard_dir)
+    }
+    match run {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("film_shards_failed", e)
+    }
+}
+
+priv fn cmd_film_shards(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if args.is_empty() {
+        return err_json("missing_subcommand", "usage: hollyblood film shards <plan|render-range|run|stitch|workers> ...")
+    }
+    let action = hollyblood.core.ascii_lower_trim(args[0u64])
+    let rest = slice_args(args, 1u64)
+    let rv = rest.view_of()
+    match action {
+        "workers" => (0u8, std.json.encode(hollyblood.motion.probe_bloodserver_workers()))
+        "plan" => cmd_film_shards_run(rv, "plan_only")
+        "run" => cmd_film_shards_run(rv, "")
+        "render-range" | "render_range" => cmd_film_shards_range(rv)
+        "stitch" => {
+            let out_mp4 = flag_str(rv, "--out", "")
+            let inputs = flag_all_str(rv, "--in")
+            if out_mp4.is_empty() || inputs.is_empty() {
+                return err_json("missing_args", "usage: hollyblood film shards stitch --in <shard0.mp4> --in <shard1.mp4> --out <final.mp4>")
+            }
+            match hollyblood.motion.stitch_shard_mp4s(inputs.view_of(), out_mp4) {
+                .Ok(res) => (0u8, std.json.encode(res))
+                .Err(e) => err_json("film_shard_stitch_failed", e)
+            }
+        }
+        _ => err_json("unknown_subcommand", "unknown film shards action: ${args[0u64]} (expected workers|plan|render-range|run|stitch)")
+    }
+}
+
+/// Dispatches `hollyblood film <build|verify|beats|render|still|project|qa|measure|scene|shards>`.
+pub fn dispatch_film(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if args.is_empty() {
+        return err_json("missing_subcommand", "usage: hollyblood film <build|verify|beats|render|still|project|qa|measure|scene|shards>")
+    }
+    let sub = hollyblood.core.ascii_lower_trim(args[0u64])
+    let rest = slice_args(args, 1u64)
+    match sub {
+        "build" => cmd_film_build(rest.view_of())
+        "verify" => cmd_film_verify(rest.view_of())
+        "beats" => cmd_film_beats(rest.view_of())
+        "still" => cmd_film_still(rest.view_of())
+        "render" => cmd_film_render(rest.view_of())
+        "project" => cmd_film_project(rest.view_of())
+        "scene" => cmd_scene(rest.view_of(), false)
+        "qa" => if flag_bool(rest.view_of(), "--scene") { cmd_scene(rest.view_of(), true) } else { cmd_film_qa(rest.view_of()) }
+        "measure" => cmd_film_measure(rest.view_of())
+        "shards" => cmd_film_shards(rest.view_of())
+        _ => err_json("unknown_subcommand", "unknown film subcommand: ${args[0u64]} (expected build|verify|beats|render|still|project|qa|measure|scene|shards)")
+    }
+}

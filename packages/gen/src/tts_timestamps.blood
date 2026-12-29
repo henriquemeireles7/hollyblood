@@ -1,0 +1,156 @@
+/// Timestamped TTS helpers: `with-timestamps` endpoint/payload builders and parsers that fold
+/// character-level alignment or forced-alignment word lists into `hollyblood.core.AlignedWord`.
+namespace hollyblood.gen
+
+pub const ELEVENLABS_FORCED_ALIGNMENT_URL: str = "https://api.elevenlabs.io/v1/forced-alignment"
+const MAX_TTS_LINE_CHARS: u64 = 5_000u64
+
+priv fn is_safe_voice_id_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+/// Validates a provider voice id (1..=64 bytes of `[A-Za-z0-9_-]`) so it is safe to place in a URL path.
+pub fn validate_voice_id(voice_id: str) -> Result<str, str> {
+    let v = voice_id.trim()
+    if v.is_empty() || v.len() > 64u64 {
+        return .Err("voice_id must be 1..=64 characters")
+    }
+    let bs: [u8] = v
+    for b in bs {
+        if !is_safe_voice_id_byte(b) {
+            return .Err("voice_id may only contain A-Z, a-z, 0-9, '_' or '-'")
+        }
+    }
+    .Ok(v.clone())
+}
+
+/// Builds the timestamped TTS endpoint `<base>/<voice_id>/with-timestamps` for a voice adapter.
+pub fn timestamped_tts_endpoint(adapter: ProviderAdapterSpec, voice_id: str) -> Result<str, str> {
+    if adapter.modality != .Voice {
+        return .Err("timestamped TTS requires a voice adapter")
+    }
+    if adapter.provider != "elevenlabs" {
+        return .Err("timestamped TTS is only wired for elevenlabs (got ${adapter.provider})")
+    }
+    let vid = validate_voice_id(voice_id)?
+    let base = if adapter.endpoint_url.ends_with("/") {
+        adapter.endpoint_url[0u64..(adapter.endpoint_url.len() - 1u64)].clone()
+    } else {
+        adapter.endpoint_url.clone()
+    }
+    .Ok("${base}/${vid}/with-timestamps")
+}
+
+/// Builds the JSON body for a timestamped TTS line: `text`, `model_id` and optional raw `voice_settings`.
+pub fn build_timestamped_tts_payload(text: str, model: str, voice_settings_json: str) -> Result<str, str> {
+    let clean = text.trim()
+    if clean.is_empty() { return .Err("dialogue line text must not be empty") }
+    if clean.len() > MAX_TTS_LINE_CHARS { return .Err("dialogue line exceeds ${MAX_TTS_LINE_CHARS} characters") }
+    let w = std.json.Writer.with_capacity(clean.len() + 96u64)
+    w.begin_object()
+    w.field_str("text", sanitize_output(clean))
+    w.field_str("model_id", model)
+    let vs = voice_settings_json.trim()
+    if !vs.is_empty() {
+        let .Ok(obj) = try std.json.Value.parse(vs) else { return .Err("invalid voice settings JSON") }
+        if !obj.is_object() { return .Err("voice settings must be an object") }
+        let raw_res = try w.field_raw("voice_settings", vs)
+        if raw_res is .Err(_) {
+            return .Err("voice_settings_json must be a valid JSON object")
+        }
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Returns the encoded `alignment` (or `normalized_alignment`) object from a provider JSON body, else `""`.
+pub fn extract_alignment_json(v: std.json.Value) -> str {
+    if (try v.get("alignment")) is .Ok(a) {
+        if a.is_object() { return a.encode() }
+    }
+    if (try v.get("normalized_alignment")) is .Ok(n) {
+        if n.is_object() { return n.encode() }
+    }
+    ""
+}
+
+priv fn json_str_list(v: std.json.Value, key: str) -> Result<Vec<str>, str> {
+    let .Ok(arr) = try v.get(key) else { return .Err("alignment missing '${key}'") }
+    if !arr.is_array() { return .Err("alignment '${key}' must be an array") }
+    let out: Vec<str> = Vec.with_capacity(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let .Ok(item) = try arr.at(i) else { return .Err("alignment '${key}' index out of range") }
+        let .Some(s) = item.as_str() else { return .Err("alignment '${key}' must contain strings") }
+        out.push(s)
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+priv fn json_f64_list(v: std.json.Value, key: str) -> Result<Vec<f64>, str> {
+    let .Ok(arr) = try v.get(key) else { return .Err("alignment missing '${key}'") }
+    if !arr.is_array() { return .Err("alignment '${key}' must be an array") }
+    let out: Vec<f64> = Vec.with_capacity(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let .Ok(item) = try arr.at(i) else { return .Err("alignment '${key}' index out of range") }
+        let .Some(f) = item.as_f64() else { return .Err("alignment '${key}' must contain numbers") }
+        out.push(f)
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+/// Parses a character alignment (`characters`, `character_start_times_seconds`, `character_end_times_seconds`)
+/// either as a bare object or nested under `alignment` / `normalized_alignment`, into word timings.
+pub fn parse_tts_alignment_json(raw: str, speaker_id: str) -> Result<Vec<hollyblood.core.AlignedWord>, str> {
+    let .Ok(root) = try std.json.Value.parse(raw) else { return .Err("alignment is not valid JSON") }
+    let nested = extract_alignment_json(root)
+    let obj = if nested.is_empty() {
+        root
+    } else {
+        let .Ok(inner) = try std.json.Value.parse(nested) else { return .Err("alignment is not valid JSON") }
+        inner
+    }
+    let chars = json_str_list(obj, "characters")?
+    let starts = json_f64_list(obj, "character_start_times_seconds")?
+    let ends = json_f64_list(obj, "character_end_times_seconds")?
+    hollyblood.core.words_from_char_alignment(chars.view_of(), starts.view_of(), ends.view_of(), speaker_id)
+}
+
+priv fn json_num_or(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    let .Ok(field) = try v.get(key) else { return fallback }
+    field.as_f64() ?? fallback
+}
+
+/// Parses a forced-alignment response `{ "words": [{ "text", "start", "end", "loss"? }] }` into word timings.
+/// Confidence is `1 / (1 + loss)` when a `loss` is present, else `1.0`.
+pub fn parse_forced_alignment_words(raw: str, speaker_id: str) -> Result<Vec<hollyblood.core.AlignedWord>, str> {
+    let .Ok(root) = try std.json.Value.parse(raw) else { return .Err("forced alignment is not valid JSON") }
+    let .Ok(words) = try root.get("words") else { return .Err("forced alignment missing 'words'") }
+    if !words.is_array() { return .Err("forced alignment 'words' must be an array") }
+    let out: Vec<hollyblood.core.AlignedWord> = []
+    let i: u64 = 0u64
+    while i < words.len() {
+        let .Ok(w) = try words.at(i) else { return .Err("forced alignment index out of range") }
+        let text = match try w.get("text") {
+            .Ok(t) => (t.as_str() ?? "").trim().clone()
+            .Err(_) => ""
+        }
+        if !text.is_empty() {
+            let start = hollyblood.core.seconds_to_ms(json_num_or(w, "start", 0.0))
+            let end = hollyblood.core.seconds_to_ms(json_num_or(w, "end", 0.0))
+            let loss = json_num_or(w, "loss", 0.0)
+            out.push(hollyblood.core.AlignedWord {
+                text: text,
+                start_ms: start,
+                end_ms: if end < start { start } else { end },
+                confidence: if loss > 0.0 { 1.0 / (1.0 + loss) } else { 1.0 },
+                speaker_id: speaker_id.clone(),
+            })
+        }
+        i += 1u64
+    }
+    .Ok(out)
+}

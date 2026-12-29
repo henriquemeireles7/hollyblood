@@ -1,0 +1,739 @@
+/// Remotion-style frame-pure Composition, Sequence, damped harmonic oscillator `spring`,
+/// `interpolate`, `interpolate_stops`, and linear-light `interpolate_hex_color` API.
+namespace hollyblood.motion
+
+pub const MAX_COMPOSITION_SEQUENCES: u64 = 64u64
+pub const MAX_SEQUENCE_PLATE_ITEMS: u64 = 8u64
+pub const MAX_PLATE_ITEM_BYTES: u64 = 160u64
+priv const LAYER_OVERSCAN_TOP: u32 = 36u32
+priv const LAYER_OVERSCAN_BOT: u32 = 8u32
+
+@derive(Copy, Eq, Show)
+pub struct SpringConfig {
+    pub mass: f64 = 1.0
+    pub stiffness: f64 = 100.0
+    pub damping: f64 = 10.0
+    pub overshoot_clamping: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExtrapolateMode {
+    Clamp
+    Extend
+    Identity
+}
+
+@derive(Copy, Eq, Show)
+pub enum SequenceLayerKind {
+    Morph
+    Chart
+    CodeDiff
+    Typography
+    Badge
+    Shape
+    PlateHtml
+    PlateSvg
+    Backdrop
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SequenceSpec {
+    pub at: str = ""
+    pub offset_ms: i64 = 0i64
+    pub steps: Vec<CodeDiffStep> = []
+    pub morph_from: Vec<CubicKnot> = []
+    pub morph_to: Vec<CubicKnot> = []
+    pub chart: ChartLayerSpec = ChartLayerSpec {}
+    pub x_signal: str = ""
+    pub y_signal: str = ""
+    pub width_px: f64 = 0.0
+    pub height_px: f64 = 0.0
+    pub rms_gain: f64 = 0.0
+    pub id: str = "seq-1"
+    pub from_frame: u64 = 0u64
+    pub duration_in_frames: u64 = 60u64
+    pub kind: str = "typography"
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub badge: str = ""
+    pub font_role: str = "condensed_display"
+    pub x_pct: f64 = 0.08
+    pub y_pct: f64 = 0.42
+    pub font_size_px: f64 = 64.0
+    pub accent_hex: str = "#FF3B5C"
+    pub fg_hex: str = "#F5F7FF"
+    pub stroke_hex: str = ""
+    pub stroke_width_px: f64 = 0.0
+    pub spring_enter: bool = true
+    pub enter_frames: u64 = 18u64
+    pub exit_frames: u64 = 10u64
+    pub theme_preset: str = "obsidian"
+    pub theme_mode: str = "dark"
+    pub plate_template: str = "title_card"
+    pub plate_items: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompositionSpec {
+    pub events: Vec<TimeEvent> = []
+    pub beats_ms: Vec<u64> = []
+    pub words_ms: Vec<u64> = []
+    pub rms: Vec<f64> = []
+    pub id: str = "comp-1"
+    pub width: u32 = 1280u32
+    pub height: u32 = 720u32
+    pub fps: u32 = 30u32
+    pub duration_in_frames: u64 = 60u64
+    pub bg_hex: str = "#0B0F1A"
+    pub accent_hex: str = "#FF3B5C"
+    pub fg_hex: str = "#F5F7FF"
+    pub theme_preset: str = "obsidian"
+    pub theme_mode: str = "dark"
+    pub sequences: Vec<SequenceSpec> = []
+}
+
+pub fn sequence_layer_kind_name(kind: SequenceLayerKind) -> str {
+    match kind {
+        .Morph => "morph"
+        .Chart => "chart"
+        .CodeDiff => "code_diff"
+        .Typography => "typography"
+        .Badge => "badge"
+        .Shape => "shape"
+        .PlateHtml => "plate_html"
+        .PlateSvg => "plate_svg"
+        .Backdrop => "backdrop"
+    }
+}
+
+pub fn parse_sequence_layer_kind(raw: str) -> Result<SequenceLayerKind, str> {
+    let key = hollyblood.core.ascii_lower_trim(raw)
+    match key {
+        "morph" => .Ok(.Morph)
+        "chart" => .Ok(.Chart)
+        "code_diff" => .Ok(.CodeDiff)
+        "typography" => .Ok(.Typography)
+        "badge" => .Ok(.Badge)
+        "shape" => .Ok(.Shape)
+        "plate_html" | "platehtml" => .Ok(.PlateHtml)
+        "plate_svg" | "platesvg" => .Ok(.PlateSvg)
+        "backdrop" => .Ok(.Backdrop)
+        _ => .Err("unsupported sequence layer kind: ${raw}")
+    }
+}
+
+/// Exact analytical damped harmonic oscillator spring (`x(0)=0, x'(0)=0 -> 1`).
+/// Handles underdamped (`zeta < 1`), critically damped (`zeta == 1`), and overdamped (`zeta > 1`).
+pub fn spring_value(frame: f64, fps: f64, cfg: SpringConfig) -> f64 {
+    if !std.f64.is_finite(frame) || !std.f64.is_finite(fps) || frame <= 0.0 || fps <= 0.0 {
+        return 0.0
+    }
+    let m = if cfg.mass > 1e-6 && std.f64.is_finite(cfg.mass) { cfg.mass } else { 1.0 }
+    let k = if cfg.stiffness > 1e-6 && std.f64.is_finite(cfg.stiffness) { cfg.stiffness } else { 100.0 }
+    let c = if cfg.damping >= 0.0 && std.f64.is_finite(cfg.damping) { cfg.damping } else { 10.0 }
+
+    let t = frame / fps
+    let w0 = std.f64.sqrt(k / m)
+    let zeta = c / (2.0 * std.f64.sqrt(k * m))
+    let disp = if zeta < 1.0 - 1e-6 {
+        let wd = w0 * std.f64.sqrt(1.0 - zeta * zeta)
+        let decay = std.f64.exp(-zeta * w0 * t)
+        decay * (std.f64.cos(wd * t) + (zeta * w0 / wd) * std.f64.sin(wd * t))
+    } else if zeta <= 1.0 + 1e-6 {
+        std.f64.exp(-w0 * t) * (1.0 + w0 * t)
+    } else {
+        let s = std.f64.sqrt(zeta * zeta - 1.0)
+        let r1 = -w0 * (zeta - s)
+        let r2 = -w0 * (zeta + s)
+        (r2 * std.f64.exp(r1 * t) - r1 * std.f64.exp(r2 * t)) / (r2 - r1)
+    }
+    let val = 1.0 - disp
+    if !std.f64.is_finite(val) {
+        return 1.0
+    }
+    if cfg.overshoot_clamping {
+        return std.num.clamp<f64>(val, 0.0, 1.0)
+    }
+    val
+}
+
+/// Remotion-style linear `interpolate` with left/right extrapolation (`Clamp`, `Extend`, `Identity`).
+pub fn interpolate(
+    input: f64,
+    in_min: f64,
+    in_max: f64,
+    out_min: f64,
+    out_max: f64,
+    left: ExtrapolateMode,
+    right: ExtrapolateMode,
+) -> f64 {
+    if !std.f64.is_finite(input) || !std.f64.is_finite(in_min) || !std.f64.is_finite(in_max) {
+        return out_min
+    }
+    let span = in_max - in_min
+    if span == 0.0 {
+        return out_min
+    }
+    let t = (input - in_min) / span
+    if t < 0.0 {
+        return match left {
+            .Clamp => out_min
+            .Identity => input
+            .Extend => out_min + t * (out_max - out_min)
+        }
+    }
+    if t > 1.0 {
+        return match right {
+            .Clamp => out_max
+            .Identity => input
+            .Extend => out_min + t * (out_max - out_min)
+        }
+    }
+    out_min + t * (out_max - out_min)
+}
+
+/// Multi-stop piecewise linear interpolation across monotonically increasing `in_range`.
+pub fn interpolate_stops(
+    input: f64,
+    in_range: [f64],
+    out_range: [f64],
+    left: ExtrapolateMode,
+    right: ExtrapolateMode,
+) -> Result<f64, str> {
+    if in_range.len < 2u64 || in_range.len != out_range.len {
+        return .Err("interpolate_stops requires matching ranges of length >= 2")
+    }
+    let i: u64 = 0u64
+    while i < in_range.len {
+        if !std.f64.is_finite(in_range[i]) || !std.f64.is_finite(out_range[i]) {
+            return .Err("interpolate_stops ranges must be finite")
+        }
+        if i > 0u64 && in_range[i] <= in_range[i - 1u64] {
+            return .Err("interpolate_stops in_range must be strictly increasing")
+        }
+        i += 1u64
+    }
+    let last = in_range.len - 1u64
+    if input <= in_range[0u64] {
+        return .Ok(interpolate(input, in_range[0u64], in_range[1u64], out_range[0u64], out_range[1u64], left, right))
+    }
+    if input >= in_range[last] {
+        return .Ok(interpolate(input, in_range[last - 1u64], in_range[last], out_range[last - 1u64], out_range[last], left, right))
+    }
+    let s: u64 = 0u64
+    while s < last {
+        if input >= in_range[s] && input <= in_range[s + 1u64] {
+            return .Ok(interpolate(input, in_range[s], in_range[s + 1u64], out_range[s], out_range[s + 1u64], left, right))
+        }
+        s += 1u64
+    }
+    .Ok(out_range[last])
+}
+
+/// Interpolates between two `#RRGGBB` colors in linear light via `Transfer.Srgb`.
+pub fn interpolate_hex_color(t01: f32, hex_a: str, hex_b: str) -> Result<str, str> {
+    if !bloodui.themes.is_safe_hex_color(hex_a) {
+        return .Err("invalid hex_a color: ${hex_a}")
+    }
+    if !bloodui.themes.is_safe_hex_color(hex_b) {
+        return .Err("invalid hex_b color: ${hex_b}")
+    }
+    let ca: Option<bloodkit.visual.Rgb> = try {
+        Option.Some(bloodkit.visual.parse_hex_rgb(hex_a)?)
+    } catch {
+        bloodkit.visual.VisualError { .. } => Option.None
+    }
+    let .Some(rgb_a) = ca else {
+        return .Err("invalid hex_a color: ${hex_a}")
+    }
+    let cb: Option<bloodkit.visual.Rgb> = try {
+        Option.Some(bloodkit.visual.parse_hex_rgb(hex_b)?)
+    } catch {
+        bloodkit.visual.VisualError { .. } => Option.None
+    }
+    let .Some(rgb_b) = cb else {
+        return .Err("invalid hex_b color: ${hex_b}")
+    }
+    let lin_a = srgb_u8_to_linear_rgb(rgb_a.r, rgb_a.g, rgb_a.b)
+    let lin_b = srgb_u8_to_linear_rgb(rgb_b.r, rgb_b.g, rgb_b.b)
+    let mixed = lerp_linear_rgb(lin_a, lin_b, clamp01(t01))
+    .Ok(rgb_u8_to_hex(linear_to_srgb_u8(mixed.r), linear_to_srgb_u8(mixed.g), linear_to_srgb_u8(mixed.b)))
+}
+
+/// Returns the local frame offset `global_frame - seq.from_frame` when `seq` is active, else `None`.
+pub fn sequence_local_frame(seq: SequenceSpec, global_frame: u64) -> Option<u64> {
+    if seq.duration_in_frames == 0u64 || global_frame < seq.from_frame {
+        return .None
+    }
+    let local = global_frame - seq.from_frame
+    if local >= seq.duration_in_frames {
+        return .None
+    }
+    .Some(local)
+}
+
+priv fn validate_sequence_geometry(seq: SequenceSpec) -> Result<bool, str> {
+    if seq.duration_in_frames == 0u64 || seq.duration_in_frames > MAX_MOTION_TOTAL_FRAMES || seq.from_frame > MAX_MOTION_TOTAL_FRAMES {
+        return .Err("sequence '${seq.id}' timing bounds out of range")
+    }
+    if !std.f64.is_finite(seq.x_pct) || !std.f64.is_finite(seq.y_pct) || !std.f64.is_finite(seq.font_size_px) || !std.f64.is_finite(seq.stroke_width_px) {
+        return .Err("sequence '${seq.id}' coordinates, font_size_px, and stroke_width_px must be finite")
+    }
+    if seq.x_pct < -4.0 || seq.x_pct > 4.0 || seq.y_pct < -4.0 || seq.y_pct > 4.0 {
+        return .Err("sequence '${seq.id}' x_pct/y_pct must be in -4.0..=4.0")
+    }
+    if seq.font_size_px < 6.0 || seq.font_size_px > 420.0 {
+        return .Err("sequence '${seq.id}' font_size_px must be in 6..=420")
+    }
+    if seq.stroke_width_px < 0.0 || seq.stroke_width_px > 64.0 {
+        return .Err("sequence '${seq.id}' stroke_width_px must be in 0..=64")
+    }
+    .Ok(true)
+}
+
+priv fn validate_sequence_text_and_items(seq: SequenceSpec) -> Result<bool, str> {
+    if seq.title.len() > MAX_TITLE_BYTES || seq.subtitle.len() > MAX_SUBTITLE_BYTES || seq.badge.len() > MAX_BADGE_BYTES {
+        return .Err("sequence '${seq.id}' text exceeds max byte bounds")
+    }
+    if has_xml_ctrl_byte(seq.id) || has_xml_ctrl_byte(seq.title) || has_xml_ctrl_byte(seq.subtitle) || has_xml_ctrl_byte(seq.badge) {
+        return .Err("sequence '${seq.id}' contains illegal XML control bytes")
+    }
+    if seq.plate_items.len() > MAX_SEQUENCE_PLATE_ITEMS {
+        return .Err("sequence '${seq.id}' plate_items exceeds max cap (${MAX_SEQUENCE_PLATE_ITEMS})")
+    }
+    for item in seq.plate_items {
+        if item.len() > MAX_PLATE_ITEM_BYTES || has_xml_ctrl_byte(item) {
+            return .Err("sequence '${seq.id}' plate_item exceeds byte limit or contains illegal XML control bytes")
+        }
+    }
+    .Ok(true)
+}
+
+priv fn validate_sequence_spec(seq: SequenceSpec) -> Result<bool, str> {
+    let kind = parse_sequence_layer_kind(seq.kind)?
+    let _ = parse_font_role(seq.font_role)?
+    let _ = validate_graphics(seq)?
+    let _ = validate_signals(seq)?
+    let _ = validate_sequence_geometry(seq)?
+    let _ = validate_sequence_text_and_items(seq)?
+    if !seq.accent_hex.is_empty() && !bloodui.themes.is_safe_hex_color(seq.accent_hex) {
+        return .Err("sequence '${seq.id}' invalid accent_hex: ${seq.accent_hex}")
+    }
+    if !seq.fg_hex.is_empty() && !bloodui.themes.is_safe_hex_color(seq.fg_hex) {
+        return .Err("sequence '${seq.id}' invalid fg_hex: ${seq.fg_hex}")
+    }
+    if !seq.stroke_hex.is_empty() && !bloodui.themes.is_safe_hex_color(seq.stroke_hex) {
+        return .Err("sequence '${seq.id}' invalid stroke_hex: ${seq.stroke_hex}")
+    }
+    if !seq.theme_preset.is_empty() || !seq.theme_mode.is_empty() {
+        let preset = if seq.theme_preset.is_empty() { "obsidian" } else { seq.theme_preset }
+        let mode = if seq.theme_mode.is_empty() { "dark" } else { seq.theme_mode }
+        let _ = resolve_plate_theme(preset, mode)?
+    }
+    if kind is .PlateHtml || kind is .PlateSvg {
+        let _ = parse_plate_template(seq.plate_template)?
+    }
+    .Ok(true)
+}
+
+/// Validates a `CompositionSpec` against dimension, frame/pixel budget, color, and sequence rules.
+pub fn validate_composition(comp: CompositionSpec) -> Result<bool, str> {
+    if comp.width < MIN_MOTION_WIDTH || comp.width > MAX_MOTION_WIDTH {
+        return .Err("composition width out of range")
+    }
+    if comp.height < MIN_MOTION_HEIGHT || comp.height > MAX_MOTION_HEIGHT {
+        return .Err("composition height out of range")
+    }
+    if (comp.width % 2u32) != 0u32 || (comp.height % 2u32) != 0u32 {
+        return .Err("composition width and height must be even")
+    }
+    if comp.fps < MIN_MOTION_FPS || comp.fps > MAX_MOTION_FPS {
+        return .Err("composition fps out of range")
+    }
+    if comp.duration_in_frames == 0u64 || comp.duration_in_frames > MAX_MOTION_TOTAL_FRAMES {
+        return .Err("composition duration_in_frames must be in 1..=${MAX_MOTION_TOTAL_FRAMES}")
+    }
+    let total_px = comp.width.to_u64() * comp.height.to_u64() * comp.duration_in_frames
+    if total_px > MAX_MOTION_TOTAL_PIXELS {
+        return .Err("composition pixel budget exceeds DoS cap")
+    }
+    if comp.sequences.len() > MAX_COMPOSITION_SEQUENCES {
+        return .Err("composition sequence count exceeds cap (${MAX_COMPOSITION_SEQUENCES})")
+    }
+    if has_xml_ctrl_byte(comp.id) {
+        return .Err("composition id must not contain illegal XML control bytes")
+    }
+    if !bloodui.themes.is_safe_hex_color(comp.bg_hex) || !bloodui.themes.is_safe_hex_color(comp.accent_hex) || !bloodui.themes.is_safe_hex_color(comp.fg_hex) {
+        return .Err("composition colors must be valid hex")
+    }
+    let _ = validate_cue_sources(comp)?
+    let _ = resolve_plate_theme(comp.theme_preset, comp.theme_mode)?
+    for seq in comp.sequences {
+        let _ = validate_sequence_spec(seq)?
+    }
+    .Ok(true)
+}
+
+pub fn composition_to_json(comp: CompositionSpec) -> str {
+    std.json.encode(comp)
+}
+
+pub fn parse_composition_json(json_text: str) -> Result<CompositionSpec, str> {
+    let res = try std.json.decode<CompositionSpec>(json_text)
+    match res {
+        .Ok(comp) => compile_composition(move comp)
+        .Err(std.json.Bad { at, .. }) => .Err("invalid composition JSON at byte ${at}")
+    }
+}
+
+priv fn sequence_motion_envelope(seq: SequenceSpec, local: u64, fps: u32) -> (f64, f64) {
+    let enter_f = if seq.enter_frames == 0u64 { 1.0 } else { seq.enter_frames.to_f64() }
+    let enter = if seq.spring_enter {
+        spring_value(local.to_f64() + 1.0, fps.to_f64(), SpringConfig { mass: 1.0, stiffness: 130.0, damping: 14.0, overshoot_clamping: false })
+    } else {
+        interpolate(local.to_f64(), 0.0, enter_f, 0.0, 1.0, .Clamp, .Clamp)
+    }
+    let exit_alpha = if seq.exit_frames > 0u64 && seq.duration_in_frames > seq.exit_frames {
+        let exit_start = (seq.duration_in_frames - seq.exit_frames).to_f64()
+        interpolate(local.to_f64(), exit_start, seq.duration_in_frames.to_f64(), 1.0, 0.0, .Clamp, .Clamp)
+    } else {
+        1.0
+    }
+    let alpha = std.num.clamp<f64>(enter, 0.0, 1.0) * exit_alpha
+    (enter, alpha)
+}
+
+priv fn prepare_sequence_layer(
+    seq: SequenceSpec,
+    local: u64,
+    fps: u32,
+) -> Option<(SequenceLayerKind, f64, f32)> {
+    let kind = match parse_sequence_layer_kind(seq.kind) {
+        .Ok(k) => k
+        .Err(_) => return .None
+    }
+    let (enter, alpha_f64) = sequence_motion_envelope(seq, local, fps)
+    let alpha = clamp01(alpha_f64.to_f32())
+    if alpha <= 0.01f32 { return .None }
+    .Some((kind, enter, alpha))
+}
+
+priv fn render_sequence_cpu(mut fb: FrameBuffer, comp: CompositionSpec, seq: SequenceSpec, local: u64) {
+    let .Some((kind, enter, alpha)) = prepare_sequence_layer(seq, local, comp.fps) else { return }
+    let x = (seq.x_pct * comp.width.to_f64()).to_i32()
+    let slide_y = ((1.0 - std.num.clamp<f64>(enter, 0.0, 1.2)) * 34.0).to_i32()
+    let y = (seq.y_pct * comp.height.to_f64()).to_i32() + slide_y
+    let fg = if seq.fg_hex.is_empty() { comp.fg_hex } else { seq.fg_hex }
+    let accent = if seq.accent_hex.is_empty() { comp.accent_hex } else { seq.accent_hex }
+
+    match kind {
+        .CodeDiff | .Morph | .Chart => {}
+        .Backdrop => {
+            let lin_bg = parse_hex_linear(comp.bg_hex, Rgb.new(0.01, 0.01, 0.02))
+            let lin_ac = parse_hex_linear(accent, Rgb.new(0.9, 0.1, 0.2))
+            fill_gradient_v(mut fb, 0i32, 0i32, comp.width.to_i32(), comp.height.to_i32(), lerp_linear_rgb(lin_bg, lin_ac, 0.12f32), lin_bg)
+        }
+        .Shape => {
+            let lin_ac = parse_hex_linear(accent, Rgb.new(0.9, 0.1, 0.2))
+            let w_bar = (comp.width.to_f64() * 0.26 * std.num.clamp<f64>(enter, 0.0, 1.0)).to_i32()
+            fill_rounded_rect(mut fb, x, y, w_bar, scale_px(8i32, comp.width), 4i32, rgba_from_linear(lin_ac, alpha))
+        }
+        .Badge => {
+            let pal = ScenePalette {
+                bg_top: parse_hex_linear(comp.bg_hex, Rgb.new(0.01, 0.01, 0.02)),
+                bg_bot: parse_hex_linear(comp.bg_hex, Rgb.new(0.01, 0.01, 0.02)),
+                accent: parse_hex_linear(accent, Rgb.new(0.9, 0.1, 0.2)),
+                fg: parse_hex_linear(fg, Rgb.new(0.95, 0.96, 1.0)),
+                fg_muted: parse_hex_linear(fg, Rgb.new(0.7, 0.72, 0.8)),
+                card_bg: parse_hex_linear(comp.bg_hex, Rgb.new(0.05, 0.06, 0.09)),
+            }
+            let label = if !seq.badge.is_empty() { seq.badge } else { seq.title }
+            draw_badge_pill(mut fb, x, y, label, comp.width, pal, fg, alpha)
+        }
+        .Typography | .PlateHtml | .PlateSvg => {
+            let role = match parse_font_role(seq.font_role) {
+                .Ok(r) => r
+                .Err(_) => FontRole.CondensedDisplay
+            }
+            let st = TextStyle {
+                role: role,
+                font_size_px: seq.font_size_px.to_f32(),
+                fill_hex: fg.clone(),
+                opacity: alpha,
+                stroke_hex: seq.stroke_hex.clone(),
+                stroke_width_px: seq.stroke_width_px.to_f32(),
+                shadow_dx: 0.0f32,
+                shadow_dy: 3.0f32,
+                shadow_blur: 2.0f32,
+                shadow_hex: "#000000",
+                shadow_opacity: 0.45f32,
+                align: .Left,
+            }
+            if !seq.title.is_empty() {
+                draw_styled_text(mut fb, x, y, seq.title, st)
+            }
+            if !seq.subtitle.is_empty() {
+                let sub_st = TextStyle {
+                    role: .SerifItalic,
+                    font_size_px: std.f32.max(16.0f32, seq.font_size_px.to_f32() * 0.52f32),
+                    fill_hex: accent.clone(),
+                    opacity: alpha,
+                    align: .Left,
+                }
+                draw_styled_text(mut fb, x, y + seq.font_size_px.to_i32() + 14i32, seq.subtitle, sub_st)
+            }
+        }
+    }
+}
+
+/// Evaluates frame `frame_idx` of a `CompositionSpec` purely on CPU into a deterministic RGBA `FrameBuffer`.
+pub fn evaluate_composition_frame(comp: CompositionSpec, frame_idx: u64) -> Result<FrameBuffer, str> {
+    let _ = validate_composition(comp)?
+    if animated_svg(comp) { return .Err("animated frames require SVG rendering") }
+    if frame_idx >= comp.duration_in_frames {
+        return .Err("frame_idx ${frame_idx} out of composition range (${comp.duration_in_frames})")
+    }
+    let bg_lin = parse_hex_linear(comp.bg_hex, Rgb.new(0.005, 0.008, 0.018))
+    let ac_lin = parse_hex_linear(comp.accent_hex, Rgb.new(0.95, 0.06, 0.14))
+    let fb = FrameBuffer.new_gradient_v(comp.width, comp.height, lerp_linear_rgb(bg_lin, ac_lin, 0.08f32), bg_lin)
+    for seq in comp.sequences {
+        if sequence_local_frame(seq, frame_idx) is .Some(local) {
+            render_sequence_cpu(mut fb, comp, seq, local)
+        }
+    }
+    .Ok(move fb)
+}
+
+priv fn push_comp_svg_header_sized(mut out: std.bytes.Bytes, comp: CompositionSpec, svg_h: u32, vb_y: i32) {
+    let bg = safe_svg_hex(comp.bg_hex, "#0B0F1A")
+    let ac = safe_svg_hex(comp.accent_hex, "#FF3B5C")
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${comp.width}\" height=\"${svg_h}\" viewBox=\"0 ${vb_y} ${comp.width} ${svg_h}\">\n<defs>\n")
+    out.push_str("  <linearGradient id=\"hb-comp-bg\" x1=\"0\" y1=\"0\" x2=\"0.2\" y2=\"1\"><stop offset=\"0%\" stop-color=\"${bg}\"/><stop offset=\"100%\" stop-color=\"#05070E\"/></linearGradient>\n")
+    out.push_str("  <radialGradient id=\"hb-comp-orb\" cx=\"78%\" cy=\"24%\" r=\"42%\"><stop offset=\"0%\" stop-color=\"${ac}\" stop-opacity=\"0.22\"/><stop offset=\"100%\" stop-color=\"${ac}\" stop-opacity=\"0\"/></radialGradient>\n")
+    out.push_str("  <filter id=\"hb-comp-sh\" x=\"-20%\" y=\"-20%\" width=\"140%\" height=\"140%\"><feDropShadow dx=\"0\" dy=\"4\" stdDeviation=\"4\" flood-color=\"#000000\" flood-opacity=\"0.48\"/></filter>\n")
+    out.push_str("</defs>\n")
+}
+
+priv fn push_comp_svg_header(mut out: std.bytes.Bytes, comp: CompositionSpec) {
+    push_comp_svg_header_sized(mut out, comp, comp.height, 0i32)
+}
+
+priv fn push_sequence_svg_body(
+    mut out: std.bytes.Bytes,
+    comp: CompositionSpec,
+    seq: SequenceSpec,
+    kind: SequenceLayerKind,
+    enter: f64,
+    alpha: f32,
+    idx: u64,
+) {
+    let x = seq.x_pct * comp.width.to_f64()
+    let dy = (1.0 - std.num.clamp<f64>(enter, 0.0, 1.15)) * 36.0
+    let y = seq.y_pct * comp.height.to_f64() + dy
+    let fg = safe_svg_hex(if seq.fg_hex.is_empty() { comp.fg_hex } else { seq.fg_hex }, "#F5F7FF")
+    let accent = safe_svg_hex(if seq.accent_hex.is_empty() { comp.accent_hex } else { seq.accent_hex }, "#FF3B5C")
+
+    match kind {
+        .CodeDiff | .Morph | .Chart => {}
+        .Backdrop => {
+            out.push_str("<rect width=\"${comp.width}\" height=\"${comp.height}\" fill=\"url(#hb-comp-bg)\" opacity=\"${alpha}\"/>\n")
+        }
+        .Shape => {
+            let w_bar = comp.width.to_f64() * 0.28 * std.num.clamp<f64>(enter, 0.0, 1.0)
+            out.push_str("<rect x=\"${x}\" y=\"${y}\" width=\"${w_bar}\" height=\"6\" rx=\"3\" fill=\"${accent}\" opacity=\"${alpha}\"/>\n")
+        }
+        .Badge => {
+            let label = if !seq.badge.is_empty() { seq.badge } else { seq.title }
+            let pill_w = (label.len().to_f64() * 12.0 + 36.0)
+            out.push_str("<g opacity=\"${alpha}\"><rect x=\"${x}\" y=\"${y}\" width=\"${pill_w}\" height=\"36\" rx=\"18\" fill=\"${accent}\"/><text x=\"${x + 18.0}\" y=\"${y + 24.0}\" font-family=\"Nimbus Sans Narrow, Liberation Sans, sans-serif\" font-weight=\"700\" font-size=\"18\" letter-spacing=\"1.4px\" fill=\"${fg}\">")
+            push_safe_xml_text(mut out, label)
+            out.push_str("</text></g>\n")
+        }
+        .PlateHtml | .PlateSvg => {
+            let plate = PlateSpec {
+                template: seq.plate_template.clone(),
+                title: seq.title.clone(),
+                subtitle: seq.subtitle.clone(),
+                badge: seq.badge.clone(),
+                kicker: if seq.plate_items.len() > 0u64 { seq.plate_items[0u64].clone() } else { "HOLLYBLOOD" },
+                metric_value: if seq.plate_items.len() > 1u64 { seq.plate_items[1u64].clone() } else { "60 FPS" },
+                metric_label: if seq.plate_items.len() > 2u64 { seq.plate_items[2u64].clone() } else { "DETERMINISTIC" },
+                theme_preset: if seq.theme_preset.is_empty() { comp.theme_preset.clone() } else { seq.theme_preset.clone() },
+                theme_mode: if seq.theme_mode.is_empty() { comp.theme_mode.clone() } else { seq.theme_mode.clone() },
+                width: comp.width,
+                height: comp.height,
+                transparent_bg: true,
+            }
+            out.push_str("<g transform=\"translate(0,${dy})\" opacity=\"${alpha}\">\n")
+            push_plate_svg_elements(mut out, plate, idx + 1u64)
+            out.push_str("</g>\n")
+        }
+        .Typography => {
+            let role = match parse_font_role(seq.font_role) {
+                .Ok(r) => r
+                .Err(_) => FontRole.CondensedDisplay
+            }
+            let (fam, fstyle, fweight) = svg_font_spec_for_role(role)
+            let baseline_y = y + seq.font_size_px * 0.85
+            out.push_str("<g opacity=\"${alpha}\"><text x=\"${x}\" y=\"${baseline_y}\" font-family=\"${fam}\" font-style=\"${fstyle}\" font-weight=\"${fweight}\" font-size=\"${seq.font_size_px}\" fill=\"${fg}\" filter=\"url(#hb-comp-sh)\"")
+            if !seq.stroke_hex.is_empty() && seq.stroke_width_px > 0.05 {
+                let sc = safe_svg_hex(seq.stroke_hex, "#000000")
+                out.push_str(" stroke=\"${sc}\" stroke-width=\"${seq.stroke_width_px}\" paint-order=\"stroke fill\"")
+            }
+            out.push_str(">")
+            push_safe_xml_text(mut out, seq.title)
+            out.push_str("</text>\n")
+            if !seq.subtitle.is_empty() {
+                let sub_sz = seq.font_size_px * 0.48
+                let sub_y = baseline_y + sub_sz * 1.45
+                out.push_str("<text x=\"${x}\" y=\"${sub_y}\" font-family=\"Liberation Serif, Nimbus Roman, Georgia, serif\" font-style=\"italic\" font-weight=\"400\" font-size=\"${sub_sz}\" fill=\"${accent}\" filter=\"url(#hb-comp-sh)\">")
+                push_safe_xml_text(mut out, seq.subtitle)
+                out.push_str("</text>\n")
+            }
+            out.push_str("</g>\n")
+        }
+    }
+}
+
+priv fn push_sequence_svg_layer(mut out: std.bytes.Bytes, comp: CompositionSpec, seq: SequenceSpec, local: u64, idx: u64) {
+    let .Some((kind, enter, alpha)) = prepare_sequence_layer(seq, local, comp.fps) else { return }
+    let frame = local + seq.from_frame
+    let scale = if frame < comp.rms.len() { 1.0 + comp.rms[frame] * seq.rms_gain } else { 1.0 }
+    if scale != 1.0 {
+        let dx = seq.x_pct * comp.width.to_f64() * (1.0 - scale)
+        let dy = seq.y_pct * comp.height.to_f64() * (1.0 - scale)
+        out.push_str("<g transform=\"translate(${dx} ${dy}) scale(${scale})\">")
+    }
+    if kind is .Morph || kind is .Chart {
+        push_graphic_svg(mut out, comp, seq, local, enter, alpha)
+    } else if kind is .CodeDiff {
+        push_code_svg(mut out, comp, seq, local, alpha, idx)
+    } else {
+        push_sequence_svg_body(mut out, comp, seq, kind, enter, alpha, idx)
+    }
+    if scale != 1.0 { out.push_str("</g>") }
+}
+
+/// Builds the static backdrop SVG (linear gradient + radial orb) for 1-shot cached composition rendering.
+/// Padded vertically to match the overscan height of static sequence layers in `layers.rgba`.
+priv fn build_comp_backdrop_svg(comp: CompositionSpec) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    let svg_h = comp.height + LAYER_OVERSCAN_TOP + LAYER_OVERSCAN_BOT
+    push_comp_svg_header_sized(mut out, comp, svg_h, 0i32)
+    out.push_str("<rect width=\"${comp.width}\" height=\"${comp.height}\" fill=\"url(#hb-comp-bg)\"/>\n")
+    out.push_str("<rect width=\"${comp.width}\" height=\"${comp.height}\" fill=\"url(#hb-comp-orb)\"/>\n")
+    out.push_str("</svg>\n")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Builds a single static transparent SVG for one non-Shape sequence at `dy = 0, alpha = 1.0`,
+/// with vertical overscan (`[-LAYER_OVERSCAN_TOP, height + LAYER_OVERSCAN_BOT)`) so top-edge slide-in
+/// and bottom-edge spring overshoot (`dy < 0`) never lose edge pixels.
+priv fn build_comp_static_sequence_svg(comp: CompositionSpec, seq: SequenceSpec, kind: SequenceLayerKind, idx: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let svg_h = comp.height + LAYER_OVERSCAN_TOP + LAYER_OVERSCAN_BOT
+    push_comp_svg_header_sized(mut out, comp, svg_h, -LAYER_OVERSCAN_TOP.to_i32())
+    push_sequence_svg_body(mut out, comp, seq, kind, 1.0, 1.0f32, idx)
+    out.push_str("</svg>\n")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Builds a high-fidelity FreeType/HarfBuzz/Fontconfig SVG frame for `comp` at `frame_idx`.
+pub fn build_composition_frame_svg(comp: CompositionSpec, frame_idx: u64) -> Result<str, str> {
+    let _ = validate_composition(comp)?
+    frame_svg_validated(comp, frame_idx)
+}
+
+priv fn frame_svg_validated(comp: CompositionSpec, frame_idx: u64) -> Result<str, str> {
+    if frame_idx >= comp.duration_in_frames {
+        return .Err("frame_idx ${frame_idx} out of composition range (${comp.duration_in_frames})")
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    push_comp_svg_header(mut out, comp)
+    out.push_str("<rect width=\"${comp.width}\" height=\"${comp.height}\" fill=\"url(#hb-comp-bg)\"/>\n")
+    out.push_str("<rect width=\"${comp.width}\" height=\"${comp.height}\" fill=\"url(#hb-comp-orb)\"/>\n")
+    let idx: u64 = 0u64
+    while idx < comp.sequences.len() {
+        let seq = comp.sequences[idx]
+        if sequence_local_frame(seq, frame_idx) is .Some(local) {
+            push_sequence_svg_layer(mut out, comp, seq, local, idx)
+        }
+        idx += 1u64
+    }
+    out.push_str("</svg>\n")
+    .Ok(try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" })
+}
+
+/// Builds a ready-to-render Remotion-style editorial `CompositionSpec` with spring-animated sequences.
+pub fn default_editorial_composition(
+    title: str,
+    subtitle: str,
+    badge: str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    duration_in_frames: u64,
+) -> CompositionSpec {
+    let dur = if duration_in_frames < 10u64 { 10u64 } else { duration_in_frames }
+    let seq_badge = SequenceSpec {
+        id: "kicker-badge",
+        from_frame: 0u64,
+        duration_in_frames: dur,
+        kind: "badge",
+        badge: badge.clone(),
+        x_pct: 0.08,
+        y_pct: 0.24,
+        font_size_px: 22.0,
+        accent_hex: "#F59E0B",
+        fg_hex: "#0B0C10",
+        spring_enter: true,
+        enter_frames: 12u64,
+        exit_frames: 8u64,
+    }
+    let seq_title = SequenceSpec {
+        id: "hero-title",
+        from_frame: 2u64,
+        duration_in_frames: if dur > 2u64 { dur - 2u64 } else { dur },
+        kind: "typography",
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        font_role: "condensed_display",
+        x_pct: 0.08,
+        y_pct: 0.36,
+        font_size_px: std.num.clamp<f64>(width.to_f64() * 0.068, 6.0, 420.0),
+        accent_hex: "#FBBF24",
+        fg_hex: "#F5F6FA",
+        stroke_hex: "#0B0C10",
+        stroke_width_px: 2.0,
+        spring_enter: true,
+        enter_frames: 16u64,
+        exit_frames: 8u64,
+    }
+    let seq_rule = SequenceSpec {
+        id: "accent-rule",
+        from_frame: 4u64,
+        duration_in_frames: if dur > 4u64 { dur - 4u64 } else { dur },
+        kind: "shape",
+        x_pct: 0.08,
+        y_pct: 0.64,
+        font_size_px: 24.0,
+        accent_hex: "#F59E0B",
+        fg_hex: "#F5F6FA",
+        spring_enter: true,
+        enter_frames: 14u64,
+        exit_frames: 8u64,
+    }
+    CompositionSpec {
+        id: "editorial-compose",
+        width: width,
+        height: height,
+        fps: fps,
+        duration_in_frames: dur,
+        bg_hex: "#0B0C10",
+        accent_hex: "#F59E0B",
+        fg_hex: "#F5F6FA",
+        theme_preset: "obsidian",
+        theme_mode: "dark",
+        sequences: [seq_badge, seq_title, seq_rule],
+    }
+}

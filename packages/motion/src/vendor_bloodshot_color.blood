@@ -1,0 +1,300 @@
+/// Vendored from anomalyco/bloodshot (MIT License) @ 5c486a90083c232ae51ba1ecb8533b0dffa3c697
+/// Upstream sources:
+///   - src/core/color/rgb.blood
+///   - src/core/color/curve.blood
+///
+/// Minimal headless shims for hollyblood.motion (Blood 0.0.23, zero UI deps):
+///   - Namespace changed from `bloodshot.color` to `hollyblood.motion`.
+///   - Added thin sRGB u8 <-> linear Rgb conversion helpers built directly on `Transfer.Srgb`.
+namespace hollyblood.motion
+
+/// Straight, packed RGB (three f32s, no alpha). Transfer curves are independent of primaries.
+@derive(Copy, Eq, Show)
+pub struct Rgb { pub r: f32, pub g: f32, pub b: f32 }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Rgb.new(r: f32, g: f32, b: f32) -> Rgb { Rgb { r, g, b } }
+
+@inline @budget(max_heap_allocs: 0)
+pub fn Rgb.clean(c: Rgb) -> Rgb {
+    Rgb.new(
+        if std.f32.is_finite(c.r) { c.r } else { 0.0 },
+        if std.f32.is_finite(c.g) { c.g } else { 0.0 },
+        if std.f32.is_finite(c.b) { c.b } else { 0.0 },
+    )
+}
+
+@derive(Copy, Eq, Show)
+pub enum Transfer {
+    Linear
+    Srgb
+    Rec709
+    Gamma22
+    Gamma24
+    /// ST 2084: 1 linear = 10,000 cd/m^2, 0.01 linear = 100 cd/m^2.
+    Pq
+    /// BT.2100 scene OETF, not the display OOTF. 1/12 linear encodes to 0.5.
+    Hlg
+}
+
+// Upper intersection of the two sRGB branches (the rounded IEC cutoffs leave an overlap).
+priv const SRGB_KNEE: f64 = 0.00313066844250063
+priv const SRGB_SLOPE: f64 = 12.92
+priv const SRGB_SCALE: f64 = 1.055
+priv const SRGB_OFFSET: f64 = 0.055
+priv const SRGB_GAMMA: f64 = 2.4
+// Keep the BT.709 coefficients unrounded so the join has neither a gap nor a double inverse.
+priv const REC_ALPHA: f64 = 1.099296826809442
+priv const REC_BETA: f64 = 0.018053968510807
+priv const HLG_A: f64 = 0.17883277
+priv const HLG_B: f64 = 0.28466892
+priv const HLG_C: f64 = 0.559910729529562
+priv const PQ_M1: f64 = 0.1593017578125
+priv const PQ_M2: f64 = 78.84375
+priv const PQ_C1: f64 = 0.8359375
+priv const PQ_C2: f64 = 18.8515625
+priv const PQ_C3: f64 = 18.6875
+priv const CHANNEL_MAX: f64 = 3.4028234663852886e38
+
+// Saturate finite arithmetic that exceeds the RGB storage range, without clipping HDR.
+@inline @budget(max_heap_allocs: 0)
+priv fn channel(x: f64) -> f32 {
+    if std.f64.is_nan(x) { 0.0 } else { std.num.clamp<f64>(x, -CHANNEL_MAX, CHANNEL_MAX).to_f32() }
+}
+
+/// Linear light to signal. PQ black is c1^m2, not an arbitrary black offset.
+@budget(max_heap_allocs: 0)
+pub fn Transfer.encode(t: Transfer, linear: f64) -> f64 {
+    if !std.f64.is_finite(linear) { return 0.0 }
+    let x = std.f64.min(linear.abs(), CHANNEL_MAX)
+    let y: f64 = match t {
+        Transfer.Linear => x
+        Transfer.Srgb => if x <= SRGB_KNEE { SRGB_SLOPE * x } else { SRGB_SCALE * std.f64.pow(x, 1.0 / SRGB_GAMMA) - SRGB_OFFSET }
+        Transfer.Rec709 => if x < REC_BETA { 4.5 * x } else { REC_ALPHA * std.f64.pow(x, 0.45) - (REC_ALPHA - 1.0) }
+        Transfer.Gamma22 => std.f64.pow(x, 1.0 / 2.2)
+        Transfer.Gamma24 => std.f64.pow(x, 1.0 / 2.4)
+        Transfer.Pq => {
+            let p = std.f64.pow(x, PQ_M1)
+            std.f64.pow((PQ_C1 + PQ_C2 * p) / (1.0 + PQ_C3 * p), PQ_M2)
+        }
+        Transfer.Hlg => if x <= 1.0 / 12.0 { std.f64.sqrt(3.0 * x) } else { HLG_A * std.f64.ln(12.0 * x - HLG_B) + HLG_C }
+    }
+    std.f64.copysign(y, linear)
+}
+
+/// Signal to linear light. PQ codes below black decode to zero. Saturate only at f32 range.
+@budget(max_heap_allocs: 0)
+pub fn Transfer.decode(t: Transfer, signal: f64) -> f64 {
+    if !std.f64.is_finite(signal) { return 0.0 }
+    let x = signal.abs()
+    let y: f64 = match t {
+        Transfer.Linear => x
+        Transfer.Srgb => if x <= SRGB_SLOPE * SRGB_KNEE { x / SRGB_SLOPE } else { std.f64.pow((x + SRGB_OFFSET) / SRGB_SCALE, SRGB_GAMMA) }
+        Transfer.Rec709 => if x < 4.5 * REC_BETA { x / 4.5 } else { std.f64.pow((x + (REC_ALPHA - 1.0)) / REC_ALPHA, 1.0 / 0.45) }
+        Transfer.Gamma22 => std.f64.pow(x, 2.2)
+        Transfer.Gamma24 => std.f64.pow(x, 2.4)
+        Transfer.Pq => {
+            let p = std.f64.pow(x, 1.0 / PQ_M2)
+            let d = PQ_C2 - PQ_C3 * p
+            if d <= 0.0 { CHANNEL_MAX } else { std.f64.pow(std.f64.max(0.0, p - PQ_C1) / d, 1.0 / PQ_M1) }
+        }
+        Transfer.Hlg => if x <= 0.5 { x * x / 3.0 } else { (std.f64.exp((x - HLG_C) / HLG_A) + HLG_B) / 12.0 }
+    }
+    std.f64.copysign(std.f64.min(y, CHANNEL_MAX), signal)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Transfer.encode_rgb(t: Transfer, c: Rgb) -> Rgb {
+    Rgb.new(t.encode(c.r.to_f64()).to_f32(), t.encode(c.g.to_f64()).to_f32(), t.encode(c.b.to_f64()).to_f32())
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Transfer.decode_rgb(t: Transfer, c: Rgb) -> Rgb {
+    Rgb.new(t.decode(c.r.to_f64()).to_f32(), t.decode(c.g.to_f64()).to_f32(), t.decode(c.b.to_f64()).to_f32())
+}
+
+// ── Shape-preserving piecewise cubic Hermite curves (from src/core/color/curve.blood) ─────────
+
+@derive(Copy)
+pub struct Knot { pub x: f32, pub y: f32 }
+
+@derive(Copy, Eq, Show)
+pub enum CurveIssue { TooFewKnots, NonFinite, Unordered }
+
+@derive(Copy, Eq, Show)
+pub struct CurveError { pub kind: CurveIssue, pub index: u64 }
+
+@derive(Copy)
+priv struct Node { x: f32, y: f32, slope: f64 }
+
+pub struct Curve { priv nodes: Vec<Node> }
+
+priv fn curve_width(a: Knot, b: Knot) -> f64 { b.x.to_f64() - a.x.to_f64() }
+
+priv fn curve_secant(a: Knot, b: Knot) -> f64 { (b.y.to_f64() - a.y.to_f64()) / curve_width(a, b) }
+
+// One-sided quadratic derivative at either endpoint. Limit it to the monotonicity cone.
+priv fn curve_endpoint(h: f64, next_h: f64, d: f64, next_d: f64) -> f64 {
+    let m = ((2.0 * h + next_h) * d - h * next_d) / (h + next_h)
+    if m * d <= 0.0 { 0.0 } else if m.abs() > 3.0 * d.abs() { 3.0 * d } else { m }
+}
+
+priv fn curve_tangent(p: [Knot], i: u64) -> f64 {
+    if p.len == 2 { return curve_secant(p[0], p[1]) }
+    let j = if i == 0 { 1 } else if i == p.len - 1 { i - 1 } else { i }
+    let h0 = curve_width(p[j - 1], p[j])
+    let h1 = curve_width(p[j], p[j + 1])
+    let d0 = curve_secant(p[j - 1], p[j])
+    let d1 = curve_secant(p[j], p[j + 1])
+    if i == 0 { return curve_endpoint(h0, h1, d0, d1) }
+    if i == p.len - 1 { return curve_endpoint(h1, h0, d1, d0) }
+    // Fritsch-Butland weighted harmonic mean. A turn or a plateau has a horizontal tangent.
+    if d0 * d1 <= 0.0 { return 0.0 }
+    let a = 2.0 * h1 + h0
+    let b = h1 + 2.0 * h0
+    (a + b) / (a / d0 + b / d1)
+}
+
+/// Require at least two finite knots with strictly increasing x. Errors use zero-based indices.
+pub fn Curve.new(points: [Knot]) -> Curve fails { CurveError } {
+    if points.len < 2 { fail CurveError { kind: CurveIssue.TooFewKnots, index: points.len } }
+    for i in 0..points.len {
+        let p = points[i]
+        if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) {
+            fail CurveError { kind: CurveIssue.NonFinite, index: i }
+        }
+        if i > 0 && p.x <= points[i - 1].x { fail CurveError { kind: CurveIssue.Unordered, index: i } }
+    }
+    let nodes: Vec<Node> = Vec.with_capacity(points.len)
+    for i in 0..points.len {
+        nodes.push(Node { x: points[i].x, y: points[i].y, slope: curve_tangent(points, i) })
+    }
+    Curve { nodes: move nodes }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn curve_extend(p: Node, x: f32) -> f32 {
+    let y = p.y.to_f64() + p.slope * (x.to_f64() - p.x.to_f64())
+    channel(y)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Curve.sample(curve: Curve, value: f32) -> f32 {
+    let x = if std.f32.is_finite(value) { value } else { 0.0 }
+    let lo: u64 = 0
+    let hi = curve.nodes.len() - 1
+    if x <= curve.nodes[lo].x { return curve_extend(curve.nodes[lo], x) }
+    if x >= curve.nodes[hi].x { return curve_extend(curve.nodes[hi], x) }
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if curve.nodes[mid].x <= x { lo = mid } else { hi = mid }
+    }
+    let a = curve.nodes[lo]
+    let b = curve.nodes[hi]
+    let h = b.x.to_f64() - a.x.to_f64()
+    let t = (x.to_f64() - a.x.to_f64()) / h
+    let u = 1.0 - t
+    let y = u * u * ((1.0 + 2.0 * t) * a.y.to_f64() + h * t * a.slope)
+          + t * t * ((1.0 + 2.0 * u) * b.y.to_f64() - h * u * b.slope)
+    std.num.clamp<f32>(y.to_f32(), std.f32.min(a.y, b.y), std.f32.max(a.y, b.y))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Curve.apply(curve: Curve, c: Rgb) -> Rgb {
+    Rgb.new(curve.sample(c.r), curve.sample(c.g), curve.sample(c.b))
+}
+
+// ── Headless sRGB u8 <-> Linear Rgb convenience helpers ───────────────────────────────────────
+
+/// Exact 256-entry sRGB u8 -> linear f32 LUT (`Transfer.Srgb.decode((i / 255.0f32).to_f64()).to_f32()`).
+priv const SRGB_U8_TO_LINEAR_F32: [f32; 256] = [
+    0.0f32, 0.000303526991f32, 0.000607053982f32, 0.000910580973f32,
+    0.00121410796f32, 0.00151763496f32, 0.00182116195f32, 0.00212468882f32,
+    0.00242821593f32, 0.00273174304f32, 0.00303526991f32, 0.00334653584f32,
+    0.00367650739f32, 0.00402471703f32, 0.00439144205f32, 0.00477695372f32,
+    0.00518151699f32, 0.00560539216f32, 0.00604883349f32, 0.00651209103f32,
+    0.00699541066f32, 0.00749903219f32, 0.00802319311f32, 0.00856812578f32,
+    0.00913405884f32, 0.00972121768f32, 0.010329823f32, 0.0109600946f32,
+    0.0116122449f32, 0.0122864889f32, 0.0129830325f32, 0.0137020834f32,
+    0.0144438446f32, 0.0152085163f32, 0.0159962941f32, 0.0168073773f32,
+    0.017641956f32, 0.0185002219f32, 0.0193823632f32, 0.0202885643f32,
+    0.0212190114f32, 0.0221738853f32, 0.0231533684f32, 0.024157634f32,
+    0.0251868609f32, 0.0262412224f32, 0.0273208935f32, 0.02842604f32,
+    0.0295568351f32, 0.0307134446f32, 0.0318960324f32, 0.0331047662f32,
+    0.0343398079f32, 0.0356013142f32, 0.0368894525f32, 0.0382043719f32,
+    0.0395462364f32, 0.0409151986f32, 0.0423114114f32, 0.043735031f32,
+    0.045186203f32, 0.0466650873f32, 0.0481718257f32, 0.0497065671f32,
+    0.0512694642f32, 0.0528606512f32, 0.0544802807f32, 0.0561284944f32,
+    0.0578054376f32, 0.0595112443f32, 0.0612460598f32, 0.063010022f32,
+    0.0648032725f32, 0.0666259453f32, 0.0684781745f32, 0.0703601018f32,
+    0.0722718537f32, 0.0742135718f32, 0.0761853904f32, 0.0781874284f32,
+    0.0802198276f32, 0.0822827145f32, 0.0843762159f32, 0.0865004659f32,
+    0.088655591f32, 0.090841718f32, 0.0930589661f32, 0.0953074694f32,
+    0.0975873545f32, 0.0998987332f32, 0.10224174f32, 0.104616493f32,
+    0.107023105f32, 0.109461717f32, 0.111932434f32, 0.114435382f32,
+    0.116970673f32, 0.119538434f32, 0.122138776f32, 0.124771819f32,
+    0.127437681f32, 0.130136475f32, 0.13286832f32, 0.135633335f32,
+    0.138431624f32, 0.141263291f32, 0.144128472f32, 0.147027269f32,
+    0.149959788f32, 0.152926162f32, 0.155926466f32, 0.158960834f32,
+    0.162029386f32, 0.165132195f32, 0.168269396f32, 0.171441108f32,
+    0.174647406f32, 0.177888423f32, 0.18116425f32, 0.18447499f32,
+    0.187820777f32, 0.191201687f32, 0.194617838f32, 0.198069319f32,
+    0.20155625f32, 0.205078736f32, 0.208636865f32, 0.212230757f32,
+    0.215860531f32, 0.219526231f32, 0.223227978f32, 0.226965904f32,
+    0.23074007f32, 0.23455061f32, 0.238397598f32, 0.242281154f32,
+    0.246201351f32, 0.25015831f32, 0.254152119f32, 0.258182883f32,
+    0.262250692f32, 0.266355634f32, 0.270497829f32, 0.274677336f32,
+    0.278894305f32, 0.283148766f32, 0.287440866f32, 0.291770667f32,
+    0.296138287f32, 0.300543815f32, 0.304987341f32, 0.309468955f32,
+    0.313988745f32, 0.318546802f32, 0.323143244f32, 0.327778131f32,
+    0.332451552f32, 0.337163657f32, 0.341914445f32, 0.346704096f32,
+    0.351532638f32, 0.356400162f32, 0.361306816f32, 0.366252631f32,
+    0.371237695f32, 0.376262158f32, 0.38132605f32, 0.386429459f32,
+    0.391572505f32, 0.396755248f32, 0.401977807f32, 0.407240242f32,
+    0.412542641f32, 0.417885095f32, 0.423267692f32, 0.428690523f32,
+    0.434153676f32, 0.439657211f32, 0.445201218f32, 0.450785816f32,
+    0.456411034f32, 0.462077022f32, 0.467783809f32, 0.473531514f32,
+    0.479320198f32, 0.48514995f32, 0.491020888f32, 0.496933013f32,
+    0.502886474f32, 0.50888133f32, 0.514917672f32, 0.520995617f32,
+    0.527115166f32, 0.533276439f32, 0.539479494f32, 0.545724511f32,
+    0.55201143f32, 0.55834043f32, 0.564711511f32, 0.571124852f32,
+    0.577580452f32, 0.584078431f32, 0.590618849f32, 0.597201824f32,
+    0.603827357f32, 0.610495567f32, 0.617206573f32, 0.623960435f32,
+    0.630757153f32, 0.637596905f32, 0.644479692f32, 0.651405632f32,
+    0.658374846f32, 0.665387332f32, 0.672443151f32, 0.679542482f32,
+    0.686685324f32, 0.693871796f32, 0.701101899f32, 0.708375812f32,
+    0.715693533f32, 0.723055124f32, 0.730460763f32, 0.73791045f32,
+    0.745404243f32, 0.752942204f32, 0.760524511f32, 0.768151164f32,
+    0.775822222f32, 0.783537805f32, 0.791297972f32, 0.799102724f32,
+    0.806952298f32, 0.814846575f32, 0.822785735f32, 0.830769897f32,
+    0.838799f32, 0.846873224f32, 0.854992628f32, 0.863157213f32,
+    0.871367097f32, 0.8796224f32, 0.887923121f32, 0.896269381f32,
+    0.904661179f32, 0.913098633f32, 0.921581864f32, 0.930110872f32,
+    0.938685715f32, 0.947306514f32, 0.955973327f32, 0.964686275f32,
+    0.973445296f32, 0.982250571f32, 0.991102099f32, 1.0f32,
+]
+
+@inline @budget(max_heap_allocs: 0)
+pub fn srgb_u8_to_linear_rgb(r: u8, g: u8, b: u8) -> Rgb {
+    Rgb.new(
+        SRGB_U8_TO_LINEAR_F32[r.to_u64()],
+        SRGB_U8_TO_LINEAR_F32[g.to_u64()],
+        SRGB_U8_TO_LINEAR_F32[b.to_u64()],
+    )
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn linear_to_srgb_u8(linear: f32) -> u8 {
+    let enc = Transfer.Srgb.encode(clamp01(linear).to_f64()).to_f32()
+    (clamp01(enc) * 255.0 + 0.5).to_u8()
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn lerp_linear_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let u = clamp01(t)
+    Rgb.new(
+        a.r + (b.r - a.r) * u,
+        a.g + (b.g - a.g) * u,
+        a.b + (b.b - a.b) * u,
+    )
+}

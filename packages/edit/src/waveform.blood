@@ -1,0 +1,118 @@
+namespace hollyblood.edit
+
+pub const MAX_WAVEFORM_BUCKETS: u64 = 100_000u64
+
+@derive(std.Json, Eq, Show)
+pub struct WaveformData {
+    pub sample_rate: u32
+    pub duration_ms: u64
+    pub buckets: Vec<f64>
+    pub peak_max: f64
+    pub rms_mean: f64
+}
+
+@inline
+priv fn sample_s16le_norm_abs(pcm_bytes: [u8], sample_idx: u64) -> f64 {
+    let off = sample_idx * 2u64
+    let lo = pcm_bytes[off].to_u32()
+    let hi = pcm_bytes[off + 1u64].to_u32()
+    let u = lo | (hi << 8u32)
+    let mag = if u >= 32768u32 { 65536u32 - u } else { u }
+    let v = mag.to_f64() / 32768.0
+    if v > 1.0 { 1.0 } else { v }
+}
+
+/// Computes normalized `0.0..1.0` waveform peak buckets and RMS in a single pass from raw mono `s16le` PCM bytes.
+pub fn compute_pcm_s16le_peaks(pcm_bytes: [u8], bucket_count: u64) -> Result<WaveformData, str> {
+    if bucket_count == 0u64 || bucket_count > MAX_WAVEFORM_BUCKETS {
+        return .Err("bucket_count must be in 1..=${MAX_WAVEFORM_BUCKETS}")
+    }
+    let total_samples = pcm_bytes.len / 2u64
+    if total_samples == 0u64 {
+        return .Err("pcm_bytes must contain at least one 16-bit sample")
+    }
+    let buckets: Vec<f64> = Vec.with_capacity(bucket_count)
+    let bi: u64 = 0u64
+    while bi < bucket_count {
+        buckets.push(0.0)
+        bi += 1u64
+    }
+    let peak_max = 0.0
+    let sum_sq = 0.0
+    let i: u64 = 0u64
+    while i < total_samples {
+        let a = sample_s16le_norm_abs(pcm_bytes, i)
+        if a > peak_max { peak_max = a }
+        sum_sq += a * a
+        let b = (i * bucket_count) / total_samples
+        if a > buckets[b] { buckets[b] = a }
+        i += 1u64
+    }
+    if total_samples < bucket_count {
+        let fb: u64 = 0u64
+        while fb < bucket_count {
+            let s_idx = (fb * total_samples) / bucket_count
+            let a = sample_s16le_norm_abs(pcm_bytes, s_idx)
+            if a > buckets[fb] { buckets[fb] = a }
+            fb += 1u64
+        }
+    }
+    let rms_mean = std.f64.sqrt(sum_sq / total_samples.to_f64())
+
+    .Ok(WaveformData {
+        sample_rate: 0u32,
+        duration_ms: 0u64,
+        buckets: buckets,
+        peak_max: peak_max,
+        rms_mean: rms_mean,
+    })
+}
+
+/// Decodes mono `s16le` PCM from `media_path` via sandboxed FFmpeg and computes waveform peaks.
+pub fn extract_waveform_peaks(
+    media_path: str,
+    bucket_count: u64,
+    sample_rate: u32,
+) -> Result<WaveformData, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !is_safe_media_path(media_path) { return .Err("unsafe media_path") }
+    if !fs_path_exists(media_path) { return .Err("media file not found: ${media_path}") }
+    if bucket_count == 0u64 || bucket_count > MAX_WAVEFORM_BUCKETS {
+        return .Err("bucket_count must be in 1..=${MAX_WAVEFORM_BUCKETS}")
+    }
+    if sample_rate < 1000u32 || sample_rate > 96000u32 {
+        return .Err("sample_rate must be in 1000..=96000")
+    }
+    let tmp_pcm = make_temp_file_path("pcm", "raw")?
+    let res = run_ffmpeg_args([
+        "-y", "-loglevel", "error",
+        "-threads", "0",
+        "-i", media_path.clone(),
+        "-vn", "-sn", "-dn",
+        "-ac", "1",
+        "-ar", "${sample_rate}",
+        "-f", "s16le",
+        "-acodec", "pcm_s16le",
+        tmp_pcm.clone(),
+    ], DEFAULT_FFMPEG_TIMEOUT_MS)
+    if !res.ok {
+        cleanup_temp_file(tmp_pcm)
+        return .Err("ffmpeg waveform decode failed: ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    let bytes = try { std.sys.Fs.read(tmp_pcm)? } catch {
+        std.sys.IoError { .. } => {
+            cleanup_temp_file(tmp_pcm)
+            return .Err("failed reading decoded pcm temp file")
+        }
+    }
+    cleanup_temp_file(tmp_pcm)
+    let total_samples = bytes.len() / 2u64
+    let wf = compute_pcm_s16le_peaks(bytes.view_of(), bucket_count)?
+    let dur_ms = (total_samples * 1000u64) / sample_rate.to_u64()
+    .Ok(WaveformData {
+        sample_rate: sample_rate,
+        duration_ms: dur_ms,
+        buckets: wf.buckets,
+        peak_max: wf.peak_max,
+        rms_mean: wf.rms_mean,
+    })
+}

@@ -1,0 +1,90 @@
+namespace hollyblood.cli
+
+priv fn decodes_series(t: str) -> bool { (try std.json.decode<TransitionSeriesSpec>(t)).is_ok() }
+
+/// One minimal spec per kind that the consuming command accepts.
+priv fn valid_spec_samples() -> Vec<(str, str)> {
+    [
+        ("timeline", r#"{"clips":[{"id":"c1","source_path":"/tmp/in.mp4","start_ms":0,"end_ms":2000}],"export":{"output_path":"/tmp/out.mp4"}}"#),
+        ("timeline-v2", r#"{"tracks":[{"id":"base","clips":[{"id":"c1","source_path":"/tmp/a.mp4","duration_ms":2000}]}],"export":{"output_path":"/tmp/out.mp4"}}"#),
+        ("composition", r#"{"fps":25,"sequences":[{"id":"t","title":"HELLO","duration_in_frames":30}]}"#),
+        ("storyboard", r#"{"shots":[{"kind":"ai","duration_ms":1000,"prompt":"orbit"}]}"#),
+        ("series", std.json.encode(p4_series_fixture())),
+        ("ad-kit", r#"{"input_path":"/tmp/ad_src.mp4","output_dir":"/tmp/deliverables","ratios":["9:16","1:1"]}"#),
+    ]
+}
+
+test "series schema: test fixture validates and schema and decoder agree field by field" {
+    let schema = series_json_schema()
+    let raw = std.json.encode(p4_series_fixture())
+    assert hollyblood.core.check_spec_json(schema, raw).errors.is_empty()
+    assert check_series_spec(raw).is_ok()
+    let parity = hollyblood.core.spec_schema_parity(schema, raw) { t => decodes_series(t) }
+    if !parity.failures.is_empty() { let _ = dbg(parity.failures.clone()) }
+    assert parity.failures.is_empty() && parity.cases > 150u64
+}
+
+test "schema lists every kind and prints one-line draft 2020-12 documents" {
+    let (code, list) = cmd_schema([])
+    assert code == 0u8
+    let kinds = std.json.decode<SpecKindsPayload>(list)?
+    assert kinds.kinds.len() == 6u64 && kinds.dialect == hollyblood.core.JSON_SCHEMA_DIALECT
+    for k in kinds.kinds {
+        let (c, doc) = cmd_schema([k.kind.clone()])
+        assert c == 0u8 && !doc.contains("\n") && doc.contains("\"$$id\":\"${k.schema_id}\"")
+        assert (try std.json.Doc.parse(doc)).is_ok()
+    }
+    let (bad, body) = cmd_schema(["timelin"])
+    assert bad == 1u8 && body.contains("unknown_kind") && body.contains("did you mean `timeline`?")
+}
+
+test "validate accepts one real spec per kind and rejects bad ones with pointers" {
+    for (kind, raw) in valid_spec_samples() {
+        let (code, body) = validate_spec_text(kind, raw)
+        if code != 0u8 { let _ = dbg(body.clone()) }
+        assert code == 0u8 && body.starts_with("{\"ok\":true,\"kind\":\"${kind}\"")
+        let (bad_code, bad_body) = validate_spec_text(kind, "[]")
+        assert bad_code == 1u8 && bad_body.contains("{\"pointer\":\"\",\"message\":\"expected object, found array\",\"stage\":\"schema\"}")
+    }
+    let bad = r#"{"tracks":[{"clips":[{"source_path":"a.mp4","duration_ms":"2s"},{"duration_ms":-5}]}],"expor":{}}"#
+    let (code, body) = validate_spec_text("timeline-v2", bad)
+    assert code == 1u8
+    let p = std.json.decode<SpecInvalidPayload>(body)?
+    assert p.error_code == "invalid_spec" && p.errors.len() == 4u64
+    assert p.errors[0u64].pointer == "/tracks/0/clips/0/duration_ms" && p.errors[0u64].message == "expected integer, found string"
+    assert p.errors[1u64].pointer == "/tracks/0/clips/1/duration_ms" && p.errors[1u64].message.contains("out of range")
+    assert p.errors[2u64].pointer == "/tracks/0/clips/1/source_path"
+    assert p.errors[3u64].pointer == "/export" && p.error == "/tracks/0/clips/0/duration_ms: expected integer, found string"
+    assert p.warnings.len() == 1u64 && p.warnings[0u64].message.contains("did you mean `export`?")
+    let (sem_code, sem) = validate_spec_text("timeline-v2", r#"{"tracks":[],"export":{"output_path":"/tmp/o.mp4"}}"#)
+    assert sem_code == 1u8 && sem.contains("\"stage\":\"semantic\"") && sem.contains("at least one track")
+    let (syn_code, syn) = validate_spec_text("storyboard", "{\"shots\": [")
+    assert syn_code == 1u8 && syn.contains("\"stage\":\"syntax\"") && syn.contains("line 1")
+}
+
+test "validate reads specs through the safe file reader and maps the MCP tool" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p2-validate-")?
+        defer { let _ = try td.close() }
+        let path = std.path.join(td.path(), "story.json")
+        std.sys.write_text(path.clone(), r#"{"shots":[{"kind":"ai","duration_ms":"1s"}]}"#)?
+        let (code, body) = run_cli(["validate", "storyboard", "--spec", path.clone()])
+        assert code == 1u8 && body.contains("\"pointer\":\"/shots/0/duration_ms\"")
+        std.sys.write_text(path.clone(), r#"{"shots":[{"kind":"ai","duration_ms":1000,"prompt":"orbit"}]}"#)?
+        let (ok_code, ok) = run_cli(["validate", "storyboard", "--spec", path.clone()])
+        assert ok_code == 0u8 && ok.contains("\"ok\":true")
+        let (u, unsafe_body) = run_cli(["validate", "storyboard", "--spec", "../story.json"])
+        assert u == 1u8 && unsafe_body.contains("bad_spec_path") && unsafe_body.contains("unsafe spec path")
+        assert run_cli(["validate", "--spec", path.clone()]).1.contains("missing_kind")
+        let (no_spec_code, no_spec) = run_cli(["validate", "series"])
+        assert no_spec_code == 1u8 && no_spec.contains("\"error_code\":\"missing_flag\"") && no_spec.contains("--spec is required for validate")
+        assert run_cli(["validate", "--spec", path.clone(), "--sepc", "x"]).1.contains("\"did_you_mean\":\"--spec\"")
+        assert run_cli(["validate", "ad_kit", "--spec", path.clone()]).1.contains("did you mean `ad-kit`?")
+        assert run_cli(["help"]).1.contains("\"name\":\"validate\"") && run_cli(["help"]).1.contains("\"name\":\"schema\"")
+        let (sh_code, schema_help) = run_cli(["schema", "--help"])
+        assert sh_code == 0u8 && schema_help.contains("\"usage\":\"hollyblood schema [kind]\"")
+        let .Ok(argv) = mcp_tool_argv("hollyblood_validate_spec", "{\"kind\":\"series\",\"spec\":\"s.json\"}") else { assert false; return }
+        assert argv.len() == 4u64 && argv[0u64] == "validate" && argv[1u64] == "series" && argv[3u64] == "s.json"
+        assert mcp_tool_argv("hollyblood_validate_spec", "{\"spec\":\"s.json\"}") is .Err(_)
+    }
+}

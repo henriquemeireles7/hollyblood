@@ -1,0 +1,55 @@
+/// Approximate a lat-long HDR probe by integrating each softbox hemisphere.
+/// FFmpeg returns linear planar G, B, R floats. Keep highlights above 1.0.
+namespace hollyblood.motion
+
+priv fn scene_probe_channel(buf: [u8], idx: u64) -> f64 {
+    let v = std.f32.from_bits(std.bytes.load_u32_le(buf, idx * 4u64))
+    if !std.f32.is_finite(v) { return 0.0 }
+    std.f32.clamp(v, 0.0f32, 65504.0f32).to_f64()
+}
+
+priv fn scene_probe_light(buf: [u8], direction: Vec3, gain: f64) -> Rgb {
+    let red = 0.0
+    let green = 0.0
+    let blue = 0.0
+    let total = 0.0
+    for y in 0..32u64 {
+        let theta = (y.to_f64() + 0.5) * std.f64.PI / 32.0
+        let (st, ct) = std.f64.sin_cos(theta)
+        for x in 0..64u64 {
+            let phi = ((x.to_f64() + 0.5) / 32.0 - 1.0) * std.f64.PI
+            let (sp, cp) = std.f64.sin_cos(phi)
+            let sample = Vec3.new(sp * st, ct, cp * st)
+            let w = std.f64.max(0.0, direction.dot(sample)) * st
+            let p = y * 64u64 + x
+            green += w * scene_probe_channel(buf, p)
+            blue += w * scene_probe_channel(buf, p + 2048u64)
+            red += w * scene_probe_channel(buf, p + 4096u64)
+            total += w
+        }
+    }
+    let scale = gain / std.f64.max(total, 1.0e-9)
+    Rgb.new((red * scale).to_f32(), (green * scale).to_f32(), (blue * scale).to_f32())
+}
+
+priv fn scene_environment(r: StudioLightRig, dir: str) -> Result<C3dStudioRig, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let rig = scene_rig(r)
+    if r.hdri.is_empty() { return .Ok(rig) }
+    let out = "${dir}/studio.rgb"
+    let ff = resolve_ffmpeg_bin()?
+    let args: Vec<str> = [
+        "-y", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file",
+        "-format_whitelist", "exr_pipe,hdr_pipe,pfm_pipe", "-i", r.hdri.clone(),
+        "-vf", "scale=64:32:flags=area", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gbrpf32le", out.clone(),
+    ]
+    let _ = bs_run_proc_checked(ff, args.view_of(), FFMPEG_TIMEOUT_MS, "decode studio environment")?
+    let light = try { std.sys.Fs.read_regular_bounded_nofollow(out, 24576u64)? } catch {
+        std.sys.IoError { .. } => return .Err("cannot read studio environment")
+    }
+    if light.len() != 24576u64 { return .Err("incomplete environment image") }
+    rig.key_col = scene_probe_light(light.view_of(), rig.key_dir, r.key)
+    rig.fill_col = scene_probe_light(light.view_of(), rig.fill_dir, r.fill)
+    rig.rim_col = scene_probe_light(light.view_of(), rig.rim_dir, r.rim)
+    rig.ambient = scene_probe_light(light.view_of(), Vec3.new(0.0, 1.0, 0.0), 0.16)
+    .Ok(rig)
+}

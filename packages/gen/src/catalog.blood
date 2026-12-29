@@ -1,0 +1,407 @@
+namespace hollyblood.gen
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum MediaModality {
+    Image,
+    Video,
+    Voice,
+    Music,
+    Sfx,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProviderAdapterSpec {
+    pub provider: str
+    pub model: str
+    pub modality: MediaModality
+    pub endpoint_url: str
+    pub auth_header: str
+    pub vault_key_label: str
+    pub env_var_name: str
+    pub unit_label: str
+    pub unit_cost_cents: i64
+    pub max_units: i64
+    pub supports_openvein: bool
+}
+
+pub fn modality_name(m: MediaModality) -> str {
+    match m {
+        .Image => "image"
+        .Video => "video"
+        .Voice => "voice"
+        .Music => "music"
+        .Sfx => "sfx"
+    }
+}
+
+pub fn parse_modality(raw: str) -> Result<MediaModality, str> {
+    let norm = hollyblood.core.ascii_lower_trim(raw)
+    match norm {
+        "image" => .Ok(.Image)
+        "video" => .Ok(.Video)
+        "voice" | "tts" => .Ok(.Voice)
+        "music" => .Ok(.Music)
+        "sfx" | "sound" | "foley" => .Ok(.Sfx)
+        _ => .Err("unsupported media modality: ${raw}")
+    }
+}
+
+priv fn make_adapter(
+    provider: str,
+    model: str,
+    modality: MediaModality,
+    endpoint_url: str,
+    auth_header: str,
+    vault_key_label: str,
+    env_var_name: str,
+    unit_label: str,
+    unit_cost_cents: i64,
+    max_units: i64,
+    supports_openvein: bool,
+) -> ProviderAdapterSpec {
+    ProviderAdapterSpec {
+        provider: provider.clone(),
+        model: model.clone(),
+        modality: modality,
+        endpoint_url: endpoint_url.clone(),
+        auth_header: auth_header.clone(),
+        vault_key_label: vault_key_label.clone(),
+        env_var_name: env_var_name.clone(),
+        unit_label: unit_label.clone(),
+        unit_cost_cents: unit_cost_cents,
+        max_units: max_units,
+        supports_openvein: supports_openvein,
+    }
+}
+
+priv fn image_adapters() -> Vec<ProviderAdapterSpec> {
+    [
+        make_adapter(
+            "openai",
+            "gpt-image-1",
+            .Image,
+            "https://api.openai.com/v1/images/generations",
+            "Authorization",
+            "hollyblood.openai.api_key",
+            "OPENAI_API_KEY",
+            "image",
+            4i64,
+            8i64,
+            true,
+        ),
+        make_adapter(
+            "bfl",
+            "flux-pro-1.1",
+            .Image,
+            "https://api.bfl.ml/v1/flux-pro-1.1",
+            "x-key",
+            "hollyblood.bfl.api_key",
+            "BFL_API_KEY",
+            "image",
+            4i64,
+            8i64,
+            true,
+        ),
+        make_adapter(
+            "google",
+            "imagen-3",
+            .Image,
+            "https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict",
+            "x-goog-api-key",
+            "hollyblood.google.api_key",
+            "GOOGLE_API_KEY",
+            "image",
+            3i64,
+            8i64,
+            true,
+        ),
+        make_adapter(
+            "fal",
+            "fal-ai/flux-pro",
+            .Image,
+            "https://queue.fal.run/fal-ai/flux-pro",
+            "Authorization",
+            "hollyblood.fal.api_key",
+            "FAL_API_KEY",
+            "image",
+            5i64,
+            8i64,
+            true,
+        ),
+    ]
+}
+
+priv fn video_adapters() -> Vec<ProviderAdapterSpec> {
+    [
+        make_adapter(
+            "google",
+            "veo-3",
+            .Video,
+            "https://generativelanguage.googleapis.com/v1beta/models/veo-3.0-generate-001:predictLongRunning",
+            "x-goog-api-key",
+            "hollyblood.google.api_key",
+            "GOOGLE_API_KEY",
+            "second",
+            35i64,
+            16i64,
+            true,
+        ),
+        make_adapter(
+            "kling",
+            "kling-2.0",
+            .Video,
+            "https://api.klingai.com/v1/videos/text2video",
+            "Authorization",
+            "hollyblood.kling.api_key",
+            "KLING_API_KEY",
+            "second",
+            14i64,
+            20i64,
+            false,
+        ),
+        make_adapter(
+            "runway",
+            "gen-4-turbo",
+            .Video,
+            "https://api.dev.runwayml.com/v1/image_to_video",
+            "Authorization",
+            "hollyblood.runway.api_key",
+            "RUNWAYML_API_SECRET",
+            "second",
+            5i64,
+            20i64,
+            false,
+        ),
+        make_adapter(
+            "fal",
+            "fal-ai/kling-video",
+            .Video,
+            "https://queue.fal.run/fal-ai/kling-video",
+            "Authorization",
+            "hollyblood.fal.api_key",
+            "FAL_API_KEY",
+            "second",
+            12i64,
+            20i64,
+            true,
+        ),
+        make_adapter(
+            "fal",
+            "fal-ai/veo3",
+            .Video,
+            "https://queue.fal.run/fal-ai/veo3",
+            "Authorization",
+            "hollyblood.fal.api_key",
+            "FAL_API_KEY",
+            "second",
+            32i64,
+            16i64,
+            true,
+        ),
+    ]
+}
+
+priv fn voice_adapters() -> Vec<ProviderAdapterSpec> {
+    [
+        make_adapter(
+            "elevenlabs",
+            "eleven_turbo_v2_5",
+            .Voice,
+            "https://api.elevenlabs.io/v1/text-to-speech",
+            "xi-api-key",
+            "hollyblood.elevenlabs.api_key",
+            "ELEVENLABS_API_KEY",
+            "1k_chars",
+            15i64,
+            50i64,
+            false,
+        ),
+        make_adapter(
+            "openai",
+            "tts-1-hd",
+            .Voice,
+            "https://api.openai.com/v1/audio/speech",
+            "Authorization",
+            "hollyblood.openai.api_key",
+            "OPENAI_API_KEY",
+            "1k_chars",
+            3i64,
+            50i64,
+            true,
+        ),
+        make_adapter(
+            "cartesia",
+            "sonic-2",
+            .Voice,
+            "https://api.cartesia.ai/tts/bytes",
+            "X-API-Key",
+            "hollyblood.cartesia.api_key",
+            "CARTESIA_API_KEY",
+            "1k_chars",
+            4i64,
+            50i64,
+            false,
+        ),
+    ]
+}
+
+priv fn music_adapters() -> Vec<ProviderAdapterSpec> {
+    [
+        make_adapter(
+            "suno",
+            "suno-v4",
+            .Music,
+            "https://api.suno.ai/v4/generate",
+            "Authorization",
+            "hollyblood.suno.api_key",
+            "SUNO_API_KEY",
+            "minute",
+            10i64,
+            10i64,
+            false,
+        ),
+        make_adapter(
+            "elevenlabs",
+            "eleven_music_v1",
+            .Music,
+            "https://api.elevenlabs.io/v1/music/generate",
+            "xi-api-key",
+            "hollyblood.elevenlabs.api_key",
+            "ELEVENLABS_API_KEY",
+            "minute",
+            20i64,
+            10i64,
+            false,
+        ),
+        make_adapter(
+            "fal",
+            "fal-ai/minimax-music",
+            .Music,
+            "https://queue.fal.run/fal-ai/minimax-music",
+            "Authorization",
+            "hollyblood.fal.api_key",
+            "FAL_API_KEY",
+            "minute",
+            8i64,
+            10i64,
+            true,
+        ),
+    ]
+}
+
+
+priv fn sfx_adapters() -> Vec<ProviderAdapterSpec> {
+    [
+        make_adapter(
+            "elevenlabs",
+            "eleven_text_to_sound_v2",
+            .Sfx,
+            "https://api.elevenlabs.io/v1/sound-generation",
+            "xi-api-key",
+            "hollyblood.elevenlabs.api_key",
+            "ELEVENLABS_API_KEY",
+            "second",
+            2i64,
+            22i64,
+            false,
+        ),
+    ]
+}
+priv fn append_all(mut dst: Vec<ProviderAdapterSpec>, src: Vec<ProviderAdapterSpec>) {
+    for item in src {
+        dst.push(item.clone())
+    }
+}
+
+pub fn list_adapters() -> Vec<ProviderAdapterSpec> {
+    let out: Vec<ProviderAdapterSpec> = []
+    append_all(mut out, image_adapters())
+    append_all(mut out, video_adapters())
+    append_all(mut out, voice_adapters())
+    append_all(mut out, music_adapters())
+    append_all(mut out, sfx_adapters())
+    out
+}
+
+pub fn list_adapters_for_modality(m: MediaModality) -> Vec<ProviderAdapterSpec> {
+    match m {
+        .Image => image_adapters()
+        .Video => video_adapters()
+        .Voice => voice_adapters()
+        .Music => music_adapters()
+        .Sfx => sfx_adapters()
+    }
+}
+
+pub fn find_adapter(provider: str, model: str) -> Option<ProviderAdapterSpec> {
+    let p_norm = hollyblood.core.ascii_lower_trim(provider)
+    let m_norm = hollyblood.core.ascii_lower_trim(model)
+    if p_norm.is_empty() || m_norm.is_empty() {
+        return .None
+    }
+    for spec in list_adapters() {
+        if spec.provider == p_norm && spec.model == m_norm {
+            return .Some(spec.clone())
+        }
+    }
+    .None
+}
+
+pub fn default_adapter_for_modality(m: MediaModality) -> ProviderAdapterSpec {
+    let list = list_adapters_for_modality(m)
+    list[0u64].clone()
+}
+
+pub fn resolve_adapter(
+    modality: MediaModality,
+    provider: str,
+    model: str,
+) -> Result<ProviderAdapterSpec, str> {
+    let p_norm = hollyblood.core.ascii_lower_trim(provider)
+    let m_norm = hollyblood.core.ascii_lower_trim(model)
+    if p_norm.is_empty() && m_norm.is_empty() {
+        return .Ok(default_adapter_for_modality(modality))
+    }
+    if !p_norm.is_empty() && !m_norm.is_empty() {
+        if find_adapter(p_norm, m_norm) is .Some(spec) {
+            if spec.modality != modality {
+                return .Err("adapter ${spec.provider}/${spec.model} does not support modality ${modality_name(modality)}")
+            }
+            return .Ok(spec)
+        }
+        return .Err("unknown provider/model adapter: ${provider}/${model}")
+    }
+    for spec in list_adapters_for_modality(modality) {
+        if !p_norm.is_empty() && spec.provider == p_norm {
+            return .Ok(spec.clone())
+        }
+        if !m_norm.is_empty() && spec.model == m_norm {
+            return .Ok(spec.clone())
+        }
+    }
+    .Err("no adapter found for modality ${modality_name(modality)} matching provider='${provider}' model='${model}'")
+}
+
+/// Returns `true` when the adapter uses an asynchronous submit/poll queue lifecycle.
+pub fn is_async_adapter(adapter: ProviderAdapterSpec) -> bool {
+    adapter.provider == "fal"
+        || adapter.modality == .Video
+        || adapter.provider == "suno"
+        || adapter.endpoint_url.contains("queue.fal.run")
+        || adapter.endpoint_url.contains("predictLongRunning")
+}
+
+/// Returns ordered fallback adapters for `modality`, excluding `exclude_provider`.
+pub fn default_fallback_adapters(
+    modality: MediaModality,
+    exclude_provider: str,
+) -> Vec<ProviderAdapterSpec> {
+    let excl = hollyblood.core.ascii_lower_trim(exclude_provider)
+    let out: Vec<ProviderAdapterSpec> = []
+    for spec in list_adapters_for_modality(modality) {
+        if spec.provider != excl {
+            out.push(spec.clone())
+        }
+    }
+    out
+}

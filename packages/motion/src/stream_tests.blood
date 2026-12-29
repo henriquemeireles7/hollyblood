@@ -1,0 +1,181 @@
+namespace hollyblood.motion
+
+/// Raw RGB24 reference writer for parity and bounded cache tests.
+priv fn render_composition_rgb24_cached_with_budget(
+    comp: CompositionSpec, ffmpeg_bin: str, tmp_dir: str, out_raw_path: str, max_cache_bytes: u64,
+) -> Result<Option<(u64, LayerCacheStats)>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let layers_raw = "${tmp_dir}/layers.rgba"
+    let loaded = prepare_composition_layers(comp, ffmpeg_bin, tmp_dir, layers_raw)?
+    let .Some((backdrop, layers)) = move loaded else { return .Ok(.None) }
+    let fd_res = try std.sys.Fs.open(out_raw_path, .CreateNew)
+    let .Ok(fd) = move fd_res else { return .Err("failed opening composited RGB24 reference") }
+    let rendered = stream_composited_frames_rgb24(
+        comp, backdrop.view_of(), mut layers, layers_raw, max_cache_bytes,
+        { bytes => (try std.sys.Fs.write_all(fd, bytes)).is_ok() },
+    )
+    if (try std.sys.Fs.close(move fd)).is_err() { return .Err("failed closing composited RGB24 reference") }
+    .Ok(.Some(rendered?))
+}
+
+priv fn stream_rgb24_frames_to_file(
+    spec: MotionSceneSpec,
+    tmpl: MotionTemplate,
+    total_frames: u64,
+    raw_path: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let fd_res = try std.sys.Fs.open(raw_path, .Append)
+    let .Ok(fd) = move fd_res else {
+        return .Err("failed opening temp raw RGB24 stream: ${raw_path}")
+    }
+    let rgb_len = spec.width.to_u64() * spec.height.to_u64() * 3u64
+    let rgb_buf = Vec.with_capacity<u8>(rgb_len)
+    let zi: u64 = 0u64
+    while zi < rgb_len {
+        rgb_buf.push(0u8)
+        zi += 1u64
+    }
+    let f: u64 = 0u64
+    while f < total_frames {
+        let fb = render_template_frame(spec, tmpl, f, total_frames)
+        pack_rgba_into_rgb24(fb.rgba.view_of(), mut rgb_buf)
+        let wr = try std.sys.Fs.write_all(fd, rgb_buf.view_of())
+        if wr is .Err(_) {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err("failed writing frame ${f} to temp RGB24 stream")
+        }
+        f += 1u64
+    }
+    let cl = try std.sys.Fs.close(move fd)
+    if cl is .Err(_) {
+        return .Err("failed closing temp RGB24 stream")
+    }
+    .Ok(true)
+}
+
+priv fn encode_raw_rgb24_with_ffmpeg(
+    ffmpeg_bin: str,
+    raw_path: str,
+    out_mp4_path: str,
+    spec: MotionSceneSpec,
+    q: hollyblood.core.RenderQuality,
+) -> Result<bool, str> needs { std.sys.Env, std.sys.Process } {
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: [ffmpeg_bin.clone()],
+        allow_leading_dash_args: true,
+        allow_path_traversal: false,
+        max_output_bytes: 65_536u64,
+        timeout_ms: FFMPEG_TIMEOUT_MS,
+    }
+    let args = rgb24_x264_args(spec.width, spec.height, spec.fps, raw_path, out_mp4_path, q)
+    let res = bloodkit.proc.run_sandboxed(policy, ffmpeg_bin, args.view_of())
+    if !res.ok {
+        let detail = if !res.blocked_reason.is_empty() { res.blocked_reason } else { res.stderr }
+        return .Err("ffmpeg encode failed (exit ${res.exit_code}): ${detail}")
+    }
+    .Ok(true)
+}
+
+/// Echo pipe bytes verbatim. Reject a raw file input and refuse layer rasterization
+/// to exercise the CPU compositor. A row named "die" emulates a broken encoder.
+priv fn pipe_echo_encoder(dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let script = "for a in \"$$@\"; do case \"$$a\" in pipe:0) piped=1;; esac; last=$$a; done\ntest \"$$piped\" = 1 || exit 4\ntest -z \"$$OPENAI_API_KEY\" || exit 5\ncase \"$$last\" in */die.mp4) echo partial > \"$$last\"; echo exploded >&2; exit 6;; esac\ncat > \"$$last\"\n"
+    write_fake_ffmpeg(dir, script)?
+}
+
+test "stream: film and fallback composition supply exact RGB24 frames to scrubbed stdin" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-stream-raw-")?
+        defer { let _ = try td.close() }
+        let fake = pipe_echo_encoder(td.path())?
+        let film = FilmSpec { width: 160u32, height: 90u32, fps: 10u32, duration_ms: 500u64, backend: "cpu" }
+        let path = std.path.join(td.path(), "film.mp4")
+        let res = provide { PipeFakeFfmpegEnv(fake) } { film_render(film, path) }
+        let .Ok(info) = res else { assert false; return }
+        assert info.frame_count == 5u64
+        let .Ok(params) = validate_film_spec(film) else { assert false; return }
+        let sess = c3d_rgb24_session_new(film, params)
+        let actual = std.sys.Fs.read(path)?
+        let expected = Vec.zeroed_u8(160u64 * 90u64 * 3u64 * info.frame_count)
+        for f in 0..5u64 {
+            c3d_rgb24_session_render_frame(mut sess, params, f, 5u64, f > 0u64)
+            expected.copy_from_slice(f * sess.rgb24.len(), sess.rgb24.view_of(), 0u64, sess.rgb24.len())
+        }
+        assert actual == expected
+        let comp = build_overlapping_alpha_comp()
+        let out = std.path.join(td.path(), "comp.mp4")
+        let rendered = provide { PipeFakeFfmpegEnv(fake) } { render_composition_mp4(comp, out) }
+        assert rendered.is_ok()
+        let rgb = Vec.zeroed_u8(comp.width.to_u64() * comp.height.to_u64() * 3u64)
+        let reference = Vec.zeroed_u8(rgb.len() * comp.duration_in_frames)
+        for f in 0..comp.duration_in_frames {
+            let .Ok(fb) = evaluate_composition_frame(comp, f) else { assert false; return }
+            pack_rgba_into_rgb24(fb.rgba.view_of(), mut rgb)
+            reference.copy_from_slice(f * rgb.len(), rgb.view_of(), 0u64, rgb.len())
+        }
+        assert std.sys.Fs.read(out)? == reference
+    }
+}
+
+test "stream: motion rows keep order and byte parity through encoder failure and duplicate" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-stream-rows-")?
+        defer { let _ = try td.close() }
+        let fake = pipe_echo_encoder(td.path())?
+        let .Ok(rows) = parse_csv_rows("slug\nalpha\ndie\nbeta\nalpha") else { assert false; return }
+        let tmpl = "{\"kind\":\"motion\",\"output\":\"{{slug}}.mp4\",\"motion\":{\"template\":\"trailer\",\"title\":\"{{slug}}\",\"width\":320,\"height\":180,\"fps\":10,\"duration_ms\":1000}}"
+        let report = provide { PipeFakeFfmpegEnv(fake) } { run_template_batch(tmpl, rows, td.path(), 3u64, false) }
+        let .Ok(b) = report else { assert false; return }
+        assert !b.ok && b.succeeded == 2u64 && b.failed == 2u64
+        assert b.results[1u64].error.contains("exploded")
+        assert b.results[3u64].error.contains("duplicate")
+        for i in [0u64, 2u64] {
+            let r = b.results[i]
+            assert r.ok && r.row == i && r.bytes_written == 320u64 * 180u64 * 3u64 * 10u64
+            let spec = pipe_test_spec()
+            spec.title = if i == 0u64 { "alpha" } else { "beta" }
+            let .Ok(kind) = parse_motion_template(spec.template) else { assert false; return }
+            let raw = std.path.join(td.path(), "ref-${i}.rgb24")
+            assert stream_rgb24_frames_to_file(spec, kind, 10u64, raw).is_ok()
+            assert std.sys.Fs.read(r.output_path)? == std.sys.Fs.read(raw)?
+        }
+    }
+}
+
+test "stream: a failed encoder never overwrites a previous render or leaks staging directories" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-stream-abort-")?
+        defer { let _ = try td.close() }
+        let fake = pipe_echo_encoder(td.path())?
+        let path = std.path.join(td.path(), "die.mp4")
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("last good render").view_of())?
+        let before = std.sys.Fs.list(td.path())?
+        let film = FilmSpec { width: 160u32, height: 90u32, fps: 10u32, duration_ms: 500u64, backend: "cpu" }
+        provide { PipeFakeFfmpegEnv(fake) } {
+            assert film_render(film, path).is_err()
+            assert render_composition_mp4(build_overlapping_alpha_comp(), path).is_err()
+            assert render_motion_mp4(pipe_test_spec(), path).is_err()
+        }
+        assert std.sys.Fs.read_text(path)? == "last good render"
+        assert std.sys.Fs.list(td.path())?.len() == before.len()
+    }
+}
+
+test "stream: cached composition mp4 and raw-file reference encode are byte identical" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-stream-cache-")?
+        defer { let _ = try td.close() }
+        let comp = build_overlapping_alpha_comp()
+        let .Ok(ffmpeg_bin) = resolve_ffmpeg_bin() else { assert false; return }
+        let raw = std.path.join(td.path(), "ref.rgb24")
+        let ref_mp4 = std.path.join(td.path(), "ref.mp4")
+        let piped = std.path.join(td.path(), "piped.mp4")
+        let .Ok(.Some((unique, _))) = render_composition_rgb24_cached_with_budget(
+            comp, ffmpeg_bin, td.path(), raw, 64u64,
+        ) else { assert false; return }
+        let spec = MotionSceneSpec { width: comp.width, height: comp.height, fps: comp.fps }
+        assert encode_raw_rgb24_with_ffmpeg(ffmpeg_bin, raw, ref_mp4, spec, hollyblood.core.RenderQuality.Final).is_ok()
+        let .Ok((_, stats, cache)) = render_composition_mp4_with_budget(comp, piped, 64u64) else { assert false; return }
+        assert stats.unique_frames_rendered == unique && cache.streaming_bypasses > 0u64
+        assert std.sys.Fs.read(ref_mp4)? == std.sys.Fs.read(piped)?
+    }
+}

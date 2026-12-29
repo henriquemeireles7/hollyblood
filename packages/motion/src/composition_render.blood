@@ -1,0 +1,454 @@
+/// 1-shot static-layer-cached FFmpeg `librsvg` + pure-Blood RGB24 compositor with frame-settling
+/// stats, and SHA-256-deduplicated CPU RGBA fallback for `CompositionSpec`.
+namespace hollyblood.motion
+
+@derive(std.Json, Eq, Show)
+pub struct FrameRenderStats {
+    pub total_frames: u64 = 0u64
+    pub unique_frames_rendered: u64 = 0u64
+    pub settled_skipped_frames: u64 = 0u64
+    pub elapsed_ms: u64 = 0u64
+}
+
+priv struct StaticSvgSlot {
+    seq_idx: u64
+    kind: SequenceLayerKind
+    has_svg: bool
+    svg_layer_idx: u64
+}
+
+priv fn pad6_frame(n: u64) -> str {
+    let s = "${n}"
+    if s.len() >= 6u64 { return s }
+    let out = std.bytes.Bytes.with_capacity(6u64)
+    let rem = 6u64 - s.len()
+    let i: u64 = 0u64
+    while i < rem {
+        out.push_byte('0')
+        i += 1u64
+    }
+    out.push_str(s)
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => s }
+}
+
+priv fn comp_ffmpeg_policy(ffmpeg_bin: str) -> bloodkit.proc.ProcPolicy {
+    bloodkit.proc.ProcPolicy {
+        allowed_bins: [ffmpeg_bin.clone()],
+        allow_leading_dash_args: true,
+        allow_path_traversal: false,
+        max_output_bytes: 65_536u64,
+        timeout_ms: FFMPEG_TIMEOUT_MS,
+    }
+}
+
+/// Renders a single frame of a `CompositionSpec` to a verified PNG via `librsvg` (real TTF/OTF),
+/// automatically falling back to deterministic CPU vector rendering if `ffmpeg` lacks `librsvg`.
+pub fn render_composition_frame_png(
+    comp: CompositionSpec,
+    frame_idx: u64,
+    out_png_path: str,
+) -> Result<RenderFrameResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let svg = build_composition_frame_svg(comp, frame_idx)?
+    if rasterize_svg_to_png_via_librsvg(svg, comp.width, comp.height, out_png_path) is .Ok(res) {
+        let out = res
+        out.frame_idx = frame_idx
+        out.total_frames = comp.duration_in_frames
+        return .Ok(out)
+    }
+    if animated_svg(comp) { return .Err("animated frames require FFmpeg with librsvg") }
+    let fb = evaluate_composition_frame(comp, frame_idx)?
+    write_framebuffer_png_verified(fb, out_png_path, frame_idx, comp.duration_in_frames)
+}
+
+priv fn render_composition_mp4_cpu_fallback(
+    comp: CompositionSpec,
+    ffmpeg_bin: str,
+    safe_path: str,
+    frame_hashes: [str],
+) -> Result<bool, str> needs { std.sys.Env, std.sys.Process } {
+    let child = spawn_rgb24_stdin_encoder(ffmpeg_bin, safe_path, comp.width, comp.height, comp.fps, hollyblood.core.RenderQuality.Final)?
+    let rgb_buf = Vec.zeroed_u8(comp.width.to_u64() * comp.height.to_u64() * 3u64)
+    let last_hash = ""
+    let f: u64 = 0u64
+    while f < comp.duration_in_frames {
+        let h = if f < frame_hashes.len { frame_hashes[f] } else { "" }
+        if h.is_empty() || h != last_hash {
+            let fb = match evaluate_composition_frame(comp, f) {
+                .Ok(buf) => buf
+                .Err(e) => {
+                    std.sys.IoChild.abort(move child)
+                    return .Err(e)
+                }
+            }
+            pack_rgba_into_rgb24(fb.rgba.view_of(), mut rgb_buf)
+            last_hash = h.clone()
+        }
+        let wr = try std.sys.IoChild.write_all(mut child, rgb_buf.view_of())
+        if wr is .Err(std.sys.IoError { kind, .. }) {
+            return .Err(rgb24_write_error(move child, f, kind))
+        }
+        f += 1u64
+    }
+    let _ = finish_rgb24_encoder(move child)?
+    .Ok(true)
+}
+
+priv fn comp_write_temp_file(path: str, data: [u8]) -> Result<bool, str> needs { std.sys.Fs } {
+    let fd_res = try std.sys.Fs.open(path, .Append)
+    let .Ok(fd) = move fd_res else { return .Err("failed creating temp file: ${path}") }
+    if (try std.sys.Fs.write_all(fd, data)) is .Err(_) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("failed writing temp file: ${path}")
+    }
+    if (try std.sys.Fs.close(move fd)) is .Err(_) {
+        return .Err("failed closing temp file: ${path}")
+    }
+    .Ok(true)
+}
+
+/// SHA-256 of every frame's SVG, so the CPU fallback rasterizes each distinct frame once.
+priv fn composition_frame_hashes(comp: CompositionSpec) -> Result<Vec<str>, str> {
+    let hashes = Vec.with_capacity<str>(comp.duration_in_frames)
+    let f: u64 = 0u64
+    while f < comp.duration_in_frames {
+        let svg = build_composition_frame_svg(comp, f)?
+        let bs: [u8] = svg
+        hashes.push(hollyblood.core.sha256_bytes_hex(bs))
+        f += 1u64
+    }
+    .Ok(move hashes)
+}
+
+priv fn count_unique_runs(frame_hashes: [str]) -> u64 {
+    let unique: u64 = 0u64
+    let i: u64 = 0u64
+    while i < frame_hashes.len {
+        if i == 0u64 || frame_hashes[i] != frame_hashes[i - 1u64] { unique += 1u64 }
+        i += 1u64
+    }
+    unique
+}
+
+priv fn write_static_layer_svgs(comp: CompositionSpec, tmp_dir: str) -> Result<(Vec<StaticSvgSlot>, u64), str> needs { std.sys.Fs } {
+    let bg_svg = build_comp_backdrop_svg(comp)
+    let bg_bs = std.bytes.of_str(bg_svg)
+    let _ = comp_write_temp_file("${tmp_dir}/layer_000000.svg", bg_bs.view_of())?
+
+    let slots = Vec.with_capacity<StaticSvgSlot>(comp.sequences.len())
+    let next_svg: u64 = 1u64
+    let idx: u64 = 0u64
+    while idx < comp.sequences.len() {
+        let seq = comp.sequences[idx]
+        let kind = parse_sequence_layer_kind(seq.kind)?
+        if kind is .Shape {
+            slots.push(StaticSvgSlot { seq_idx: idx, kind: kind, has_svg: false, svg_layer_idx: 0u64 })
+        } else {
+            let layer_svg = build_comp_static_sequence_svg(comp, seq, kind, idx)
+            let layer_bs = std.bytes.of_str(layer_svg)
+            let path = "${tmp_dir}/layer_${pad6_frame(next_svg)}.svg"
+            let _ = comp_write_temp_file(path, layer_bs.view_of())?
+            slots.push(StaticSvgSlot { seq_idx: idx, kind: kind, has_svg: true, svg_layer_idx: next_svg })
+            next_svg += 1u64
+        }
+        idx += 1u64
+    }
+    .Ok((move slots, next_svg))
+}
+
+priv fn rasterize_static_layers_librsvg(
+    ffmpeg_bin: str,
+    tmp_dir: str,
+    out_raw_path: str,
+) -> bool needs { std.sys.Env, std.sys.Process } {
+    let policy = comp_ffmpeg_policy(ffmpeg_bin)
+    let pattern = "${tmp_dir}/layer_%06d.svg"
+    let args: [str; 14] = [
+        "-y", "-loglevel", "error",
+        "-framerate", "1",
+        "-start_number", "0",
+        "-i", pattern,
+        "-f", "rawvideo",
+        "-pix_fmt", "rgba",
+        out_raw_path.clone(),
+    ]
+    bloodkit.proc.run_sandboxed(policy, ffmpeg_bin, args).ok
+}
+
+priv fn read_layer_frame_bytes_fd(
+    fd: std.os.Fd,
+    offset: u64,
+    frame_bytes: u64,
+) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(frame_bytes)
+    while buf.len() < frame_bytes {
+        let prev = buf.len()
+        let rd = try std.sys.Fs.read_at(fd, offset + prev, frame_bytes - prev, mut buf)
+        if rd is .Err(_) || buf.len() == prev {
+            return .Err("truncated rasterized layer stream")
+        }
+    }
+    .Ok(move buf)
+}
+
+priv fn read_layer_frame_bytes(
+    layers_path: str,
+    offset: u64,
+    frame_bytes: u64,
+) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    let fd_res = try std.sys.Fs.open(layers_path, .Read)
+    let .Ok(fd) = move fd_res else { return .Err("failed opening rasterized layers file") }
+    let res = read_layer_frame_bytes_fd(fd, offset, frame_bytes)
+    std.sys.Fs.close_quiet(move fd)
+    res
+}
+
+priv fn load_rasterized_layers(
+    comp: CompositionSpec,
+    slots: [StaticSvgSlot],
+    total_svg_layers: u64,
+    layers_path: str,
+) -> Result<(Vec<u8>, Vec<CompiledSeqLayer>), str> needs { std.sys.Fs } {
+    let layer_h = comp.height + LAYER_OVERSCAN_TOP + LAYER_OVERSCAN_BOT
+    let slot_rgba_bytes = comp.width.to_u64() * layer_h.to_u64() * 4u64
+    let st_res = try std.sys.Fs.stat(layers_path)
+    let .Ok(st) = st_res else { return .Err("rasterized layers missing") }
+    if st.len < total_svg_layers * slot_rgba_bytes {
+        return .Err("rasterized layers smaller than expected")
+    }
+
+    let bg_rgba_bytes = comp.width.to_u64() * comp.height.to_u64() * 4u64
+    let bg_rgba = read_layer_frame_bytes(layers_path, 0u64, bg_rgba_bytes)?
+    let backdrop_rgb = rgba_to_rgb24_vec(bg_rgba.view_of())
+
+    let compiled = Vec.with_capacity<CompiledSeqLayer>(slots.len)
+    let i: u64 = 0u64
+    while i < slots.len {
+        let slot = slots[i]
+        let seq = comp.sequences[slot.seq_idx]
+        let ac_hex = if seq.accent_hex.is_empty() { comp.accent_hex } else { seq.accent_hex }
+        let (ar, ag, ab) = parse_hex_rgb8(ac_hex, 255u8, 59u8, 92u8)
+        let init_state = if slot.has_svg { LayerCacheState.Unloaded } else { LayerCacheState.Procedural }
+        compiled.push(CompiledSeqLayer {
+            seq_idx: slot.seq_idx,
+            kind: slot.kind,
+            svg_layer_idx: slot.svg_layer_idx,
+            state: init_state,
+            last_used_frame: 0u64,
+            layer: empty_cropped_layer(),
+            accent_r: ar,
+            accent_g: ag,
+            accent_b: ab,
+        })
+        i += 1u64
+    }
+    .Ok((move backdrop_rgb, move compiled))
+}
+
+priv fn init_frame_rgb_from_backdrop(backdrop_rgb: [u8]) -> Vec<u8> {
+    let frame_rgb = Vec.zeroed_u8(backdrop_rgb.len)
+    frame_rgb.copy_from_slice(0u64, backdrop_rgb, 0u64, backdrop_rgb.len)
+    move frame_rgb
+}
+
+priv fn init_empty_cmds(n_seq: u64) -> Vec<FrameLayerCmd> {
+    let cmds = Vec.with_capacity<FrameLayerCmd>(n_seq)
+    let si: u64 = 0u64
+    while si < n_seq {
+        cmds.push(make_empty_cmd())
+        si += 1u64
+    }
+    move cmds
+}
+
+priv fn stream_composited_frames_loop(
+    comp: CompositionSpec,
+    backdrop_rgb: [u8],
+    mut compiled: Vec<CompiledSeqLayer>,
+    layers_fd: std.os.Fd,
+    emit: [u8] -> bool,
+    mut cache: LayerCacheController,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let frame_rgb = init_frame_rgb_from_backdrop(backdrop_rgb)
+    let n_seq = compiled.len()
+    let prev_cmds = init_empty_cmds(n_seq)
+    let cur_cmds = init_empty_cmds(n_seq)
+
+    let dirty = DirtySpan { active: false, y0: 0u32, y1: 0u32 }
+    let has_prev = false
+    let unique: u64 = 0u64
+    let f: u64 = 0u64
+    while f < comp.duration_in_frames {
+        let ci: u64 = 0u64
+        while ci < n_seq {
+            cur_cmds[ci] = eval_single_cmd(comp, comp.sequences[compiled[ci].seq_idx], compiled[ci].kind, f)
+            ci += 1u64
+        }
+        let same_as_prev = has_prev && cmds_equal(cur_cmds.view_of(), prev_cmds.view_of())
+        if !same_as_prev {
+            reset_dirty_rows_rgb24(mut frame_rgb, backdrop_rgb, comp.width, dirty)
+            dirty = DirtySpan { active: false, y0: 0u32, y1: 0u32 }
+            let _ = apply_frame_cmds_cached(
+                mut frame_rgb, comp, mut compiled, cur_cmds.view_of(), f, layers_fd, mut cache, mut dirty,
+            )?
+            let pi: u64 = 0u64
+            while pi < n_seq {
+                prev_cmds[pi] = cur_cmds[pi]
+                pi += 1u64
+            }
+            has_prev = true
+            unique += 1u64
+        }
+        if !emit(frame_rgb.view_of()) {
+            return .Err("failed writing composited RGB24 frame ${f}")
+        }
+        f += 1u64
+    }
+    .Ok(unique)
+}
+
+priv fn stream_composited_frames_rgb24(
+    comp: CompositionSpec,
+    backdrop_rgb: [u8],
+    mut compiled: Vec<CompiledSeqLayer>,
+    layers_path: str,
+    max_cache_bytes: u64,
+    emit: [u8] -> bool,
+) -> Result<(u64, LayerCacheStats), str> needs { std.sys.Fs } {
+    let layers_fd_res = try std.sys.Fs.open(layers_path, .Read)
+    let .Ok(layers_fd) = move layers_fd_res else { return .Err("failed opening rasterized layers file") }
+    let layer_h = comp.height + LAYER_OVERSCAN_TOP + LAYER_OVERSCAN_BOT
+    let cache = LayerCacheController {
+        slot_rgba_bytes: comp.width.to_u64() * layer_h.to_u64() * 4u64,
+        layer_w: comp.width,
+        layer_h: layer_h,
+        y_origin_offset: LAYER_OVERSCAN_TOP.to_i32(),
+        max_bytes: max_cache_bytes,
+        resident_bytes: 0u64,
+        peak_resident_bytes: 0u64,
+        evictions: 0u64,
+        reloads: 0u64,
+        streaming_bypasses: 0u64,
+    }
+    let loop_res = stream_composited_frames_loop(comp, backdrop_rgb, mut compiled, layers_fd, emit, mut cache)
+    std.sys.Fs.close_quiet(move layers_fd)
+    let unique = loop_res?
+    .Ok((unique, layer_cache_stats(cache)))
+}
+
+/// Prepare static layers before starting the encoder. This avoids holding a media
+/// slot while trying to run a second ffmpeg for librsvg.
+priv fn prepare_composition_layers(
+    comp: CompositionSpec, ffmpeg_bin: str, tmp_dir: str, layers_raw: str,
+) -> Result<Option<(Vec<u8>, Vec<CompiledSeqLayer>)>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (slots, total_svg_layers) = write_static_layer_svgs(comp, tmp_dir)?
+    if !rasterize_static_layers_librsvg(ffmpeg_bin, tmp_dir, layers_raw) { return .Ok(.None) }
+    match load_rasterized_layers(comp, slots.view_of(), total_svg_layers, layers_raw) {
+        .Ok(loaded) => .Ok(.Some(loaded))
+        .Err(_) => .Ok(.None)
+    }
+}
+
+/// Returns the unique frame count and cache stats when librsvg is available.
+priv fn render_composition_mp4_cached(
+    comp: CompositionSpec,
+    ffmpeg_bin: str,
+    tmp_dir: str,
+    safe_path: str,
+    max_cache_bytes: u64,
+) -> Result<Option<(u64, LayerCacheStats)>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let layers_raw = "${tmp_dir}/layers.rgba"
+    let loaded = prepare_composition_layers(comp, ffmpeg_bin, tmp_dir, layers_raw)?
+    let .Some((backdrop, layers)) = move loaded else { return .Ok(.None) }
+    let child = spawn_rgb24_stdin_encoder(ffmpeg_bin, safe_path, comp.width, comp.height, comp.fps, hollyblood.core.RenderQuality.Final)?
+    let rendered = stream_composited_frames_rgb24(
+        comp, backdrop.view_of(), mut layers, layers_raw, max_cache_bytes,
+        { bytes => (try std.sys.IoChild.write_all(mut child, bytes)).is_ok() },
+    )
+    if rendered is .Err(e) {
+        std.sys.IoChild.abort(move child)
+        return .Err(e.clone())
+    }
+    let _ = finish_rgb24_encoder(move child)?
+    .Ok(.Some(rendered?))
+}
+
+/// Renders a Remotion-style `CompositionSpec` to an H.264 `yuv420p` `+faststart` MP4 with an
+/// explicit `max_cache_bytes` cap on resident cropped RGBA layers in the pure-Blood RGB24 compositor.
+pub fn render_composition_mp4_with_budget(
+    comp: CompositionSpec,
+    out_mp4_path: str,
+    max_cache_bytes: u64,
+) -> Result<(RenderVideoResult, FrameRenderStats, LayerCacheStats), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let safe_path = validate_safe_output_path(out_mp4_path)?
+    let _ = validate_composition(comp)?
+    let ffmpeg_bin = resolve_ffmpeg_bin()?
+    let _ = ensure_parent_dir(safe_path)?
+
+    let tmp_dir = "${temp_root_dir()}/hollyblood-comp-${t0}"
+    if (try std.sys.Fs.create_dir_mode(tmp_dir, 448u32)) is .Err(_) {
+        return .Err("failed creating temporary composition render dir: ${tmp_dir}")
+    }
+    defer {
+        let _ = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let dir = video_work_dir(parent_dir_of(safe_path))?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let scratch = video_work_path(dir, safe_path)?
+    let cached: Option<(u64, LayerCacheStats)> = if animated_svg(comp) {
+        match render_svg_stream(comp, ffmpeg_bin, tmp_dir, scratch, 0u64, comp.duration_in_frames)? {
+            .Some(n) => .Some((n, LayerCacheStats { max_bytes: max_cache_bytes }))
+            .None => .None
+        }
+    } else {
+        render_composition_mp4_cached(comp, ffmpeg_bin, tmp_dir, scratch, max_cache_bytes)?
+    }
+    let (unique, cache_stats) = if cached is .Some((n, cs)) { (n, cs) } else {
+        let hashes = composition_frame_hashes(comp)?
+        let _ = render_composition_mp4_cpu_fallback(comp, ffmpeg_bin, scratch, hashes.view_of())?
+        (count_unique_runs(hashes.view_of()), LayerCacheStats { max_bytes: max_cache_bytes })
+    }
+    let bytes_written = publish_encoded_video(scratch, safe_path)?
+    let dur_ms = (comp.duration_in_frames * 1000u64 + comp.fps.to_u64() / 2u64) / comp.fps.to_u64()
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    let vr = RenderVideoResult {
+        output_path: safe_path,
+        width: comp.width,
+        height: comp.height,
+        fps: comp.fps,
+        frame_count: comp.duration_in_frames,
+        duration_ms: dur_ms,
+        bytes_written,
+        elapsed_ms: elapsed_ms,
+    }
+    let stats = FrameRenderStats {
+        total_frames: comp.duration_in_frames,
+        unique_frames_rendered: unique,
+        settled_skipped_frames: comp.duration_in_frames - unique,
+        elapsed_ms: elapsed_ms,
+    }
+    .Ok((vr, stats, cache_stats))
+}
+
+/// Renders a Remotion-style `CompositionSpec` to an H.264 `yuv420p` `+faststart` MP4 via a 1-shot
+/// static-layer-cached FFmpeg `librsvg` + pure-Blood RGB24 compositor (unchanged hold frames reuse
+/// the previous composite), falling back to SHA-256-deduplicated CPU vector rendering if `ffmpeg`
+/// lacks `librsvg`, and unconditionally cleaning up temp files.
+pub fn render_composition_mp4_with_stats(
+    comp: CompositionSpec,
+    out_mp4_path: str,
+) -> Result<(RenderVideoResult, FrameRenderStats), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let (vr, stats, _) = render_composition_mp4_with_budget(comp, out_mp4_path, DEFAULT_LAYER_CACHE_MAX_BYTES)?
+    .Ok((vr, stats))
+}
+
+/// Renders a Remotion-style `CompositionSpec` to an H.264 `yuv420p` `+faststart` MP4 via
+/// deduplicated single-process FFmpeg `librsvg` concat rendering, unconditionally cleaning up temp files.
+pub fn render_composition_mp4(
+    comp: CompositionSpec,
+    out_mp4_path: str,
+) -> Result<RenderVideoResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let (vr, _) = render_composition_mp4_with_stats(comp, out_mp4_path)?
+    .Ok(vr)
+}

@@ -1,0 +1,401 @@
+namespace hollyblood.edit
+
+pub const MAX_AD_KIT_RATIOS: u64 = 8u64
+pub const MAX_AD_BASE_NAME_LEN: u64 = 64u64
+
+@derive(std.Json, Eq, Show)
+pub struct PlatformSafeZone {
+    pub aspect_ratio: str
+    pub platform_label: str
+    pub width: u32
+    pub height: u32
+    pub margin_top_px: u32
+    pub margin_bottom_px: u32
+    pub margin_left_px: u32
+    pub margin_right_px: u32
+    pub safe_x: u32
+    pub safe_y: u32
+    pub safe_w: u32
+    pub safe_h: u32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AdKitSpec {
+    pub input_path: str
+    pub output_dir: str
+    pub base_name: str = "ad"
+    pub ratios: Vec<str> = ["9:16", "1:1", "4:5", "16:9"]
+    pub words: Vec<WordToken> = []
+    pub caption_preset: str = "HormoziBold"
+    pub normalize_loudness: bool = true
+    pub target_lufs: f64 = -14.0
+    pub fps: u32 = 30u32
+    pub crf: u32 = 23u32
+    pub preset: str = "fast"
+    pub draw_safe_zone_guide: bool = false
+    pub beat_music_path: str = ""
+    pub duck_music: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AdKitDeliverable {
+    pub aspect_ratio: str
+    pub platform_label: str
+    pub output_path: str
+    pub ass_path: str
+    pub width: u32
+    pub height: u32
+    pub duration_ms: u64
+    pub file_bytes: u64
+    pub safe_zone: PlatformSafeZone
+    pub captions_burned: bool
+    pub loudness_normalized: bool
+    pub elapsed_ms: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AdKitResult {
+    pub ok: bool
+    pub output_dir: str
+    pub deliverables: Vec<AdKitDeliverable>
+    pub total_elapsed_ms: u64
+}
+
+priv fn make_safe_zone(
+    ratio: str,
+    label: str,
+    width: u32,
+    height: u32,
+    top: u32,
+    bottom: u32,
+    left: u32,
+    right: u32,
+) -> PlatformSafeZone {
+    PlatformSafeZone {
+        aspect_ratio: ratio.clone(),
+        platform_label: label.clone(),
+        width: width,
+        height: height,
+        margin_top_px: top,
+        margin_bottom_px: bottom,
+        margin_left_px: left,
+        margin_right_px: right,
+        safe_x: left,
+        safe_y: top,
+        safe_w: width - left - right,
+        safe_h: height - top - bottom,
+    }
+}
+
+/// Returns platform title/action-rail safe-zone geometry for canonical ad aspect ratios.
+pub fn platform_safe_zone(ratio: str) -> Result<PlatformSafeZone, str> {
+    match ratio {
+        "9:16" => .Ok(make_safe_zone("9:16", "TikTok/Reels/Shorts", 1080u32, 1920u32, 260u32, 420u32, 80u32, 160u32))
+        "1:1" => .Ok(make_safe_zone("1:1", "Feed Square", 1080u32, 1080u32, 86u32, 86u32, 86u32, 86u32))
+        "4:5" => .Ok(make_safe_zone("4:5", "IG/LinkedIn Portrait", 1080u32, 1350u32, 110u32, 160u32, 86u32, 86u32))
+        "16:9" => .Ok(make_safe_zone("16:9", "YouTube/Web", 1920u32, 1080u32, 96u32, 96u32, 160u32, 160u32))
+        _ => .Err("unsupported ad kit aspect ratio: ${ratio}")
+    }
+}
+
+priv fn is_safe_base_name_slug(name: str) -> bool {
+    hollyblood.core.is_safe_ascii_slug(name, MAX_AD_BASE_NAME_LEN) && name.byte(0u64) != '-'
+}
+
+priv fn is_valid_ad_x264_preset(p: str) -> bool {
+    p == "ultrafast" || p == "superfast" || p == "veryfast" || p == "faster"
+        || p == "fast" || p == "medium" || p == "slow" || p == "slower" || p == "veryslow"
+}
+
+priv fn validate_ad_kit_ratios(ratios: [str]) -> Result<bool, str> {
+    if ratios.is_empty() { return .Err("ad kit ratios must not be empty") }
+    if ratios.len > MAX_AD_KIT_RATIOS {
+        return .Err("ad kit ratio count (${ratios.len}) exceeds max cap (${MAX_AD_KIT_RATIOS})")
+    }
+    let i: u64 = 0u64
+    while i < ratios.len {
+        let _sz = platform_safe_zone(ratios[i])?
+        let j: u64 = 0u64
+        while j < i {
+            if ratios[j] == ratios[i] {
+                return .Err("duplicate aspect ratio in ad kit: ${ratios[i]}")
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    .Ok(true)
+}
+
+/// Validates an `AdKitSpec` before running any FFmpeg or filesystem operations.
+pub fn validate_ad_kit_spec(spec: AdKitSpec) -> Result<bool, str> {
+    if !is_safe_media_path(spec.input_path) {
+        return .Err("unsafe input_path in AdKitSpec")
+    }
+    if !is_safe_ffmpeg_filter_path(spec.output_dir) {
+        return .Err("unsafe output_dir in AdKitSpec")
+    }
+    if !is_safe_base_name_slug(spec.base_name) {
+        return .Err("invalid base_name slug (expected [a-zA-Z0-9_-]{1..64}): ${spec.base_name}")
+    }
+    let _ = validate_ad_kit_ratios(spec.ratios.view_of())?
+    let _preset = parse_caption_preset(spec.caption_preset)?
+    let _ = validate_caption_words(spec.words.view_of())?
+    if !std.f64.is_finite(spec.target_lufs) || spec.target_lufs < -36.0 || spec.target_lufs > -5.0 {
+        return .Err("target_lufs must be in [-36.0, -5.0]")
+    }
+    if spec.fps == 0u32 || spec.fps > 120u32 {
+        return .Err("fps must be in 1..=120")
+    }
+    if spec.crf > 51u32 {
+        return .Err("crf must be in 0..=51")
+    }
+    if !is_valid_ad_x264_preset(spec.preset) {
+        return .Err("unsupported encoder preset: ${spec.preset}")
+    }
+    if !spec.beat_music_path.is_empty() && !is_safe_media_path(spec.beat_music_path) {
+        return .Err("unsafe beat_music_path in AdKitSpec")
+    }
+    .Ok(true)
+}
+
+priv fn ratio_file_slug(ratio: str) -> str {
+    match ratio {
+        "9:16" => "9x16"
+        "1:1" => "1x1"
+        "4:5" => "4x5"
+        "16:9" => "16x9"
+        _ => ratio.replace(":", "x")
+    }
+}
+
+priv fn prepare_shared_ad_source(
+    spec: AdKitSpec,
+    mut temps: Vec<str>,
+) -> Result<(str, bool), str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if spec.beat_music_path.is_empty() {
+        return .Ok((spec.input_path.clone(), spec.normalize_loudness))
+    }
+    if !fs_path_exists(spec.beat_music_path) {
+        return .Err("beat_music_path not found: ${spec.beat_music_path}")
+    }
+    let tmp_master = make_temp_file_path("adkit_master", "mp4")?
+    temps.push(tmp_master.clone())
+    if spec.duck_music {
+        let mix_req = DuckedMixRequest {
+            video_or_dialogue_path: spec.input_path.clone(),
+            music_bed_path: spec.beat_music_path.clone(),
+            output_path: tmp_master.clone(),
+            normalize_loudness: spec.normalize_loudness,
+            target_lufs: spec.target_lufs,
+        }
+        let _mixed = mix_ducked_master(mix_req)?
+        return .Ok((tmp_master, false))
+    }
+    let layer = AudioLayer {
+        id: "adkit_bed",
+        source_path: spec.beat_music_path.clone(),
+        offset_ms: 0u64,
+        gain_db: -6.0,
+        duck_under_speech: false,
+    }
+    if spec.normalize_loudness {
+        let tmp_pre = make_temp_file_path("adkit_bed", "mp4")?
+        temps.push(tmp_pre.clone())
+        let _applied = apply_audio_layer_to_media(spec.input_path, layer, tmp_pre)?
+        let _norm = normalize_loudness(tmp_pre, tmp_master, spec.target_lufs, MAX_TRUE_PEAK_DBTP, TARGET_LRA)?
+        return .Ok((tmp_master, false))
+    }
+    let _applied = apply_audio_layer_to_media(spec.input_path, layer, tmp_master)?
+    .Ok((tmp_master, false))
+}
+
+priv fn overlay_safe_zone_guide(
+    input_mp4: str,
+    out_mp4: str,
+    sz: PlatformSafeZone,
+    preset: str,
+    crf: u32,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let vf = "drawbox=x=${sz.safe_x}:y=${sz.safe_y}:w=${sz.safe_w}:h=${sz.safe_h}:color=yellow@0.55:t=2"
+    let res = run_ffmpeg_with_script(
+        ["-y", "-loglevel", "error", "-i", input_mp4.clone()],
+        "-/filter:v",
+        vf,
+        ["-c:v", "libx264", "-preset", preset.clone(), "-crf", "${crf}", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", out_mp4.clone()],
+        DEFAULT_FFMPEG_TIMEOUT_MS,
+    )
+    if !res.ok {
+        return .Err("ffmpeg safe-zone guide overlay failed: ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    .Ok(true)
+}
+
+/// All ratios use the same untrimmed clip. Reuse its audio analysis within
+/// this call only. A prepared backing track is already mastered.
+priv struct AdSource {
+    segment: FusedSegment
+    loudnorm_filter: str
+}
+
+priv fn analyze_ad_source(
+    spec: AdKitSpec,
+    mut temps: Vec<str>,
+) -> Result<AdSource, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let (path, normalize) = prepare_shared_ad_source(spec, mut temps)?
+    let info = probe_media_info(path)?
+    if !info.has_video || info.width == 0u32 || info.height == 0u32 {
+        return .Err("input media has no valid video stream: ${path}")
+    }
+    let filter = if normalize && info.has_audio {
+        resolve_loudnorm_filter(path, spec.target_lufs, MAX_TRUE_PEAK_DBTP, TARGET_LRA)
+    } else {
+        ""
+    }
+    .Ok(AdSource { segment: full_video_segment(path, info), loudnorm_filter: filter })
+}
+
+priv fn encode_ad_ratio(
+    req: ShortsExportRequest,
+    source: AdSource,
+) -> Result<ShortsExportResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    let _ = validate_export_request(req)?
+    let plan = make_plan_from_request(req)
+    encode_fused_export([source.segment.clone()], plan, source.segment.has_audio, source.loudnorm_filter, t0)
+}
+
+priv fn export_single_ad_deliverable(
+    spec: AdKitSpec,
+    source: AdSource,
+    preset: CaptionPreset,
+    ratio: str,
+) -> Result<AdKitDeliverable, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    let sz = platform_safe_zone(ratio)?
+    let slug = ratio_file_slug(ratio)
+    let out_mp4 = std.path.join(spec.output_dir, "${spec.base_name}_${slug}.mp4")
+
+    let ass_path = ""
+    if !spec.words.is_empty() {
+        ass_path = std.path.join(spec.output_dir, "${spec.base_name}_${slug}.ass")
+        let _bytes = write_ass_subtitles_with_margins(
+            spec.words.view_of(),
+            preset,
+            sz.width,
+            sz.height,
+            sz.margin_left_px,
+            sz.margin_right_px,
+            sz.margin_bottom_px,
+            ass_path,
+        )?
+    }
+
+    let render_target = if spec.draw_safe_zone_guide {
+        make_temp_file_path("adkit_guide", "mp4")?
+    } else {
+        out_mp4.clone()
+    }
+
+    let req = ShortsExportRequest {
+        input_path: source.segment.source_path.clone(),
+        output_path: render_target.clone(),
+        aspect_ratio: ratio.clone(),
+        keep_ranges: [],
+        ass_path: ass_path.clone(),
+        normalize_loudness: !source.loudnorm_filter.is_empty(),
+        target_lufs: spec.target_lufs,
+        fps: spec.fps,
+        crf: spec.crf,
+        preset: spec.preset.clone(),
+    }
+    let exp = match encode_ad_ratio(req, source) {
+        .Ok(r) => r
+        .Err(e) => {
+            if spec.draw_safe_zone_guide { cleanup_temp_file(render_target) }
+            return .Err(e)
+        }
+    }
+
+    let file_bytes = exp.file_bytes
+    if spec.draw_safe_zone_guide {
+        let guide_res = overlay_safe_zone_guide(render_target, out_mp4, sz, spec.preset, spec.crf)
+        cleanup_temp_file(render_target)
+        let _ = guide_res?
+        file_bytes = fs_file_size(out_mp4)
+    }
+
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(AdKitDeliverable {
+        aspect_ratio: ratio.clone(),
+        platform_label: sz.platform_label.clone(),
+        output_path: out_mp4,
+        ass_path: ass_path,
+        width: exp.width,
+        height: exp.height,
+        duration_ms: exp.duration_ms,
+        file_bytes: file_bytes,
+        safe_zone: sz,
+        captions_burned: !ass_path.is_empty(),
+        loudness_normalized: spec.normalize_loudness && source.segment.has_audio,
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+/// Check every destination before the first render, including caption files.
+priv fn check_ad_destinations(spec: AdKitSpec) -> Result<bool, str> needs { std.sys.Fs } {
+    for ratio in spec.ratios {
+        let slug = ratio_file_slug(ratio)
+        let stem = std.path.join(spec.output_dir, "${spec.base_name}_${slug}")
+        if !media_output_safe(spec.input_path, spec.beat_music_path, "${stem}.mp4") {
+            return .Err("ad kit deliverable output path collides with input media path")
+        }
+        if !spec.words.is_empty() && !media_output_safe(spec.input_path, spec.beat_music_path, "${stem}.ass") {
+            return .Err("ad kit caption output path collides with input media path")
+        }
+    }
+    .Ok(true)
+}
+
+/// Exports a multi-aspect ad deliverable kit (`9:16`, `1:1`, `4:5`, `16:9`) from a single spec,
+/// sharing one optional ducked `-14 LUFS` audio master and generating platform safe-zone ASS captions.
+pub fn export_ad_kit(
+    spec: AdKitSpec,
+) -> Result<AdKitResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    let _ = validate_ad_kit_spec(spec)?
+    if !fs_path_exists(spec.input_path) {
+        return .Err("input_path not found: ${spec.input_path}")
+    }
+    let preset = parse_caption_preset(spec.caption_preset)?
+    let _ = check_ad_destinations(spec)?
+    if (try std.sys.Fs.make_dir_all(spec.output_dir)) is .Err(_) {
+        return .Err("failed creating ad kit output_dir: ${spec.output_dir}")
+    }
+
+    let temps: Vec<str> = []
+    let result = render_ad_kit(spec, preset, t0, mut temps)
+    cleanup_all_temps(temps.view_of())
+    result
+}
+
+priv fn render_ad_kit(
+    spec: AdKitSpec,
+    preset: CaptionPreset,
+    t0: u64,
+    mut temps: Vec<str>,
+) -> Result<AdKitResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let source = analyze_ad_source(spec, mut temps)?
+    let deliverables: Vec<AdKitDeliverable> = Vec.with_capacity(spec.ratios.len())
+    for ratio in spec.ratios {
+        deliverables.push(export_single_ad_deliverable(spec, source, preset, ratio)?)
+    }
+
+    let total_elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(AdKitResult {
+        ok: true,
+        output_dir: spec.output_dir.clone(),
+        deliverables: deliverables,
+        total_elapsed_ms: total_elapsed_ms,
+    })
+}

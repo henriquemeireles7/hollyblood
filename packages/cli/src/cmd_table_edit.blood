@@ -1,0 +1,216 @@
+/// Command table rows for `hollyblood edit` (one `CmdSpec` per subcommand; see cmd_table.blood).
+namespace hollyblood.cli
+
+priv fn edit_in_flag() -> FlagSpec { fv("--in", "Input media path (same as the positional operand)") }
+
+priv fn whisper_flags() -> Vec<FlagSpec> {
+    [
+        fv("--model", "whisper.cpp model file"),
+        fv("--whisper-bin", "whisper.cpp binary (default: found on PATH)"),
+        fv("--lang", "Spoken language code (default en)"),
+        fv("--cache-dir", "Directory for cached transcripts"),
+    ]
+}
+
+priv fn encode_flags() -> Vec<FlagSpec> {
+    [
+        fv("--fps", "Output frame rate (default 30)"),
+        fv("--crf", "x264 CRF quality, lower is better (default 23)"),
+        fv("--preset", "x264 preset (default fast)"),
+        fb("--no-loudnorm", "Skip loudness normalisation"),
+    ]
+}
+
+priv fn edit_probe_rows(mut rows: Vec<CmdSpec>) {
+    rows.push(CmdSpec { path: "edit doctor", summary: "Report FFmpeg/ffprobe availability", examples: ["edit doctor"] })
+    rows.push(CmdSpec { path: "edit codecs", summary: "List the encoders and decoders FFmpeg offers", examples: ["edit codecs"] })
+    rows.push(CmdSpec {
+        path: "edit probe", summary: "Probe a media file: duration, streams, size", operands: "<media>",
+        flags: [edit_in_flag()], examples: ["edit probe clip.mp4"],
+    })
+    rows.push(CmdSpec {
+        path: "edit waveform", summary: "Peak waveform buckets for a media file", operands: "<media>",
+        flags: [edit_in_flag(), fv("--buckets", "Number of peak buckets (default 64)"), fv("--rate", "Analysis sample rate in Hz (default 8000)")],
+        examples: ["edit waveform clip.mp4 --buckets 128"],
+    })
+    rows.push(CmdSpec {
+        path: "edit loudness", summary: "Measure integrated loudness (LUFS) and true peak", operands: "<media>",
+        flags: [edit_in_flag()], examples: ["edit loudness clip.mp4"],
+    })
+    rows.push(CmdSpec {
+        path: "edit beats", summary: "Detect beat times in an audio or video file", operands: "<media>",
+        flags: [edit_in_flag()], examples: ["edit beats track.wav"],
+    })
+    rows.push(CmdSpec {
+        path: "edit shots", summary: "Detect shot cuts in a video",
+        flags: [fr("--in", "Input video"), fv("--threshold", "Scene-change threshold"), fv("--out", "Write the cut list JSON here")],
+        examples: ["edit shots --in video.mp4 --threshold 10 --out cuts.json"],
+    })
+    rows.push(CmdSpec {
+        path: "edit safe-zone", summary: "Platform safe-zone margins for an aspect ratio", operands: "[<ratio>]",
+        flags: [fv("--ratio", "Aspect ratio such as 9:16 (default 9:16)")], examples: ["edit safe-zone --ratio 9:16"],
+    })
+}
+
+priv fn edit_export_rows(mut rows: Vec<CmdSpec>) {
+    rows.push(CmdSpec {
+        path: "edit captions", summary: "Write styled ASS captions from word timings",
+        flags: [
+            fr("--words-json", "Word timing JSON"), fr("--out", "Output .ass path"),
+            fv("--preset", "Caption preset (default HormoziBold)"), fv("--width", "Frame width (default 1080)"), fv("--height", "Frame height (default 1920)"),
+        ],
+        examples: ["edit captions --words-json words.json --out captions.ass"],
+    })
+    rows.push(CmdSpec {
+        path: "edit export", summary: "Export a timeline spec, or reframe one MP4 for Shorts",
+        flags: plus_flags([
+            fv("--spec", "Timeline JSON (replaces --in/--out)"), fv("--in", "Input MP4"), fv("--out", "Output MP4"),
+            fv("--ratio", "Target aspect ratio (default 9:16)"), fv("--ass", "Burn in this ASS subtitle file"),
+            fb("--enforce-upscale-cap", "Refuse exports that upscale past the cap"), fv("--otel", "Append OpenTelemetry JSONL here"),
+        ], encode_flags().view_of()),
+        examples: ["edit export --in talk.mp4 --out short.mp4 --ratio 9:16", "edit export --spec timeline.json"],
+    })
+    rows.push(CmdSpec {
+        path: "edit export-v2", summary: "Render a multi-track timeline v2 spec to MP4", operands: "[<spec>]",
+        flags: [fv("--spec", "Timeline v2 JSON (same as the positional operand)"), fb("--progress", "Stream NDJSON progress lines while rendering"), fb("--draft", DRAFT_FLAG_HELP)],
+        examples: ["edit export-v2 --spec timeline.json"],
+    })
+    rows.push(CmdSpec {
+        path: "edit ad-kit", summary: "Export one ad across several aspect ratios",
+        flags: plus_flags([
+            fv("--spec", "Ad kit JSON (replaces the flags below)"), fv("--in", "Input MP4"), fv("--out-dir", "Output directory"),
+            fv("--ratios", "Comma list of ratios (default 9:16,1:1,4:5,16:9)"), fv("--base-name", "Output file prefix (default ad)"),
+            fv("--preset-caption", "Caption preset (default HormoziBold)"), fb("--safe-zone-guide", "Draw safe-zone guides"),
+            fv("--bed", "Music bed to duck under speech"), fb("--no-duck", "Mix the bed without ducking"),
+        ], encode_flags().view_of()),
+        examples: ["edit ad-kit --in ad.mp4 --out-dir kit --ratios 9:16,1:1", "edit ad-kit --spec ad_kit.json"],
+    })
+    rows.push(CmdSpec { path: "edit grade", summary: "Colour-grade a video from a grade job spec", flags: [fr("--spec", "Grade job JSON")], examples: ["edit grade --spec job.json"] })
+    rows.push(CmdSpec { path: "edit otio-import", summary: "Read an OpenTimelineIO file into a timeline spec", flags: [fr("--in", "OTIO file")], examples: ["edit otio-import --in cut.otio"] })
+    rows.push(CmdSpec { path: "edit otio-export", summary: "Write a timeline spec as OpenTimelineIO JSON", flags: [fr("--spec", "Timeline JSON")], examples: ["edit otio-export --spec timeline.json"] })
+}
+
+priv fn edit_audio_rows(mut rows: Vec<CmdSpec>) {
+    rows.push(CmdSpec {
+        path: "edit beat-audio", summary: "Synthesize a beat-synced music bed",
+        flags: [
+            fr("--out", "Output .wav or .m4a"), fv("--bpm", "Tempo (default 120)"), fv("--beats-per-bar", "Beats per bar (default 4)"),
+            fv("--duration-ms", "Length in ms (default 4000)"), fv("--sample-rate", "Sample rate (default 48000)"),
+            fv("--target-lufs", "Loudness target (default -14)"), fv("--style", "Style (default percussive_promo)"), fb("--no-foley", "Leave out foley hits"),
+        ],
+        examples: ["edit beat-audio --out bed.wav --bpm 120 --duration-ms 4000"],
+    })
+    rows.push(CmdSpec {
+        path: "edit duck-mix", summary: "Duck a music bed under dialogue",
+        flags: [
+            fr("--in", "Dialogue audio or video"), fr("--bed", "Music bed"), fr("--out", "Output path"),
+            fv("--gain-db", "Bed gain in dB (default -6)"), fv("--duck-ratio", "Sidechain ratio (default 8)"),
+            fv("--target-lufs", "Loudness target (default -14)"), fb("--no-loudnorm", "Skip loudness normalisation"),
+        ],
+        examples: ["edit duck-mix --in talk.mp4 --bed music.wav --out mixed.mp4"],
+    })
+    rows.push(CmdSpec {
+        path: "edit align", summary: "Force-align known text to speech audio",
+        flags: plus_flags([
+            fr("--audio", "Speech audio"), fv("--text", "Transcript text"), fv("--text-file", "Transcript text file"),
+            fv("--speaker", "Speaker id"), fb("--captions", "Also emit caption cues"),
+        ], whisper_flags().view_of()),
+        examples: ["edit align --audio line.wav --text \"Hello there\""],
+    })
+    rows.push(CmdSpec {
+        path: "edit sfx", summary: "Synthesize a sound effect",
+        flags: [
+            fr("--out", "Output audio path"), fv("--preset", "whoosh|riser|click|impact"), fv("--duration-ms", "Length in ms"),
+            fv("--lufs", "Loudness target (default -14)"), fv("--seed", "Random seed (default 7)"),
+        ],
+        examples: ["edit sfx --preset whoosh --out whoosh.wav"],
+    })
+    rows.push(CmdSpec {
+        path: "edit dialogue-mix", summary: "Mix generated dialogue lines from a dialogue report",
+        flags: [fr("--report", "dialogue_report.json from gen dialogue"), fr("--out", "Output mix .wav"), fv("--lufs", "Loudness target (default -14)"), fv("--bed", "Room tone or music bed")],
+        examples: ["edit dialogue-mix --report dialogue_report.json --out mix.wav"],
+    })
+    rows.push(CmdSpec {
+        path: "edit voice-clean", summary: "Denoise, de-ess and normalise a voice track",
+        flags: [
+            fr("--in", "Input media"), fr("--out", "Output path"), fv("--wet", "Effect mix 0..1"), fv("--denoise", "afftdn|arnndn|none (default afftdn)"),
+            fv("--rnnoise-model", "RNNoise model for arnndn"), fv("--highpass", "High-pass cutoff Hz (default 80)"), fv("--nr-db", "Noise reduction dB (default 12)"),
+            fv("--lufs", "Loudness target (default -14)"), fb("--no-deess", "Skip de-essing"), fb("--no-normalize", "Skip loudness normalisation"),
+        ],
+        examples: ["edit voice-clean --in talk.mp4 --out clean.mp4"],
+    })
+}
+
+priv fn edit_speech_rows(mut rows: Vec<CmdSpec>) {
+    rows.push(CmdSpec {
+        path: "edit transcribe", summary: "Transcribe speech to word timings with whisper.cpp", operands: "<media>",
+        flags: plus_flags([
+            edit_in_flag(), fv("--threads", "whisper threads (default 4)"), fb("--no-cache", "Ignore cached transcripts"), fv("--out", "Write the transcript JSON here"),
+        ], whisper_flags().view_of()),
+        examples: ["edit transcribe talk.mp4 --out doc.json"],
+    })
+    rows.push(CmdSpec {
+        path: "edit disfluency", summary: "Find filler words and retakes in a transcript",
+        flags: [fr("--transcript", "Transcript JSON"), fb("--no-fillers", "Skip filler detection"), fb("--no-retakes", "Skip retake detection")],
+        examples: ["edit disfluency --transcript doc.json"],
+    })
+    rows.push(CmdSpec {
+        path: "edit transcript-cut", summary: "Cut media by deleting transcript words",
+        flags: [
+            fr("--in", "Input media"), fr("--transcript", "Transcript JSON"), fr("--out", "Output media"),
+            fv("--delete", "Word ids to delete, e.g. 3,4,10-15"), fb("--remove-fillers", "Also delete fillers"), fb("--remove-retakes", "Also delete retakes"),
+            fv("--crossfade-ms", "Crossfade at each cut"), fv("--pad-ms", "Breath padding kept around cuts"), fv("--words-out", "Write the re-timed words here"),
+        ],
+        examples: ["edit transcript-cut --in talk.mp4 --transcript doc.json --out cut.mp4 --remove-fillers"],
+    })
+    rows.push(CmdSpec {
+        path: "edit highlights", summary: "Rank the best moments of a transcript",
+        flags: [fr("--transcript", "Transcript JSON"), fv("--top", "How many highlights (default 5)"), fv("--audio", "Speech audio for energy scoring"), fv("--out", "Write the highlights JSON here")],
+        examples: ["edit highlights --transcript doc.json --top 5"],
+    })
+}
+
+priv fn edit_motion_rows(mut rows: Vec<CmdSpec>) {
+    rows.push(CmdSpec {
+        path: "edit captions-kinetic", summary: "Burn kinetic captions into a video, or write them as ASS",
+        flags: [
+            fr("--transcript", "Transcript JSON"), fv("--in", "Input video (with --out)"), fv("--out", "Output video"), fv("--ass-out", "Write ASS instead of burning in"),
+            fv("--width", "Frame width for --ass-out (default 1080)"), fv("--height", "Frame height for --ass-out (default 1920)"),
+            fv("--style", "CaptionStyleSpec JSON"), fv("--brand", "BrandKitSpec JSON"), fv("--mode", "Kinetic mode override"), fv("--font-file", "Font file override"),
+        ],
+        examples: ["edit captions-kinetic --transcript doc.json --in talk.mp4 --out captioned.mp4"],
+    })
+    rows.push(CmdSpec {
+        path: "edit speed-ramp", summary: "Apply a time-varying speed ramp",
+        flags: [
+            fr("--in", "Input video"), fr("--out", "Output video"), fr("--points", "ms:speed list, e.g. 0:1,2000:2.5,4000:0.5"),
+            fv("--step-ms", "Ramp step in ms (default 250)"), fv("--curve", "smooth|linear (default smooth)"), fv("--crf", "x264 CRF (default 23)"),
+        ],
+        examples: ["edit speed-ramp --in in.mp4 --out out.mp4 --points 0:1,2000:2.5,4000:0.5"],
+    })
+    rows.push(CmdSpec {
+        path: "edit beat-cut", summary: "Cut clips on the beats of a music track",
+        flags: [
+            fr("--music", "Music track"), fr("--clips", "Comma list of clips"), fr("--out", "Output video"),
+            fv("--beats-per-cut", "Beats per cut (default 1)"), fv("--skip-beats", "Beats to skip first (default 0)"), fv("--max-cuts", "Cut limit (default 16)"),
+            fv("--width", "Frame width (default 1080)"), fv("--height", "Frame height (default 1920)"), fv("--fps", "Frame rate (default 30)"),
+        ],
+        examples: ["edit beat-cut --music track.wav --clips a.mp4,b.mp4 --out out.mp4"],
+    })
+    rows.push(CmdSpec {
+        path: "edit reframe", summary: "Reframe a video to vertical by following tracked boxes",
+        flags: [fr("--in", "Input video"), fr("--track", "Tracked boxes JSON"), fr("--out", "Output video"), fb("--auto-cuts", "Detect cuts and reset tracking")],
+        examples: ["edit reframe --in video.mp4 --track boxes.json --out vertical.mp4"],
+    })
+}
+
+/// Every `edit` row; the first is the group row.
+pub fn edit_rows() -> Vec<CmdSpec> {
+    let rows: Vec<CmdSpec> = [CmdSpec { path: "edit", summary: "FFmpeg editing: probe, captions, exports, audio, speech and motion edits", examples: ["edit probe clip.mp4", "edit export-v2 --spec timeline.json"] }]
+    edit_probe_rows(mut rows)
+    edit_export_rows(mut rows)
+    edit_audio_rows(mut rows)
+    edit_speech_rows(mut rows)
+    edit_motion_rows(mut rows)
+    rows
+}

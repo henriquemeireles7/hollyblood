@@ -1,0 +1,346 @@
+/// Data-driven batch renderer: one merge template + JSONL/CSV rows -> one MP4 per row.
+/// Motion rows stream RGB24 frames into ffmpeg stdin in bounded windows; plate rows run
+/// through a single rolling `bloodkit.proc.run_sandboxed_many` pool capped at `jobs`.
+namespace hollyblood.motion
+
+pub const MAX_BATCH_JOBS: u64 = 16u64
+pub const MAX_BATCH_PLATE_MS: u64 = 60_000u64
+
+@derive(std.Json, Eq, Show)
+pub struct BatchTemplateDoc {
+    pub kind: str = "plate"
+    pub output: str = ""
+    pub duration_ms: u64 = 3000u64
+    pub fps: u32 = 30u32
+    pub fit: str = "shrink"
+    pub plate: PlateSpec = PlateSpec {}
+    pub motion: MotionSceneSpec = MotionSceneSpec {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BatchRowResult {
+    pub row: u64 = 0u64
+    pub ok: bool = false
+    pub output_path: str = ""
+    pub kind: str = ""
+    pub bytes_written: u64 = 0u64
+    pub encode_ms: u64 = 0u64
+    pub title_lines: u64 = 0u64
+    pub title_font_px: f64 = 0.0
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BatchRunResult {
+    pub ok: bool = false
+    pub dry_run: bool = false
+    pub rows: u64 = 0u64
+    pub succeeded: u64 = 0u64
+    pub failed: u64 = 0u64
+    pub jobs: u64 = 1u64
+    pub out_dir: str = ""
+    pub fields: Vec<str> = []
+    pub results: Vec<BatchRowResult> = []
+    pub elapsed_ms: u64 = 0u64
+}
+
+/// Deterministic, path-safe output file name for row `idx` (basename only, forced `.mp4`).
+pub fn batch_output_name(raw: str, idx: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let bs: [u8] = raw.trim()
+    let last_slash: u64 = 0u64
+    let k: u64 = 0u64
+    while k < bs.len {
+        if bs[k] == '/' { last_slash = k + 1u64 }
+        k += 1u64
+    }
+    let i = last_slash
+    while i < bs.len && out.len() < 120u64 {
+        let b = bs[i]
+        let keep = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-'
+        out.push_byte(if keep { b } else if b == ' ' { '-' } else { '_' })
+        i += 1u64
+    }
+    let name = std.bytes.Bytes.into_str_lossy(move out)
+    let lower = hollyblood.core.ascii_lower_trim(name)
+    let end = if lower.ends_with(".mp4") { name.len() - 4u64 } else { name.len() }
+    let start: u64 = 0u64
+    let nb: [u8] = name
+    while start < end && nb[start] == '.' { start += 1u64 }
+    let clean: str = name[start..end]
+    let n = idx + 1u64
+    if clean.is_empty() || clean == "-" { "row-${n}.mp4" } else { "${clean}.mp4" }
+}
+
+priv fn plate_encode_args(svg_path: str, out: str, fps: u32, duration_ms: u64) -> Vec<str> {
+    let secs = duration_ms.to_f64() / 1000.0
+    [
+        "-y", "-loglevel", "error", "-framerate", "${fps}", "-i", svg_path.clone(), "-vf", "tpad=stop_mode=clone:stop=-1",
+        "-t", "${secs}", "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", out.clone(),
+    ]
+}
+
+priv struct MotionBatchJob {
+    index: u64
+    cmd: std.sys.Command
+    spec: MotionSceneSpec
+    tmpl: MotionTemplate
+}
+
+priv fn run_motion_job(job: MotionBatchJob) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let child = spawn_rgb24_cmd(job.cmd)?
+    pipe_motion_frames(move child, job.spec, job.tmpl, motion_total_frames(job.spec))
+}
+
+/// Feed rows in order and overlap each encoder's flush with the next row. Closing
+/// stdin before descending releases even a single-slot wrapper. At most one frame
+/// buffer is live and at most MAX_BATCH_JOBS children are awaiting collection.
+priv fn run_motion_window(
+    jobs: [MotionBatchJob], i: u64, work_dir: str, mut prepared: Vec<BatchRowResult>,
+) needs { std.sys.Process, std.sys.Fs } {
+    if i >= jobs.len { return }
+    let pending = run_motion_job(jobs[i])
+    run_motion_window(jobs, i + 1u64, work_dir, mut prepared)
+    let ix = jobs[i].index
+    let encoded: Result<std.sys.Output, str> = match move pending {
+        .Ok(child) => finish_rgb24_encoder(move child)
+        .Err(e) => .Err(e)
+    }
+    match encoded {
+        .Ok(out) => { batch_row_finish_output(mut prepared[ix], out, work_dir) }
+        .Err(e) => { prepared[ix].error = e }
+    }
+}
+
+priv struct PreparedBatchRow {
+    args: Vec<str>
+    result: BatchRowResult
+    scratch_path: str
+    motion: Option<(MotionSceneSpec, MotionTemplate)>
+}
+
+priv struct PlateBatchPending {
+    row_index: u64
+    scratch_path: str
+}
+
+priv struct BatchExecCtx {
+    compiled: CompiledMergeTemplate
+    safe_dir: str
+    work_dir: str
+    width: u64
+    dry_run: bool
+    font: FittedTitleFont
+    ffmpeg: str
+    policy: bloodkit.proc.ProcPolicy
+}
+
+/// Merge and validate before launching any encoder, including checking duplicate names.
+priv fn batch_prepare_row(
+    ctx: BatchExecCtx, row: MergeRow, idx: u64,
+) -> Result<PreparedBatchRow, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let merged = merge_compiled_template(ctx.compiled, row)?
+    let doc = match try std.json.decode<BatchTemplateDoc>(merged) {
+        .Ok(d) => d
+        .Err(std.json.Bad { at, .. }) => return .Err("merged template is not valid JSON at byte ${at}")
+    }
+    let out_path = "${ctx.safe_dir}/${batch_output_name(doc.output, idx)}"
+    let scratch = if ctx.dry_run { out_path.clone() } else { video_work_path(ctx.work_dir, out_path)? }
+    let res = BatchRowResult { row: idx, output_path: out_path, kind: doc.kind.clone() }
+    match doc.kind {
+        "plate" => {
+            if doc.duration_ms == 0u64 || doc.duration_ms > MAX_BATCH_PLATE_MS { return .Err("plate duration_ms must be in 1..=${MAX_BATCH_PLATE_MS}") }
+            if doc.fps == 0u32 || doc.fps > 120u32 { return .Err("plate fps must be in 1..=120") }
+            if doc.plate.width % 2u32 != 0u32 || doc.plate.height % 2u32 != 0u32 { return .Err("plate width/height must be even for yuv420p") }
+            let mode = parse_text_fit_mode(doc.fit)?
+            doc.plate.transparent_bg = false
+            let svg_path = "${ctx.work_dir}/row-${idx}.svg"
+            let lines = if ctx.dry_run {
+                let _ = validate_plate_spec(plate_without_title(doc.plate))?
+                let (layout, _) = layout_plate_title(doc.plate, ctx.font, mode)?
+                layout
+            } else {
+                let (svg, layout, _) = build_fitted_plate_svg(doc.plate, ctx.font, mode)?
+                let _ = comp_write_temp_file(svg_path, std.bytes.of_str(svg).view_of())?
+                layout
+            }
+            res.title_lines = lines.lines.len()
+            res.title_font_px = lines.font_size_px.to_f64()
+            let args = plate_encode_args(svg_path, scratch, doc.fps, doc.duration_ms)
+            .Ok(PreparedBatchRow { args, result: res, scratch_path: scratch, motion: .None })
+        }
+        "motion" => {
+            let _ = validate_motion_spec(doc.motion)?
+            let tmpl = parse_motion_template(doc.motion.template)?
+            let spec = doc.motion
+            let args = rgb24_x264_args(spec.width, spec.height, spec.fps, FFMPEG_STDIN_INPUT, scratch, hollyblood.core.RenderQuality.Final)
+            .Ok(PreparedBatchRow { args, result: res, scratch_path: scratch, motion: .Some((spec, tmpl)) })
+        }
+        _ => .Err("batch template kind must be plate or motion, got: ${doc.kind}")
+    }
+}
+
+priv fn batch_row_failed(idx: u64, path: str, kind: str, err: str) -> BatchRowResult {
+    BatchRowResult { row: idx, output_path: path.clone(), kind: kind.clone(), error: err.clone() }
+}
+
+priv fn batch_plate_policy(ffmpeg: str) -> bloodkit.proc.ProcPolicy {
+    bloodkit.proc.ProcPolicy {
+        allowed_bins: [ffmpeg.clone()],
+        allow_leading_dash_args: true,
+        allow_path_traversal: false,
+        max_output_bytes: 65_536u64,
+        timeout_ms: FFMPEG_TIMEOUT_MS,
+    }
+}
+
+priv fn batch_row_publish_into(mut r: BatchRowResult, scratch_path: str) needs { std.sys.Fs } {
+    match publish_encoded_video(scratch_path, r.output_path) {
+        .Ok(sz) => { r.ok = true; r.bytes_written = sz }
+        .Err(e) => { r.error = e }
+    }
+}
+
+/// Only publish a row after the encoder has succeeded and produced a complete file.
+priv fn batch_row_finish_output(mut r: BatchRowResult, o: std.sys.Output, work_dir: str) needs { std.sys.Fs } {
+    let code = ffmpeg_exit_code(o.status)
+    r.encode_ms = o.elapsed_ms
+    if code != 0i32 || o.timed_out {
+        r.error = "ffmpeg encode failed (exit ${code}): ${ffmpeg_failure_detail(o.stderr)}"
+        return
+    }
+    let .Ok(path) = video_work_path(work_dir, r.output_path) else {
+        r.error = "invalid staged output"
+        return
+    }
+    batch_row_publish_into(mut r, path)
+}
+
+priv fn batch_row_finish_proc(mut r: BatchRowResult, p: bloodkit.proc.ProcResult, scratch_path: str) needs { std.sys.Fs } {
+    r.encode_ms = p.elapsed_ms
+    if !p.ok {
+        r.error = if p.timed_out {
+            "ffmpeg encode timed out after ${p.elapsed_ms}ms"
+        } else if !p.blocked_reason.is_empty() {
+            p.blocked_reason.clone()
+        } else {
+            "ffmpeg encode failed (exit ${p.exit_code}): ${ffmpeg_failure_detail(p.stderr)}"
+        }
+        return
+    }
+    batch_row_publish_into(mut r, scratch_path)
+}
+
+priv fn batch_dispatch_row(
+    ctx: BatchExecCtx, row: MergeRow, idx: u64,
+    mut seen: Set<str>, mut motion_env: Option<bloodkit.proc.ScrubbedEnv>,
+    mut motions: Vec<MotionBatchJob>, mut plate_pending: Vec<PlateBatchPending>,
+    mut plate_argvs: Vec<Vec<str>>, mut results: Vec<BatchRowResult>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let prep = match batch_prepare_row(ctx, row, idx) {
+        .Ok(p) => p
+        .Err(e) => {
+            results.push(batch_row_failed(idx, "", "", e))
+            return
+        }
+    }
+    let r = prep.result
+    let key = hollyblood.core.ascii_lower_trim(r.output_path)
+    if seen.contains(key) {
+        results.push(batch_row_failed(idx, r.output_path, r.kind, "duplicate output path; make the output template unique per row"))
+        return
+    }
+    seen.insert(move key)
+    if ctx.dry_run {
+        match bloodkit.proc.validate_command(ctx.policy, ctx.ffmpeg, prep.args.view_of()) {
+            .Ok(_) => { r.ok = true; results.push(r) }
+            .Err(e) => { results.push(batch_row_failed(idx, r.output_path, r.kind, e)) }
+        }
+        return
+    }
+    if prep.motion is .Some((spec, tmpl)) {
+        if motion_env is .None { motion_env = .Some(bloodkit.proc.capture_scrubbed_env()) }
+        let built: Result<std.sys.Command, str> = match motion_env {
+            .Some(env) => ffmpeg_encode_cmd(ctx.ffmpeg, prep.args, env)
+            .None => .Err("missing scrubbed env")
+        }
+        match built {
+            .Ok(c) => {
+                motions.push(MotionBatchJob { index: results.len(), cmd: c, spec: spec.clone(), tmpl })
+                results.push(r)
+            }
+            .Err(e) => { results.push(batch_row_failed(idx, r.output_path, r.kind, e)) }
+        }
+        if motions.len() >= ctx.width {
+            run_motion_window(motions.view_of(), 0u64, ctx.work_dir, mut results)
+            motions.clear()
+        }
+        return
+    }
+    plate_pending.push(PlateBatchPending { row_index: results.len(), scratch_path: prep.scratch_path })
+    plate_argvs.push(prep.args)
+    results.push(r)
+}
+
+priv fn batch_run_plates(
+    ctx: BatchExecCtx, plate_pending: [PlateBatchPending], plate_argvs: [Vec<str>],
+    mut results: Vec<BatchRowResult>,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if plate_argvs.is_empty() { return .Ok(true) }
+    let outs = bloodkit.proc.run_sandboxed_many(ctx.policy, ctx.ffmpeg, plate_argvs, ctx.width.to_u32())
+    if outs.len() != plate_pending.len { return .Err("incomplete plate encoder results") }
+    for i in 0..outs.len() {
+        let pend = plate_pending[i]
+        batch_row_finish_proc(mut results[pend.row_index], outs[i], pend.scratch_path)
+    }
+    .Ok(true)
+}
+
+/// Runs the whole batch. Row failures are reported per row; output names must be unique.
+pub fn run_template_batch(
+    tmpl_text: str, rows: Vec<MergeRow>, out_dir: str, jobs: u64, dry_run: bool,
+) -> Result<BatchRunResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let safe_dir = validate_safe_output_path(out_dir)?
+    let compiled = compile_merge_template(tmpl_text)?
+    let fields = compiled.unique_fields.clone()
+    let total_rows = rows.len()
+    if total_rows == 0u64 { return .Err("batch has no data rows") }
+    let width = std.num.clamp<u64>(jobs, 1u64, MAX_BATCH_JOBS)
+    let ffmpeg = if dry_run { "ffmpeg" } else { resolve_ffmpeg_bin()? }
+    if !dry_run && (try std.sys.Fs.make_dir_all(safe_dir)) is .Err(_) { return .Err("failed creating batch output dir: ${safe_dir}") }
+    let work_dir = if dry_run { safe_dir.clone() } else { video_work_dir(safe_dir)? }
+    defer {
+        if !dry_run { let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false } }
+    }
+    let ctx = BatchExecCtx {
+        compiled, safe_dir: safe_dir.clone(), work_dir: work_dir.clone(), width, dry_run,
+        font: resolve_plate_title_font(), ffmpeg: ffmpeg.clone(), policy: batch_plate_policy(ffmpeg),
+    }
+    let results: Vec<BatchRowResult> = Vec.with_capacity(total_rows)
+    let seen: Set<str> = Set.new()
+    let motion_env: Option<bloodkit.proc.ScrubbedEnv> = .None
+    let motions: Vec<MotionBatchJob> = []
+    let plate_pending: Vec<PlateBatchPending> = if dry_run { [] } else { Vec.with_capacity(total_rows) }
+    let plate_argvs: Vec<Vec<str>> = if dry_run { [] } else { Vec.with_capacity(total_rows) }
+    let rows_v = rows.view_of()
+    for idx in 0..rows_v.len {
+        batch_dispatch_row(
+            ctx, rows_v[idx], idx, mut seen, mut motion_env,
+            mut motions, mut plate_pending, mut plate_argvs, mut results,
+        )
+    }
+    if !motions.is_empty() {
+        run_motion_window(motions.view_of(), 0u64, ctx.work_dir, mut results)
+    }
+    let _ = batch_run_plates(ctx, plate_pending.view_of(), plate_argvs.view_of(), mut results)?
+    let ok_n: u64 = 0u64
+    for r in results { if r.ok { ok_n += 1u64 } }
+    let total = results.len()
+    .Ok(BatchRunResult {
+        ok: ok_n == total, dry_run, rows: total, succeeded: ok_n, failed: total - ok_n, jobs: width,
+        out_dir: safe_dir, fields: move fields, results: move results,
+        elapsed_ms: (std.sys.Clock.now() - t0) / 1_000_000u64,
+    })
+}

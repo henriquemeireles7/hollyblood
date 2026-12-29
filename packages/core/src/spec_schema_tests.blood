@@ -1,0 +1,102 @@
+namespace hollyblood.core
+
+priv fn toy_schema() -> str {
+    let clip = r##""Clip": {"type": "object", "required": ["source_path"], "properties": {
+        "source_path": {"type": "string"},
+        "start_ms": {"$ref": "#/$defs/u64"},
+        "speed": {"type": "number"},
+        "anchor": {"anyOf": [{"$ref": "#/$defs/Point"}, {"type": "null"}]}
+    }}"##
+    let point = r##""Point": {"type": "object", "required": ["x"], "properties": {"x": {"type": "number"}}}"##
+    let top = r##""Toy": {"type": "object", "required": ["clips"], "properties": {
+        "clips": {"type": "array", "items": {"$ref": "#/$defs/Clip"}},
+        "z": {"$ref": "#/$defs/i32"},
+        "a/b": {"type": "boolean"}
+    }}"##
+    spec_schema_doc("toy", "toy spec", "Toy", [top, clip, point])
+}
+
+test "spec schema check reports every structural error with a JSON pointer" {
+    let schema = toy_schema()
+    assert !schema.contains("\n") && schema.starts_with(r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"urn:hollyblood:spec:toy","#)
+    assert minify_json("{ \"a b\" : [1, \"x\\\" y\"] }") == "{\"a b\":[1,\"x\\\" y\"]}"
+    assert check_spec_json(schema, r#"{"clips":[{"source_path":"a.mp4","start_ms":0,"speed":2,"anchor":null}]}"#).errors.is_empty()
+    let bad = r##"{"clips":[{"source_path":"a.mp4"},{"source_path":"b.mp4"},{"source_path":3,"start_ms":1.5}],"z":-2147483649,"a/b":"x"}"##
+    let r = check_spec_json(schema, bad)
+    assert r.errors.len() == 4u64
+    assert r.errors[0u64] == SpecIssue { pointer: "/clips/2/source_path", message: "expected string, found integer" }
+    assert r.errors[1u64] == SpecIssue { pointer: "/clips/2/start_ms", message: "expected integer, found number" }
+    assert r.errors[2u64].pointer == "/z" && r.errors[2u64].message.contains("out of range")
+    assert r.errors[3u64].pointer == "/a~1b"
+    assert check_spec_json(schema, r#"{"clips":[{"source_path":"a","start_ms":18446744073709551615}],"z":-2147483648}"#).errors.is_empty()
+    let edges = check_spec_json(schema, r#"{"clips":[{"source_path":"a","start_ms":18446744073709551616}],"z":2147483648}"#)
+    assert edges.errors.len() == 2u64 && edges.errors[1u64] == SpecIssue { pointer: "/z", message: "integer out of range [-2147483648, 2147483647]" }
+    let missing = check_spec_json(schema, r#"{"clips":[{"start_m":5,"anchor":{"y":1}}]}"#)
+    assert missing.errors.len() == 2u64
+    assert missing.errors[0u64].pointer == "/clips/0/anchor/x"
+    assert missing.errors[1u64] == SpecIssue { pointer: "/clips/0/source_path", message: "missing required field" }
+    assert missing.warnings[0u64].pointer == "/clips/0/start_m"
+    assert missing.warnings[0u64].message.contains("did you mean `start_ms`?")
+}
+
+test "spec schema check flags syntax, duplicates, negative unsigned and caps the error list" {
+    let schema = toy_schema()
+    let syn = check_spec_json(schema, "{\n  \"clips\": [,]\n}")
+    assert syn.errors.len() == 1u64 && syn.errors[0u64].stage == "syntax"
+    assert syn.errors[0u64].message.contains("line 2")
+    let dup = check_spec_json(schema, r#"{"clips":[],"clips":[]}"#)
+    assert dup.errors[0u64] == SpecIssue { pointer: "/clips", message: "duplicate field" }
+    let neg = check_spec_json(schema, r#"{"clips":[{"source_path":"a","start_ms":-1}]}"#)
+    assert neg.errors[0u64].message == "integer out of range [0, 18446744073709551615]"
+    let big = std.text.join(Vec.filled(150u64, "{\"source_path\":1}"), ",")
+    let many = check_spec_json(schema, "{\"clips\":[${big}]}")
+    assert many.errors.len() == MAX_SPEC_ISSUES && many.truncated
+    assert edit_distance("start_m", "start_ms") == 1u64 && edit_distance("", "abc") == 3u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ToyPoint {
+    pub x: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ToyClip {
+    pub source_path: str
+    pub start_ms: u64 = 0u64
+    pub speed: f64 = 1.0
+    pub anchor: Option<ToyPoint> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ToySpec {
+    pub clips: Vec<ToyClip>
+    pub z: i32 = 0i32
+}
+
+priv fn toy_decodes(text: str) -> bool {
+    (try std.json.decode<ToySpec>(text)).is_ok()
+}
+
+priv fn toy_canonical() -> str {
+    let clip = ToyClip { source_path: "a.mp4", start_ms: 5u64, anchor: .Some(ToyPoint { x: 1.0 }) }
+    std.json.encode(ToySpec { clips: [clip], z: -3i32 })
+}
+
+test "spec parity harness agrees on a matching schema and catches drift" {
+    let schema = toy_schema().replace(r#","a/b":{"type":"boolean"}"#, "")
+    assert schema != toy_schema()
+    let ok = spec_schema_parity(schema, toy_canonical()) { t => toy_decodes(t) }
+    assert ok.failures.is_empty()
+    assert ok.cases > 20u64
+    let over_required = schema.replace(r#""required":["source_path"]"#, r#""required":["source_path","speed"]"#)
+    let r1 = spec_schema_parity(over_required, toy_canonical()) { t => toy_decodes(t) }
+    assert r1.failures == ["/clips/0/speed: schema and decoder disagree when the field is absent (required=true)"]
+    let wrong_type = schema.replace(r#""speed":{"type":"number"}"#, r#""speed":{"type":"string"}"#)
+    assert wrong_type != schema
+    let r2 = spec_schema_parity(wrong_type, toy_canonical()) { t => toy_decodes(t) }
+    assert !r2.failures.is_empty()
+    let missing = schema.replace(r#","speed":{"type":"number"}"#, "")
+    assert missing != schema
+    let r3 = spec_schema_parity(missing, toy_canonical()) { t => toy_decodes(t) }
+    assert r3.failures.contains("/clips/0/speed: decoder emits a field the schema lacks")
+}

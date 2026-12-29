@@ -1,0 +1,69 @@
+namespace hollyblood.cli
+
+test "MCP distinguishes film and media QA and never renders from plan requests" {
+    let .Ok(q) = mcp_tool_argv("hollyblood_qa", r#"{"path":"spot.mp4","aspect":"16:9"}"#) else { assert false; return }
+    assert q.len() == 4u64 && q[0u64] == "qa" && q[1u64] == "spot.mp4"
+    assert flag_str(q.view_of(), "--aspect", "") == "16:9"
+    assert mcp_tool_argv("hollyblood_qa", r#"{"profile":"rules.json"}"#).is_err()
+    assert mcp_tool_argv("hollyblood_qa", r#"{"path":"spot.mp4","aspect":"16:9","profile":"a.json"}"#).is_err()
+    assert mcp_tool_argv("hollyblood_qa", r#"{"path":"--spec"}"#).is_err()
+    let .Ok(d) = mcp_tool_argv("hollyblood_plan_demo", r#"{"spec":"t.json","duration_ms":3000,"out":"ignore.mp4"}"#) else { assert false; return }
+    assert flag_bool(d.view_of(), "--plan") && !flag_bool(d.view_of(), "--out")
+    assert flag_str(d.view_of(), "--duration-ms", "") == "3000"
+    let .Ok(s) = mcp_tool_argv("hollyblood_plan_storyboard", r#"{"spec":"t.json","out":"ignore.mp4","allow_live_spend":true}"#) else { assert false; return }
+    assert flag_bool(s.view_of(), "--dry-run") && !flag_bool(s.view_of(), "--out")
+    assert !flag_bool(s.view_of(), "--allow-live-spend")
+}
+
+test "media QA rejects ambiguous flags before decoding" {
+    provide { std.sys.Host } {
+        assert qa_options(["spot.mp4","--aspect"]).is_err()
+        assert qa_options(["spot.mp4","--aspect","1:1","--profile","p.json"]).is_err()
+        assert qa_options(["spot.mp4","--aspcet","1:1"]).is_err()
+        assert qa_options(["spot.mp4","--aspect","16:9"]).is_ok()
+    }
+}
+
+test "publishing refuses absent files and preserves an existing destination" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-release-")?
+        defer { let _ = try td.close() }
+        let output = std.path.join(td.path(), "final.mp4")
+        let path = pending_mp4(output)
+        assert publish_video(path, output).is_err()
+        let _ = std.sys.Fs.write_atomic(path, std.bytes.of_str("first").view_of())?
+        assert publish_video(path, output).is_ok()
+        assert !hollyblood.edit.fs_path_exists(path)
+        let _ = std.sys.Fs.write_atomic(path, std.bytes.of_str("second").view_of())?
+        assert publish_video(path, output).is_err()
+        assert std.sys.Fs.read_text(output)? == "first"
+    }
+}
+
+test "OTIO CLI returns a document that can be imported without decoding media" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-otio-")?
+        defer { let _ = try td.close() }
+        let spec = std.path.join(td.path(), "timeline.json")
+        let project = std.path.join(td.path(), "edit.otio")
+        let raw = r#"{"clips":[{"id":"intro","source_path":"clip.mp4","start_ms":0,"end_ms":2500}],"export":{"output_path":"final.mp4"}}"#
+        let _ = std.sys.Fs.write_atomic(spec, std.bytes.of_str(raw).view_of())?
+        let (code, body) = run_cli(["edit","otio-export","--spec",spec])
+        assert code == 0u8 && body.contains("Timeline.1")
+        let _ = std.sys.Fs.write_atomic(project, std.bytes.of_str(body).view_of())?
+        let (back, content) = run_cli(["edit","otio-import","--in",project])
+        assert back == 0u8 && content.contains("clip.mp4") && content.contains("2500")
+    }
+}
+
+test "component CLI samples typed properties through the JSON contract" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-component-")?
+        defer { let _ = try td.close() }
+        let spec = std.path.join(td.path(), "component.json")
+        let raw = r#"{"component":{"fields":[{"name":"title","field_type":"str"}],"states":[{"state":"enter"}]},"bindings":[{"name":"title","value":"Studio"}],"frame":8}"#
+        let _ = std.sys.Fs.write_atomic(spec, std.bytes.of_str(raw).view_of())?
+        let (code, body) = run_cli(["motion","component","--spec",spec])
+        assert code == 0u8 && body.contains("Studio")
+    }
+}

@@ -1,0 +1,291 @@
+/// MIT-compatible analytical AgX filmic tone mapping (forward + exact analytical inverse)
+/// and Cinema 3D grading modes (`AgX`, `AgXPunchy`, `Neutral`, `None`).
+namespace hollyblood.motion
+
+/// Filmic display grading modes for Cinema 3D rendering.
+@derive(Copy, Eq, Show)
+pub enum CinemaGrade {
+    AgX
+    AgXPunchy
+    Neutral
+    None
+}
+
+/// Parses a grading mode name (`agx`, `agx_punchy`, `neutral`, `none`).
+pub fn parse_cinema_grade(raw: str) -> Result<CinemaGrade, str> {
+    let norm = hollyblood.core.ascii_lower_trim(raw)
+    match norm {
+        "agx" => .Ok(CinemaGrade.AgX)
+        "agx_punchy" | "agx-punchy" | "punchy" => .Ok(CinemaGrade.AgXPunchy)
+        "neutral" => .Ok(CinemaGrade.Neutral)
+        "none" | "linear" => .Ok(CinemaGrade.None)
+        _ => .Err("unsupported cinema grade: ${raw} (expected agx|agx_punchy|neutral|none)")
+    }
+}
+
+/// Returns the canonical lowercase string name for a `CinemaGrade`.
+pub fn cinema_grade_name(g: CinemaGrade) -> str {
+    match g {
+        CinemaGrade.AgX => "agx"
+        CinemaGrade.AgXPunchy => "agx_punchy"
+        CinemaGrade.Neutral => "neutral"
+        CinemaGrade.None => "none"
+    }
+}
+
+priv const AGX_MIN_EV: f64 = -12.47393
+priv const AGX_MAX_EV: f64 = 4.026069
+priv const AGX_INV_EV_RANGE: f64 = 0.06060606427915541
+priv const AGX_INV_LN2: f64 = 1.4426950408889634
+priv const AGX_LN2: f64 = 0.6931471805599453
+
+priv fn agx_inset_mat() -> [f64; 9] {
+    [
+        0.842479062253094,  0.0784335999999992, 0.0792237451477643,
+        0.0423282422610123, 0.878468636469772,  0.0791661274605434,
+        0.0423756549057051, 0.0784336,          0.879142973793104,
+    ]
+}
+
+priv fn agx_outset_mat() -> [f64; 9] {
+    [
+         1.19687900512017,   -0.0980208811401368, -0.0990297440797205,
+        -0.0528968517574562,  1.15190312990417,   -0.0989611768448433,
+        -0.0529716355144438, -0.0980434501171241,  1.15107367264116,
+    ]
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn agx_apply_inset(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    (
+        0.842479062253094 * r + 0.0784335999999992 * g + 0.0792237451477643 * b,
+        0.0423282422610123 * r + 0.878468636469772 * g + 0.0791661274605434 * b,
+        0.0423756549057051 * r + 0.0784336 * g + 0.879142973793104 * b,
+    )
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn agx_apply_outset(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    (
+        1.19687900512017 * r - 0.0980208811401368 * g - 0.0990297440797205 * b,
+        -0.0528968517574562 * r + 1.15190312990417 * g - 0.0989611768448433 * b,
+        -0.0529716355144438 * r - 0.0980434501171241 * g + 1.15107367264116 * b,
+    )
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn agx_mul_mat3(m: [f64; 9], r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    (
+        m[0] * r + m[1] * g + m[2] * b,
+        m[3] * r + m[4] * g + m[5] * b,
+        m[6] * r + m[7] * g + m[8] * b,
+    )
+}
+
+priv fn agx_invert_mat3(m: [f64; 9]) -> [f64; 9] {
+    let c00 = m[4] * m[8] - m[5] * m[7]
+    let c01 = -(m[3] * m[8] - m[5] * m[6])
+    let c02 = m[3] * m[7] - m[4] * m[6]
+    let c10 = -(m[1] * m[8] - m[2] * m[7])
+    let c11 = m[0] * m[8] - m[2] * m[6]
+    let c12 = -(m[0] * m[7] - m[1] * m[6])
+    let c20 = m[1] * m[5] - m[2] * m[4]
+    let c21 = -(m[0] * m[5] - m[2] * m[3])
+    let c22 = m[0] * m[4] - m[1] * m[3]
+    let det = m[0] * c00 + m[1] * c01 + m[2] * c02
+    let inv = if det.abs() > 1.0e-15 { 1.0 / det } else { 1.0 }
+    [
+        c00 * inv, c10 * inv, c20 * inv,
+        c01 * inv, c11 * inv, c21 * inv,
+        c02 * inv, c12 * inv, c22 * inv,
+    ]
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn agx_clamp01_f64(x: f64) -> f64 {
+    if !(x > 0.0) { 0.0 } else if x >= 1.0 { 1.0 } else { x }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn agx_log2_norm(v: f64) -> f64 {
+    let safe = if v > 1.0e-10 { v } else { 1.0e-10 }
+    let ev = std.f64.ln(safe) * AGX_INV_LN2
+    agx_clamp01_f64((ev - AGX_MIN_EV) * AGX_INV_EV_RANGE)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn agx_sigmoid(x: f64) -> f64 {
+    let x2 = x * x
+    let x4 = x2 * x2
+    let y = 15.5 * x4 * x2
+        - 40.14 * x4 * x
+        + 31.96 * x4
+        - 6.868 * x2 * x
+        + 0.4298 * x2
+        + 0.1191 * x
+        - 0.00232
+    agx_clamp01_f64(y)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn agx_sigmoid_inv(target: f64) -> f64 {
+    let y = agx_clamp01_f64(target)
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    let i: i32 = 0i32
+    while i < 26i32 {
+        let mid = 0.5 * (lo + hi)
+        if agx_sigmoid(mid) < y { lo = mid } else { hi = mid }
+        i += 1i32
+    }
+    0.5 * (lo + hi)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn agx_apply_punchy(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let pr = std.f64.pow(agx_clamp01_f64(r), 1.35)
+    let pg = std.f64.pow(agx_clamp01_f64(g), 1.35)
+    let pb = std.f64.pow(agx_clamp01_f64(b), 1.35)
+    let luma = luma709_f64(pr, pg, pb)
+    let sat: f64 = 1.38
+    (
+        agx_clamp01_f64(luma + sat * (pr - luma)),
+        agx_clamp01_f64(luma + sat * (pg - luma)),
+        agx_clamp01_f64(luma + sat * (pb - luma)),
+    )
+}
+
+/// Precomputes the linear exposure gain `2^exposure` once per frame/batch.
+@inline @budget(max_heap_allocs: 0)
+pub fn agx_exposure_gain(exposure: f32) -> f64 {
+    let exp_f = if std.f32.is_finite(exposure) { exposure.to_f64() } else { 0.0 }
+    std.f64.exp(exp_f * AGX_LN2)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn agx_tonemap_srgb01_gain(r_in: f64, g_in: f64, b_in: f64, gain: f64, punchy: bool) -> (f64, f64, f64) {
+    let r0 = if r_in > 0.0 { r_in * gain } else { 0.0 }
+    let g0 = if g_in > 0.0 { g_in * gain } else { 0.0 }
+    let b0 = if b_in > 0.0 { b_in * gain } else { 0.0 }
+    let (ri, gi, bi) = agx_apply_inset(r0, g0, b0)
+    let sr = agx_sigmoid(agx_log2_norm(ri))
+    let sg = agx_sigmoid(agx_log2_norm(gi))
+    let sb = agx_sigmoid(agx_log2_norm(bi))
+    let (lr, lg, lb) = if punchy { agx_apply_punchy(sr, sg, sb) } else { (sr, sg, sb) }
+    let (ro, go, bo) = agx_apply_outset(lr, lg, lb)
+    (agx_clamp01_f64(ro), agx_clamp01_f64(go), agx_clamp01_f64(bo))
+}
+
+/// Maps scene-linear Rec.709 `Rgb` through analytical AgX (inset -> log2 -> sigmoid -> outset)
+/// and returns display-linear `Rgb` in `[0, 1]` ready for `Transfer.Srgb` encoding.
+@budget(max_heap_allocs: 0)
+pub fn agx_tonemap_rgb(lin: Rgb, exposure: f32, punchy: bool) -> Rgb {
+    let clean = lin.clean()
+    let gain = agx_exposure_gain(exposure)
+    let (ro, go, bo) = agx_tonemap_srgb01_gain(clean.r.to_f64(), clean.g.to_f64(), clean.b.to_f64(), gain, punchy)
+    let dr = Transfer.Srgb.decode(ro).to_f32()
+    let dg = Transfer.Srgb.decode(go).to_f32()
+    let db = Transfer.Srgb.decode(bo).to_f32()
+    Rgb.new(dr, dg, db)
+}
+
+/// Analytically inverts display sRGB 8-bit `(r, g, b)` back to scene-linear Rec.709 `Rgb`
+/// under neutral-exposure AgX so `agx_tonemap_rgb` reproduces the target sRGB color.
+pub fn agx_invert_srgb_approx(r: u8, g: u8, b: u8) -> Rgb {
+    let tr = std.num.clamp<f64>(r.to_f64() / 255.0, 0.004, 0.992)
+    let tg = std.num.clamp<f64>(g.to_f64() / 255.0, 0.004, 0.992)
+    let tb = std.num.clamp<f64>(b.to_f64() / 255.0, 0.004, 0.992)
+    let out_inv = agx_invert_mat3(agx_outset_mat())
+    let (sr, sg, sb) = agx_mul_mat3(out_inv, tr, tg, tb)
+    let lr = agx_sigmoid_inv(sr) * (AGX_MAX_EV - AGX_MIN_EV) + AGX_MIN_EV
+    let lg = agx_sigmoid_inv(sg) * (AGX_MAX_EV - AGX_MIN_EV) + AGX_MIN_EV
+    let lb = agx_sigmoid_inv(sb) * (AGX_MAX_EV - AGX_MIN_EV) + AGX_MIN_EV
+    let ir = std.f64.exp(lr * AGX_LN2)
+    let ig = std.f64.exp(lg * AGX_LN2)
+    let ib = std.f64.exp(lb * AGX_LN2)
+    let in_inv = agx_invert_mat3(agx_inset_mat())
+    let (cr, cg, cb) = agx_mul_mat3(in_inv, ir, ig, ib)
+    Rgb.new(
+        std.f64.max(0.0, cr).to_f32(),
+        std.f64.max(0.0, cg).to_f32(),
+        std.f64.max(0.0, cb).to_f32(),
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn c3d_neutral_tonemap_gain(r_in: f64, g_in: f64, b_in: f64, gain: f64) -> (f64, f64, f64) {
+    let r = if r_in > 0.0 { r_in * gain } else { 0.0 }
+    let g = if g_in > 0.0 { g_in * gain } else { 0.0 }
+    let b = if b_in > 0.0 { b_in * gain } else { 0.0 }
+    let x = std.f64.min(r, std.f64.min(g, b))
+    let off = if x < 0.08 { x - 6.25 * x * x } else { 0.04 }
+    let r1 = std.f64.max(0.0, r - off)
+    let g1 = std.f64.max(0.0, g - off)
+    let b1 = std.f64.max(0.0, b - off)
+    let peak = std.f64.max(r1, std.f64.max(g1, b1))
+    if peak < 0.8 {
+        return (r1, g1, b1)
+    }
+    let d: f64 = 0.2
+    let new_peak = 1.0 - (d * d) / (peak + d - 0.8)
+    let s = new_peak / peak
+    let desat = 1.0 - 1.0 / (0.15 * (peak - new_peak) + 1.0)
+    (
+        r1 * s + (new_peak - r1 * s) * desat,
+        g1 * s + (new_peak - g1 * s) * desat,
+        b1 * s + (new_peak - b1 * s) * desat,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn c3d_neutral_tonemap(lin: Rgb, exposure: f32) -> Rgb {
+    let clean = lin.clean()
+    let gain = agx_exposure_gain(exposure)
+    let (nr, ng, nb) = c3d_neutral_tonemap_gain(clean.r.to_f64(), clean.g.to_f64(), clean.b.to_f64(), gain)
+    Rgb.new(nr.to_f32(), ng.to_f32(), nb.to_f32())
+}
+
+/// Applies the requested `CinemaGrade` and precomputed exposure `gain`, returning display sRGB in `[0, 1]`.
+/// For AgX modes this directly returns the outset display sRGB signal without a redundant decode/encode roundtrip.
+@budget(max_heap_allocs: 0)
+pub fn grade_cinema_srgb01_gain(r: f64, g: f64, b: f64, grade: CinemaGrade, gain: f64) -> (f64, f64, f64) {
+    let rc = if std.f64.is_finite(r) { r } else { 0.0 }
+    let gc = if std.f64.is_finite(g) { g } else { 0.0 }
+    let bc = if std.f64.is_finite(b) { b } else { 0.0 }
+    match grade {
+        CinemaGrade.AgX => agx_tonemap_srgb01_gain(rc, gc, bc, gain, false)
+        CinemaGrade.AgXPunchy => agx_tonemap_srgb01_gain(rc, gc, bc, gain, true)
+        CinemaGrade.Neutral => {
+            let (nr, ng, nb) = c3d_neutral_tonemap_gain(rc, gc, bc, gain)
+            (
+                Transfer.Srgb.encode(agx_clamp01_f64(nr)),
+                Transfer.Srgb.encode(agx_clamp01_f64(ng)),
+                Transfer.Srgb.encode(agx_clamp01_f64(nb)),
+            )
+        }
+        CinemaGrade.None => (
+            Transfer.Srgb.encode(agx_clamp01_f64(rc * gain)),
+            Transfer.Srgb.encode(agx_clamp01_f64(gc * gain)),
+            Transfer.Srgb.encode(agx_clamp01_f64(bc * gain)),
+        )
+    }
+}
+
+/// Applies the requested `CinemaGrade` and exposure to scene-linear `Rgb`.
+@budget(max_heap_allocs: 0)
+pub fn grade_cinema_rgb(lin: Rgb, grade: CinemaGrade, exposure: f32) -> Rgb {
+    match grade {
+        CinemaGrade.AgX => agx_tonemap_rgb(lin, exposure, false)
+        CinemaGrade.AgXPunchy => agx_tonemap_rgb(lin, exposure, true)
+        CinemaGrade.Neutral => c3d_neutral_tonemap(lin, exposure)
+        CinemaGrade.None => {
+            let gain = agx_exposure_gain(exposure)
+            let c = lin.clean()
+            Rgb.new(
+                clamp01((c.r.to_f64() * gain).to_f32()),
+                clamp01((c.g.to_f64() * gain).to_f32()),
+                clamp01((c.b.to_f64() * gain).to_f32()),
+            )
+        }
+    }
+}

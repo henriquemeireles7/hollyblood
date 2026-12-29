@@ -1,0 +1,107 @@
+/// Regression tests for RFC 8259 JSON escaping in `graph_runner` and cross-package SHA-256 parity.
+namespace hollyblood.cli
+
+priv fn make_fake_output(id: str, path: str) -> GraphNodeOutput {
+    GraphNodeOutput {
+        node_id: id.clone(),
+        kind: "plate",
+        topo_index: 0u64,
+        content_hash: "0000000000000000000000000000000000000000000000000000000000000000",
+        cache_hit: false,
+        artifact_path: path.clone(),
+        bytes: 128u64,
+        elapsed_ms: 1u64,
+        provenance_json: "{}",
+    }
+}
+
+test "graph_json: substitute_node_refs preserves control chars, quotes, backslashes, DEL, and UTF-8 via std.json" {
+    let tricky_path = "/tmp/line1\nline2\r\t\u{0008}\u{000C}\u{0001}\u{001F}\"quoted\"\\slash\u{007F}café_🎬.mp4"
+    let plain_path = "/tmp/cache/plain_asset_01.wav"
+    let outputs: Vec<GraphNodeOutput> = [
+        make_fake_output("tricky", tricky_path.clone()),
+        make_fake_output("plain", plain_path.clone()),
+    ]
+    let tmpl = "{\"a\":\"{{node:tricky}}\",\"b\":\"{{node: plain }}\",\"both\":\"{{node:plain}}|{{node:tricky}}\"}"
+    let .Ok(rendered) = substitute_node_refs(tmpl, outputs.view_of()) else {
+        assert false
+        return
+    }
+
+    // Must contain explicit RFC 8259 escapes rather than dropping control characters
+    assert rendered.contains("\\n")
+    assert rendered.contains("\\r")
+    assert rendered.contains("\\t")
+    assert rendered.contains("\\u0001")
+    assert rendered.contains("\\u001f")
+    assert rendered.contains("\\\"quoted\\\"")
+    assert rendered.contains("\\\\slash")
+
+    // Must parse cleanly via std.json.Value.parse and round-trip the exact original strings
+    let .Ok(root) = try std.json.Value.parse(rendered) else {
+        assert false
+        return
+    }
+    let .Ok(va) = try root.get("a") else { assert false; return }
+    let .Ok(vb) = try root.get("b") else { assert false; return }
+    let .Ok(vboth) = try root.get("both") else { assert false; return }
+    assert (va.as_str() ?? "") == tricky_path
+    assert (vb.as_str() ?? "") == plain_path
+    assert (vboth.as_str() ?? "") == "${plain_path}|${tricky_path}"
+
+    // Fast path when params_json has no {{node:...}} placeholder
+    let no_ref = "{\"title\":\"hello\\nworld\",\"n\":42}"
+    let .Ok(unchanged) = substitute_node_refs(no_ref, outputs.view_of()) else {
+        assert false
+        return
+    }
+    assert unchanged == no_ref
+}
+
+test "graph_json: build_comfyui_prompt_body escapes control chars and round-trips via std.json.Value.parse" {
+    let client_id = "hb\nclient\r\t\u{0008}\u{000C}\u{0001}\u{001F}\"id\"\\end\u{007F}✓"
+    let workflow = "{\"3\":{\"class_type\":\"KSampler\",\"inputs\":{\"seed\":7}}}"
+    let body = build_comfyui_prompt_body(client_id.clone(), workflow)
+
+    let .Ok(root) = try std.json.Value.parse(body) else {
+        assert false
+        return
+    }
+    let .Ok(cid_val) = try root.get("client_id") else { assert false; return }
+    assert (cid_val.as_str() ?? "") == client_id
+    let .Ok(prompt_val) = try root.get("prompt") else { assert false; return }
+    let .Ok(node3) = try prompt_val.get("3") else { assert false; return }
+    let .Ok(cls) = try node3.get("class_type") else { assert false; return }
+    assert (cls.as_str() ?? "") == "KSampler"
+
+    // Whitespace-only workflow defaults to empty JSON object
+    let empty_body = build_comfyui_prompt_body("cid_plain", "   \n\t ")
+    let .Ok(empty_root) = try std.json.Value.parse(empty_body) else { assert false; return }
+    let .Ok(empty_cid) = try empty_root.get("client_id") else { assert false; return }
+    assert (empty_cid.as_str() ?? "") == "cid_plain"
+    let .Ok(empty_prompt) = try empty_root.get("prompt") else { assert false; return }
+    assert empty_prompt.is_object()
+}
+
+test "graph_json: core and motion produce identical SHA-256 digests on composition SVG frames" {
+    let comp = hollyblood.motion.CompositionSpec {
+        fps: 24u32,
+        duration_in_frames: 2u64,
+        sequences: [hollyblood.motion.SequenceSpec {
+            id: "s1",
+            kind: "code_diff",
+            steps: [hollyblood.motion.CodeDiffStep { lines: ["let x = 1"] }],
+        }],
+    }
+    let .Ok(svg0) = hollyblood.motion.build_composition_frame_svg(comp, 0u64) else {
+        assert false
+        return
+    }
+    let bs: [u8] = svg0
+    let h_bytes = hollyblood.core.sha256_bytes_hex(bs)
+    let h_str = hollyblood.core.sha256_hex(svg0)
+    let h_std = std.enc.hex_32(std.crypto.sha256(bs))
+    assert h_bytes.len() == 64u64
+    assert h_bytes == h_str
+    assert h_bytes == h_std
+}

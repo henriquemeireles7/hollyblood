@@ -1,0 +1,49 @@
+/// CLI tests for the speech-first `edit` subcommands (transcribe, disfluency, transcript-cut, voice-clean).
+namespace hollyblood.cli
+
+test "word id lists parse singles and ranges and reject malformed input" {
+    let .Ok(ids) = parse_word_id_list("3,4,10-12") else { assert false; return }
+    assert ids.len() == 5u64
+    assert ids[0u64] == 3u64 && ids[1u64] == 4u64
+    assert ids[2u64] == 10u64 && ids[4u64] == 12u64
+    let .Ok(empty) = parse_word_id_list("") else { assert false; return }
+    assert empty.is_empty()
+    assert parse_word_id_list("5-2").is_err()
+    assert parse_word_id_list("x").is_err()
+    assert parse_word_id_list("1-2-3").is_err()
+}
+
+test "speech edit CLI reports usage errors and explains disfluencies as JSON" {
+    provide { std.sys.Host } {
+        let (c_tr, out_tr) = run_cli(["edit", "transcribe"])
+        assert c_tr != 0u8
+        assert out_tr.contains("missing_input")
+        let (c_cut, out_cut) = run_cli(["edit", "transcript-cut", "--in", "/tmp/a.mp4"])
+        assert c_cut != 0u8
+        assert out_cut.contains("missing_flag")
+        let (c_vc, out_vc) = run_cli(["edit", "voice-clean", "--in", "/tmp/a.mp4", "--out", "/tmp/b.mp4", "--wet", "2"])
+        assert c_vc != 0u8
+        assert out_vc.contains("voice_clean_failed")
+        let (c_none, out_none) = run_cli(["edit"])
+        assert c_none != 0u8
+        assert out_none.contains("transcript-cut")
+
+        let td = std.r#test.TempDir.with_prefix("hb-p6-cli-")?
+        defer { let _ = try td.close() }
+        let tpath = std.path.join(td.path(), "words.json")
+        let words = "[{\"text\":\"So\",\"start_ms\":0,\"end_ms\":200,\"confidence\":1.0,\"is_filler\":false},{\"text\":\"um\",\"start_ms\":300,\"end_ms\":500,\"confidence\":1.0,\"is_filler\":true},{\"text\":\"the\",\"start_ms\":600,\"end_ms\":700,\"confidence\":1.0,\"is_filler\":false},{\"text\":\"the\",\"start_ms\":720,\"end_ms\":820,\"confidence\":1.0,\"is_filler\":false},{\"text\":\"end.\",\"start_ms\":900,\"end_ms\":1200,\"confidence\":1.0,\"is_filler\":false}]"
+        let _ = std.sys.Fs.write_atomic(tpath, std.bytes.of_str(words).view_of())?
+        let (c_df, out_df) = run_cli(["edit", "disfluency", "--transcript", tpath.clone()])
+        assert c_df == 0u8
+        assert out_df.contains("\"word_count\":5")
+        assert out_df.contains("\"kind\":\"filler\"")
+        assert out_df.contains("\"kind\":\"retake\"")
+        let (c_nf, out_nf) = run_cli(["edit", "disfluency", "--transcript", tpath.clone(), "--no-fillers"])
+        assert c_nf == 0u8
+        assert !out_nf.contains("\"kind\":\"filler\"")
+
+        let (c_bad, out_bad) = run_cli(["edit", "transcript-cut", "--in", "/tmp/a.mp4", "--transcript", tpath.clone(), "--out", "/tmp/b.mp4", "--delete", "9-1"])
+        assert c_bad != 0u8
+        assert out_bad.contains("bad_flag")
+    }
+}

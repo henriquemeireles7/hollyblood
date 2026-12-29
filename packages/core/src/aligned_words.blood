@@ -1,0 +1,130 @@
+/// Shared word-level timing primitives used by timestamped TTS, forced alignment and dialogue assembly.
+namespace hollyblood.core
+
+pub const DEFAULT_SPEECH_WPM: u64 = 165u64
+pub const MAX_ALIGNED_WORDS: u64 = 50_000u64
+
+@derive(std.Json, Eq, Show)
+pub struct AlignedWord {
+    pub text: str
+    pub start_ms: u64
+    pub end_ms: u64
+    pub confidence: f64 = 1.0
+    pub speaker_id: str = ""
+}
+
+/// Converts non-negative seconds to rounded milliseconds; non-finite, negative or absurd values become 0.
+pub fn seconds_to_ms(sec: f64) -> u64 {
+    if !(sec > 0.0) || sec > 864000.0 { return 0u64 }
+    let rounded = std.f64.round(sec * 1000.0)
+    if !(rounded > 0.0) { 0u64 } else { rounded.to_u64() }
+}
+
+/// Counts whitespace-separated words in `text`.
+pub fn count_words(text: str) -> u64 {
+    text.split_whitespace().len()
+}
+
+/// Estimates spoken duration for `text` at `wpm` words per minute (minimum 400 ms for non-empty text).
+pub fn estimate_speech_duration_ms(text: str, wpm: u64) -> u64 {
+    let words = count_words(text)
+    if words == 0u64 { return 0u64 }
+    let rate = if wpm == 0u64 { DEFAULT_SPEECH_WPM } else { wpm }
+    let ms = (words * 60_000u64) / rate
+    if ms < 400u64 { 400u64 } else { ms }
+}
+
+/// Distributes the words of `text` across `[start_ms, end_ms]` weighted by character length (+1 per word for the gap).
+pub fn distribute_words(text: str, start_ms: u64, end_ms: u64, speaker_id: str, confidence: f64) -> Vec<AlignedWord> {
+    let parts = text.split_whitespace()
+    let out: Vec<AlignedWord> = []
+    if parts.len() == 0u64 { return out }
+    let total_weight: u64 = 0u64
+    for p in parts {
+        total_weight += p.len() + 1u64
+    }
+    let span = if end_ms > start_ms { end_ms - start_ms } else { 0u64 }
+    let acc: u64 = 0u64
+    for p in parts {
+        let w_start = start_ms + (span * acc) / total_weight
+        acc += p.len() + 1u64
+        let w_end = start_ms + (span * acc) / total_weight
+        out.push(AlignedWord {
+            text: p.clone(),
+            start_ms: w_start,
+            end_ms: if w_end < w_start { w_start } else { w_end },
+            confidence: confidence,
+            speaker_id: speaker_id.clone(),
+        })
+    }
+    out
+}
+
+/// Returns a copy of `words` shifted by `offset_ms` and re-tagged with `speaker_id` (empty keeps the original tag).
+pub fn shift_words(words: [AlignedWord], offset_ms: u64, speaker_id: str) -> Vec<AlignedWord> {
+    let out: Vec<AlignedWord> = Vec.with_capacity(words.len)
+    for w in words {
+        out.push(AlignedWord {
+            text: w.text.clone(),
+            start_ms: w.start_ms + offset_ms,
+            end_ms: w.end_ms + offset_ms,
+            confidence: w.confidence,
+            speaker_id: if speaker_id.is_empty() { w.speaker_id.clone() } else { speaker_id.clone() },
+        })
+    }
+    out
+}
+
+/// Returns `true` when every word has `start <= end` and words never start before the previous word started.
+pub fn words_are_monotonic(words: [AlignedWord]) -> bool {
+    let prev_start: u64 = 0u64
+    for w in words {
+        if w.end_ms < w.start_ms || w.start_ms < prev_start { return false }
+        prev_start = w.start_ms
+    }
+    true
+}
+
+priv fn is_space_glyph(ch: str) -> bool {
+    ch.is_empty() || ch.trim().is_empty()
+}
+
+/// Folds per-character timings (ElevenLabs-style `characters` + start/end seconds) into word timings.
+pub fn words_from_char_alignment(
+    chars: [str],
+    starts_s: [f64],
+    ends_s: [f64],
+    speaker_id: str,
+) -> Result<Vec<AlignedWord>, str> {
+    if chars.len != starts_s.len || chars.len != ends_s.len {
+        return .Err("character alignment arrays differ in length")
+    }
+    let out: Vec<AlignedWord> = []
+    let cur = std.bytes.Bytes.with_capacity(32u64)
+    let cur_start: u64 = 0u64
+    let cur_end: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= chars.len {
+        let boundary = i == chars.len || is_space_glyph(chars[i])
+        if boundary {
+            if cur.len() > 0u64 {
+                if out.len() >= MAX_ALIGNED_WORDS { return .Err("too many aligned words") }
+                let word = std.bytes.Bytes.into_str_lossy(move cur)
+                out.push(AlignedWord {
+                    text: word,
+                    start_ms: cur_start,
+                    end_ms: if cur_end < cur_start { cur_start } else { cur_end },
+                    confidence: 1.0,
+                    speaker_id: speaker_id.clone(),
+                })
+                cur = std.bytes.Bytes.with_capacity(32u64)
+            }
+        } else {
+            if cur.len() == 0u64 { cur_start = seconds_to_ms(starts_s[i]) }
+            cur.push_str(chars[i])
+            cur_end = seconds_to_ms(ends_s[i])
+        }
+        i += 1u64
+    }
+    .Ok(out)
+}

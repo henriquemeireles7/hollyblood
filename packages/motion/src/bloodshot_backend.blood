@@ -1,0 +1,557 @@
+/// First-class MIT `anomalyco/bloodshot` 0.1.1 discovery, health probe, `bloodserver` Metal offload
+/// routing, and film pipeline runners (`build`, `verify`, `beats`, `project`, `still`, `render`).
+namespace hollyblood.motion
+
+priv const FILM_PROBE_TIMEOUT_MS: u64 = 3_000u64
+priv const FILM_RENDER_TIMEOUT_MS: u64 = 120_000u64
+
+priv fn bs_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn bs_env_bin(var_name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var(var_name) is .Some(raw) {
+        let p = raw.trim()
+        if !p.is_empty() && !bloodkit.proc.has_path_traversal(p) && !bloodkit.proc.has_shell_metachars(p) && bs_exists(p) {
+            return p.clone()
+        }
+    }
+    ""
+}
+
+priv fn bs_env_dir_bin(var_name: str, bin_name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var(var_name) is .Some(raw) {
+        let dir = raw.trim()
+        if !dir.is_empty() && !bloodkit.proc.has_path_traversal(dir) && !bloodkit.proc.has_shell_metachars(dir) {
+            let candidate = std.path.join(dir, bin_name)
+            if bs_exists(candidate) { return candidate }
+        }
+    }
+    ""
+}
+
+priv fn bs_find_bloodshot() -> str needs { std.sys.Fs, std.sys.Env } {
+    let env_p = bs_env_bin("HOLLYBLOOD_BLOODSHOT")
+    if !env_p.is_empty() { return env_p }
+    let dir_p = bs_env_dir_bin("HOLLYBLOOD_BLOODSHOT_DIR", "bloodshot")
+    if !dir_p.is_empty() { return dir_p }
+    let home_p = match std.sys.Env.var("HOME") {
+        .Some(h) => "${h}/.local/bin/bloodshot"
+        .None => ""
+    }
+    let cands: [str; 3] = [
+        home_p,
+        "./.local/bin/bloodshot",
+        "/usr/local/bin/bloodshot",
+    ]
+    for c in cands {
+        if bs_exists(c) { return c.clone() }
+    }
+    ""
+}
+
+priv fn bs_find_bloodserver() -> str needs { std.sys.Fs, std.sys.Env } {
+    let env_p = bs_env_bin("HOLLYBLOOD_BLOODSERVER")
+    if !env_p.is_empty() { return env_p }
+    let dir_p = bs_env_dir_bin("HOLLYBLOOD_BLOODSERVER_DIR", "bloodserver")
+    if !dir_p.is_empty() { return dir_p }
+    let home_p = match std.sys.Env.var("HOME") {
+        .Some(h) => "${h}/.local/bin/bloodserver"
+        .None => ""
+    }
+    let cands: [str; 3] = [
+        home_p,
+        "./.local/bin/bloodserver",
+        "/usr/local/bin/bloodserver",
+    ]
+    for c in cands {
+        if bs_exists(c) { return c.clone() }
+    }
+    ""
+}
+
+priv fn bs_first_line(text: str) -> str {
+    let bs: [u8] = text
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == 10u8 || bs[i] == 13u8 {
+            return text[0u64..i].trim().clone()
+        }
+        i += 1u64
+    }
+    text.trim().clone()
+}
+
+/// Probes local MIT `bloodshot` 0.1.1 binary health (safely detecting missing Linux `libGLU.so.1`
+/// or FFmpeg 8 shared libs) and `bloodserver` Metal offload availability.
+pub fn probe_bloodshot_backend() -> BloodshotProbeResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bs_path = bs_find_bloodshot()
+    let srv_path = bs_find_bloodserver()
+    let srv_ok = !srv_path.is_empty()
+    if bs_path.is_empty() {
+        return BloodshotProbeResult {
+            bloodshot_found: false,
+            bloodshot_path: "",
+            bloodshot_version: "",
+            bloodshot_runnable: false,
+            bloodserver_available: srv_ok,
+            bloodserver_path: srv_path,
+            selected_backend: "cpu_fallback",
+            diagnostic: "bloodshot binary not found; using deterministic Cinema 3D AgX CPU engine",
+        }
+    }
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: [bs_path.clone()],
+        allow_leading_dash_args: true,
+        allow_path_traversal: false,
+        max_output_bytes: 8_192u64,
+        timeout_ms: FILM_PROBE_TIMEOUT_MS,
+    }
+    let args: [str; 1] = ["--version"]
+    let res = bloodkit.proc.run_sandboxed(policy, bs_path, args)
+    if res.ok {
+        let ver = bs_first_line(res.stdout)
+        return BloodshotProbeResult {
+            bloodshot_found: true,
+            bloodshot_path: bs_path,
+            bloodshot_version: if ver.is_empty() { "0.1.1" } else { ver },
+            bloodshot_runnable: true,
+            bloodserver_available: srv_ok,
+            bloodserver_path: srv_path,
+            selected_backend: "bloodshot",
+            diagnostic: "bloodshot binary runnable locally",
+        }
+    }
+    let detail = if !res.stderr.trim().is_empty() { bs_first_line(res.stderr) } else { res.blocked_reason }
+    let diag = if detail.contains("libGLU.so.1") || detail.contains("libav") || detail.contains("libswscale") {
+        "bloodshot found but missing host shared libs (${detail}); falling back to deterministic Cinema 3D AgX CPU engine"
+    } else {
+        "bloodshot health probe exited ${res.exit_code} (${detail}); falling back to deterministic Cinema 3D AgX CPU engine"
+    }
+    BloodshotProbeResult {
+        bloodshot_found: true,
+        bloodshot_path: bs_path,
+        bloodshot_version: "",
+        bloodshot_runnable: false,
+        bloodserver_available: srv_ok,
+        bloodserver_path: srv_path,
+        selected_backend: "cpu_fallback",
+        diagnostic: diag,
+    }
+}
+
+priv fn bs_resolve_backend_choice(requested: FilmBackend, probe: BloodshotProbeResult) -> Result<str, str> {
+    match requested {
+        FilmBackend.Auto => .Ok(probe.selected_backend.clone())
+        FilmBackend.CpuFallback => .Ok(film_backend_name(FilmBackend.CpuFallback))
+        FilmBackend.Bloodshot => {
+            if !probe.bloodshot_runnable {
+                return .Err("requested backend bloodshot is not runnable: ${probe.diagnostic}")
+            }
+            .Ok(film_backend_name(FilmBackend.Bloodshot))
+        }
+        FilmBackend.BloodserverMetal => {
+            if !probe.bloodserver_available {
+                return .Err("requested backend bloodserver_metal unavailable: bloodserver binary not found")
+            }
+            .Ok(film_backend_name(FilmBackend.BloodserverMetal))
+        }
+    }
+}
+
+/// Builds sanitized CLI arguments for invoking `bloodshot` directly or via `bloodserver balance bloodshot`.
+pub fn build_bloodshot_cli_args(
+    via_bloodserver: bool,
+    subcmd: str,
+    spec: FilmSpec,
+    out_path: str,
+    at_raw: str,
+) -> Vec<str> {
+    let args: Vec<str> = []
+    if via_bloodserver {
+        args.push("balance")
+        args.push("bloodshot")
+    }
+    args.push(subcmd.clone())
+    args.push("--template")
+    args.push(spec.template.clone())
+    args.push("--width")
+    args.push("${spec.width}")
+    args.push("--height")
+    args.push("${spec.height}")
+    args.push("--fps")
+    args.push("${spec.fps}")
+    if !at_raw.is_empty() {
+        args.push("--at")
+        args.push(at_raw.clone())
+    }
+    let i: u64 = 0u64
+    while i < spec.params.len() {
+        args.push("--set")
+        args.push("${spec.params[i].key}=${spec.params[i].value}")
+        i += 1u64
+    }
+    args.push("--out")
+    args.push(out_path.clone())
+    args
+}
+
+priv fn bs_run_proc_checked(
+    bin: str,
+    argv: [str],
+    timeout_ms: u64,
+    label: str,
+) -> Result<bool, str> needs { std.sys.Env, std.sys.Process } {
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: [bin.clone()],
+        allow_leading_dash_args: true,
+        allow_path_traversal: false,
+        max_output_bytes: 65_536u64,
+        timeout_ms,
+    }
+    let res = bloodkit.proc.run_sandboxed(policy, bin, argv)
+    if res.ok { return .Ok(true) }
+    let msg = if !res.blocked_reason.is_empty() { res.blocked_reason } else { bs_first_line(res.stderr) }
+    .Err("${label} failed (exit ${res.exit_code}): ${msg}")
+}
+
+priv fn bs_run_external_backend(
+    chosen: str,
+    probe: BloodshotProbeResult,
+    subcmd: str,
+    spec: FilmSpec,
+    out_path: str,
+    at_raw: str,
+) -> Result<bool, str> needs { std.sys.Env, std.sys.Process } {
+    let via_srv = chosen == "bloodserver_metal"
+    let bin = if via_srv { probe.bloodserver_path.clone() } else { probe.bloodshot_path.clone() }
+    let argv = build_bloodshot_cli_args(via_srv, subcmd, spec, out_path, at_raw)
+    bs_run_proc_checked(bin, argv.view_of(), FILM_RENDER_TIMEOUT_MS, "${chosen} ${subcmd}")
+}
+
+/// Generates a deterministic beat grid (`beat_idx`, `bar`, `beat_in_bar`, `time_ms`, `frame_idx`, `accent_weight`, `is_downbeat`).
+pub fn film_beats(spec: FilmSpec) -> Result<FilmBeatsResult, str> {
+    let _ = validate_film_spec(spec)?
+    let total_frames = film_total_frames(spec)
+    let beat_ms = 60_000.0 / spec.bpm
+    let beats: Vec<FilmBeatRow> = []
+    let idx: u64 = 0u64
+    while idx < 4096u64 {
+        let t_ms = std.f64.floor(idx.to_f64() * beat_ms + 0.5).to_u64()
+        if t_ms >= spec.duration_ms { break }
+        let bpb = spec.beats_per_bar.to_u64()
+        let bar = (idx / bpb).to_u32() + 1u32
+        let bib = (idx % bpb).to_u32() + 1u32
+        let is_down = bib == 1u32
+        let is_half = spec.beats_per_bar >= 4u32 && bib == (spec.beats_per_bar / 2u32 + 1u32)
+        let weight = if is_down { 1.0 } else if is_half { 0.65 } else { 0.4 }
+        let raw_f = (t_ms * spec.fps.to_u64() + 500u64) / 1000u64
+        let f_idx = if raw_f >= total_frames { total_frames - 1u64 } else { raw_f }
+        beats.push(FilmBeatRow {
+            beat_idx: idx, bar, beat_in_bar: bib, time_ms: t_ms,
+            frame_idx: f_idx, accent_weight: weight, is_downbeat: is_down,
+        })
+        idx += 1u64
+    }
+    .Ok(FilmBeatsResult {
+        ok: true, bpm: spec.bpm, beats_per_bar: spec.beats_per_bar,
+        duration_ms: spec.duration_ms, fps: spec.fps,
+        beat_count: beats.len(), beats: move beats,
+    })
+}
+
+priv fn bs_make_manifest(spec: FilmSpec, selected_backend: str) -> Result<FilmProjectManifest, str> {
+    let beats = film_beats(spec)?
+    .Ok(FilmProjectManifest {
+        schema_version: "bloodshot.project/v1",
+        engine: "hollyblood.motion",
+        bloodshot_compat: "0.1.1",
+        spec: bs_clone_spec(spec),
+        total_frames: film_total_frames(spec),
+        beat_count: beats.beat_count,
+        selected_backend: selected_backend.clone(),
+    })
+}
+
+/// Validates a `FilmSpec` + `--set` params (zero recompile!) and emits a Bloodshot-compatible manifest.
+pub fn film_build(
+    spec: FilmSpec,
+    out_manifest_path: str,
+) -> Result<FilmBuildResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let resolved = validate_film_spec(spec)?
+    let req_b = parse_film_backend(spec.backend)?
+    let probe = probe_bloodshot_backend()
+    let chosen = bs_resolve_backend_choice(req_b, probe)?
+    let manifest = bs_make_manifest(spec, chosen.clone())?
+    let written_path = ""
+    if !out_manifest_path.trim().is_empty() {
+        let safe = validate_safe_output_path(out_manifest_path)?
+        let _ = ensure_parent_dir(safe)?
+        let wr = try std.sys.Fs.write_atomic(safe, std.bytes.of_str(std.json.encode(manifest)))
+        if wr is .Err(_) { return .Err("failed writing film manifest: ${safe}") }
+        written_path = safe
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(FilmBuildResult {
+        ok: true, template: spec.template.clone(), manifest_path: written_path,
+        total_frames: manifest.total_frames, params_applied: spec.params.len(),
+        grade: resolved.grade_name, selected_backend: chosen,
+        bloodshot_runnable: probe.bloodshot_runnable,
+        bloodserver_available: probe.bloodserver_available,
+        diagnostic: probe.diagnostic, elapsed_ms, manifest: move manifest,
+    })
+}
+
+/// Emits a new Bloodshot-compatible JSON project manifest to disk (if `out_path` non-empty).
+pub fn film_project_init(
+    spec: FilmSpec,
+    out_path: str,
+) -> Result<FilmProjectResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _ = validate_film_spec(spec)?
+    let probe = probe_bloodshot_backend()
+    let manifest = bs_make_manifest(spec, probe.selected_backend)?
+    let saved = ""
+    if !out_path.trim().is_empty() {
+        let safe = validate_safe_output_path(out_path)?
+        let _ = ensure_parent_dir(safe)?
+        let wr = try std.sys.Fs.write_atomic(safe, std.bytes.of_str(std.json.encode(manifest)))
+        if wr is .Err(_) { return .Err("failed writing project manifest: ${safe}") }
+        saved = safe
+    }
+    .Ok(FilmProjectResult {
+        ok: true, action: "init", path: saved, valid: true,
+        template: spec.template.clone(), total_frames: manifest.total_frames,
+        beat_count: manifest.beat_count, params_count: spec.params.len(),
+        manifest: move manifest,
+    })
+}
+
+/// Validates or inspects an existing Bloodshot-compatible JSON project manifest string.
+pub fn film_project_check(json_text: str, action: str, path: str) -> Result<FilmProjectResult, str> {
+    let dec = try std.json.decode<FilmProjectManifest>(json_text)
+    let manifest = match dec {
+        .Ok(m) => m
+        .Err(std.json.Bad { at, .. }) => return .Err("invalid film project JSON at byte ${at}")
+    }
+    if manifest.schema_version != "bloodshot.project/v1" {
+        return .Err("unsupported project schema_version: ${manifest.schema_version}")
+    }
+    let _ = validate_film_spec(manifest.spec)?
+    let expected_frames = film_total_frames(manifest.spec)
+    let tmpl = manifest.spec.template.clone()
+    let beat_cnt = manifest.beat_count
+    let p_cnt = manifest.spec.params.len()
+    .Ok(FilmProjectResult {
+        ok: true, action: action.clone(), path: path.clone(), valid: true,
+        template: tmpl, total_frames: expected_frames, beat_count: beat_cnt,
+        params_count: p_cnt, manifest: move manifest,
+    })
+}
+
+/// Parses `--at` time/frame syntax (`f12`, `500ms`, or plain frame integer `12`) into a `frame_idx`.
+pub fn parse_film_at(spec: FilmSpec, at_raw: str) -> Result<u64, str> {
+    let total = film_total_frames(spec)
+    let trimmed = hollyblood.core.ascii_lower_trim(at_raw)
+    if trimmed.is_empty() { return .Ok(0u64) }
+    if trimmed.starts_with("f") {
+        let opt: Option<u64> = try std.num.parse_u64(trimmed[1u64..trimmed.len()].clone())
+        let .Some(f) = opt else { return .Err("invalid --at frame selector: ${at_raw}") }
+        if f >= total { return .Err("frame ${f} out of range (total_frames=${total})") }
+        return .Ok(f)
+    }
+    if trimmed.ends_with("ms") && trimmed.len() > 2u64 {
+        let opt: Option<u64> = try std.num.parse_u64(trimmed[0u64..(trimmed.len() - 2u64)].clone())
+        let .Some(ms) = opt else { return .Err("invalid --at ms selector: ${at_raw}") }
+        if ms > spec.duration_ms { return .Err("time ${ms}ms exceeds duration_ms (${spec.duration_ms})") }
+        let raw_f = (ms * spec.fps.to_u64() + 500u64) / 1000u64
+        return .Ok(if raw_f >= total { total - 1u64 } else { raw_f })
+    }
+    let opt: Option<u64> = try std.num.parse_u64(trimmed)
+    let .Some(f) = opt else { return .Err("invalid --at selector (expected fN, Nms, or integer): ${at_raw}") }
+    if f >= total { return .Err("frame ${f} out of range (total_frames=${total})") }
+    .Ok(f)
+}
+
+/// Millisecond CPU verification gate: validates bounds, DoS budget, params, and renders a 64x36 probe frame.
+pub fn film_verify(spec: FilmSpec) -> Result<FilmVerifyResult, str> needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let checks: Vec<FilmCheckItem> = []
+    let resolved = validate_film_spec(spec)?
+    checks.push(FilmCheckItem { name: "spec_bounds", passed: true, detail: "${spec.width}x${spec.height}@${spec.fps}fps" })
+    let total_frames = film_total_frames(spec)
+    let pixel_budget = spec.width.to_u64() * spec.height.to_u64() * total_frames
+    checks.push(FilmCheckItem { name: "pixel_budget", passed: pixel_budget <= MAX_MOTION_TOTAL_PIXELS, detail: "${pixel_budget} px" })
+    checks.push(FilmCheckItem { name: "params_resolved", passed: true, detail: "grade=${resolved.grade_name}, glaze=${resolved.glaze}" })
+    let probe_spec = bs_resized_cpu_spec(spec, 64u32, 36u32)
+    let probe_fb = render_cinema3d_frame_resolved(probe_spec, resolved, total_frames / 2u64, total_frames)
+    let (mean_luma, peak_luma, _) = film_buffer_luma_stats(probe_fb)
+    let scene_ok = std.f64.is_finite(mean_luma) && peak_luma > 0.04
+    checks.push(FilmCheckItem { name: "geometry_probe", passed: scene_ok, detail: "mean_luma=${mean_luma}, peak=${peak_luma}" })
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(FilmVerifyResult {
+        ok: true, passed: scene_ok, template: spec.template.clone(),
+        width: spec.width, height: spec.height, total_frames, pixel_budget,
+        probe_mean_luma: mean_luma, elapsed_ms, checks: move checks,
+    })
+}
+
+/// Renders a single Cinema 3D frame (`--at fN|Nms|N`) to a verified PNG file.
+pub fn film_still(
+    spec: FilmSpec,
+    at_raw: str,
+    out_png_path: str,
+) -> Result<FilmStillResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    film_still_quality(spec, at_raw, out_png_path, hollyblood.core.RenderQuality.Final)
+}
+
+/// `film_still` at a `RenderQuality`: `Draft` renders the same frame of the half-scale twin
+/// into the `.draft` output path.
+pub fn film_still_quality(
+    full_spec: FilmSpec,
+    at_raw: str,
+    out_png_path: str,
+    q: hollyblood.core.RenderQuality,
+) -> Result<FilmStillResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let draft = hollyblood.core.is_draft(q)
+    let safe_path = validate_safe_output_path(if draft { hollyblood.core.draft_output_path(out_png_path) } else { out_png_path })?
+    let resolved = validate_film_spec(full_spec)?
+    let spec = if draft { draft_film_spec(full_spec) } else { full_spec }
+    let frame_idx = parse_film_at(spec, at_raw)?
+    let total_frames = film_total_frames(spec)
+    let req_b = parse_film_backend(spec.backend)?
+    let probe = if req_b == FilmBackend.CpuFallback {
+        BloodshotProbeResult { selected_backend: "cpu_fallback" }
+    } else {
+        probe_bloodshot_backend()
+    }
+    let chosen = bs_resolve_backend_choice(req_b, probe)?
+    let _ = ensure_parent_dir(safe_path)?
+    let bytes_written: u64 = 0u64
+    let used_backend = chosen.clone()
+    let ext_ok = false
+    if chosen == "bloodshot" || chosen == "bloodserver_metal" {
+        let ext_res = bs_run_external_backend(chosen, probe, "still", spec, safe_path, "f${frame_idx}")
+        match ext_res {
+            .Ok(_) => {
+                let st = try std.sys.Fs.stat(safe_path)
+                if st is .Ok(info_st) {
+                    bytes_written = info_st.len
+                    ext_ok = true
+                } else if req_b != FilmBackend.Auto {
+                    return .Err("${chosen} still output missing: ${safe_path}")
+                }
+            }
+            .Err(err) => {
+                if req_b != FilmBackend.Auto { return .Err(err) }
+            }
+        }
+    }
+    if !ext_ok {
+        used_backend = film_backend_name(FilmBackend.CpuFallback)
+        let fb = render_cinema3d_frame_resolved(spec, resolved, frame_idx, total_frames)
+        let png = encode_rgba_to_png(fb.width, fb.height, fb.rgba.view_of())?
+        let wr = try std.sys.Fs.write_atomic(safe_path, png.view_of())
+        if wr is .Err(_) { return .Err("failed writing PNG file: ${safe_path}") }
+        bytes_written = png.len()
+    }
+    let verified = try {
+        let info = bloodkit.visual.inspect_png_file(safe_path)?
+        info.width == spec.width && info.height == spec.height
+    } catch {
+        bloodkit.visual.VisualError { .. } => false
+    }
+    if !verified { return .Err("written PNG failed bloodkit.visual verification: ${safe_path}") }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(FilmStillResult {
+        ok: true, output_path: safe_path, template: spec.template.clone(),
+        width: spec.width, height: spec.height, frame_idx, total_frames,
+        backend_used: used_backend, grade: resolved.grade_name, bytes_written, elapsed_ms, draft,
+    })
+}
+
+priv fn bs_alloc_zero_vec(n: u64) -> Vec<u8> {
+    let buf = Vec.with_capacity<u8>(n)
+    for _ in 0..n { buf.push(0u8) }
+    buf
+}
+
+priv fn bs_stream_film_rgb24(
+    spec: FilmSpec, resolved: ResolvedFilmParams, total_frames: u64,
+    ffmpeg_bin: str, safe_path: str, q: hollyblood.core.RenderQuality,
+) -> Result<bool, str> needs { std.sys.Env, std.sys.Process } {
+    let child = spawn_rgb24_stdin_encoder(ffmpeg_bin, safe_path, spec.width, spec.height, spec.fps, q)?
+    let sess = c3d_rgb24_session_new(spec, resolved)
+    for f in 0..total_frames {
+        c3d_rgb24_session_render_frame(mut sess, resolved, f, total_frames, f > 0u64)
+        let wr = try std.sys.IoChild.write_all(mut child, sess.rgb24.view_of())
+        if wr is .Err(std.sys.IoError { kind, .. }) {
+            return .Err(rgb24_write_error(move child, f, kind))
+        }
+    }
+    let _ = finish_rgb24_encoder(move child)?
+    .Ok(true)
+}
+
+/// Renders a full Cinema 3D clip to H.264 `yuv420p` `+faststart` MP4 with unconditional temp cleanup.
+pub fn film_render(
+    spec: FilmSpec,
+    out_mp4_path: str,
+) -> Result<FilmRenderResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    film_render_quality(spec, out_mp4_path, hollyblood.core.RenderQuality.Final)
+}
+
+/// `film_render` at a `RenderQuality`: `Draft` renders the half-scale twin with the draft
+/// encoder into the `.draft` output path, keeping fps, frame count and duration.
+pub fn film_render_quality(
+    full_spec: FilmSpec,
+    out_mp4_path: str,
+    q: hollyblood.core.RenderQuality,
+) -> Result<FilmRenderResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let draft = hollyblood.core.is_draft(q)
+    let safe_path = validate_safe_output_path(if draft { hollyblood.core.draft_output_path(out_mp4_path) } else { out_mp4_path })?
+    let resolved = validate_film_spec(full_spec)?
+    let spec = if draft { draft_film_spec(full_spec) } else { full_spec }
+    let req_b = parse_film_backend(spec.backend)?
+    let probe = if req_b == FilmBackend.CpuFallback {
+        BloodshotProbeResult { selected_backend: "cpu_fallback" }
+    } else {
+        probe_bloodshot_backend()
+    }
+    let chosen = bs_resolve_backend_choice(req_b, probe)?
+    let total_frames = film_total_frames(spec)
+    let _ = ensure_parent_dir(safe_path)?
+    let used_backend = chosen.clone()
+    let ext_ok = false
+    if chosen == "bloodshot" || chosen == "bloodserver_metal" {
+        match bs_run_external_backend(chosen, probe, "render", spec, safe_path, "") {
+            .Ok(_) => { ext_ok = true }
+            .Err(err) => {
+                if req_b != FilmBackend.Auto { return .Err(err) }
+            }
+        }
+    }
+    if !ext_ok {
+        used_backend = film_backend_name(FilmBackend.CpuFallback)
+        let ffmpeg_bin = resolve_ffmpeg_bin()?
+        let dir = video_work_dir(parent_dir_of(safe_path))?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let scratch = video_work_path(dir, safe_path)?
+        let _ = bs_stream_film_rgb24(spec, resolved, total_frames, ffmpeg_bin, scratch, q)?
+        let _ = publish_encoded_video(scratch, safe_path)?
+    }
+    let st_res = try std.sys.Fs.stat(safe_path)
+    let .Ok(st) = st_res else { return .Err("rendered MP4 missing: ${safe_path}") }
+    if st.len == 0u64 { return .Err("rendered MP4 is empty: ${safe_path}") }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(FilmRenderResult {
+        ok: true, output_path: safe_path, template: spec.template.clone(),
+        width: spec.width, height: spec.height, fps: spec.fps,
+        frame_count: total_frames, duration_ms: spec.duration_ms,
+        backend_used: used_backend, grade: resolved.grade_name,
+        bytes_written: st.len, elapsed_ms, draft,
+    })
+}

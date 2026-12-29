@@ -1,0 +1,93 @@
+namespace hollyblood.motion
+
+priv fn knot(x: f64, y: f64) -> CubicKnot {
+    CubicKnot { p: PathPoint { x: x, y: y } }
+}
+
+/// Sample each interpolated cubic in angular order around the center.
+/// A reversal or crossing would break the strictly positive signed triangle test.
+priv fn forward_arc(path: [CubicKnot]) -> bool {
+    let i = 0u64
+    while i < path.len {
+        let q = path[(i + 1u64) % path.len].p
+        let (a, b) = cubic_controls(path[i], q)
+        let prev = path[i].p.clone()
+        let j = 1u64
+        while j <= 10u64 {
+            let t = j.to_f64() / 10.0
+            let mid = morph_point(a, b, t)
+            let left = morph_point(morph_point(path[i].p, a, t), mid, t)
+            let right = morph_point(mid, morph_point(b, q, t), t)
+            let p = morph_point(left, right, t)
+            if (prev.x - 0.5) * (p.y - 0.5) <= (prev.y - 0.5) * (p.x - 0.5) { return false }
+            prev = p
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+test "equalize four curved edges and a reversed twelve-point star without spikes" {
+    let square: Vec<CubicKnot> = [
+        CubicKnot { p: PathPoint { x: 0.1, y: 0.1 }, a: .Some(PathPoint { x: 0.26, y: 0.02 }), b: .Some(PathPoint { x: 0.74, y: 0.02 }) },
+        CubicKnot { p: PathPoint { x: 0.9, y: 0.1 }, a: .Some(PathPoint { x: 0.98, y: 0.26 }), b: .Some(PathPoint { x: 0.98, y: 0.74 }) },
+        CubicKnot { p: PathPoint { x: 0.9, y: 0.9 }, a: .Some(PathPoint { x: 0.74, y: 0.98 }), b: .Some(PathPoint { x: 0.26, y: 0.98 }) },
+        CubicKnot { p: PathPoint { x: 0.1, y: 0.9 }, a: .Some(PathPoint { x: 0.02, y: 0.74 }), b: .Some(PathPoint { x: 0.02, y: 0.26 }) },
+    ]
+    let star: Vec<CubicKnot> = [
+        knot(0.500000, 0.010000),
+        knot(0.375000, 0.283494),
+        knot(0.075648, 0.255000),
+        knot(0.250000, 0.500000),
+        knot(0.075648, 0.745000),
+        knot(0.375000, 0.716506),
+        knot(0.500000, 0.990000),
+        knot(0.625000, 0.716506),
+        knot(0.924352, 0.745000),
+        knot(0.750000, 0.500000),
+        knot(0.924352, 0.255000),
+        knot(0.625000, 0.283494),
+    ]
+    let .Ok((src,dst)) = normalize_morph(move square, move star) else { assert false; return }
+    assert src.len() == 12u64 && dst.len() == 12u64
+    let i = 0u64
+    while i <= 20u64 {
+        let shape = morph_path_at(src.view_of(), dst.view_of(), i.to_f64() / 20.0)
+        assert shape.len() == 12u64 && forward_arc(shape.view_of())
+        i += 1u64
+    }
+}
+
+test "chart CSV loads all five themed chart styles and escapes labels" {
+    let .Ok(points) = chart_points_from_csv("label,value\n<Jan>,2\nFeb,4\nMar,6\nApr,8\nMay,2\nJun,9") else { assert false; return }
+    assert points.len() == 6u64
+    let styles: Vec<str> = ["bar","line","area","counter","funnel"]
+    for style in styles {
+        let c = CompositionSpec { sequences: [SequenceSpec { kind: "chart", chart: ChartLayerSpec { style: style.clone(), points: points.clone() } }] }
+        let .Ok(svg) = build_composition_frame_svg(c, 24u64) else { assert false; return }
+        assert !svg.contains("<Jan>")
+        if style != "counter" { assert svg.contains("&lt;Jan&gt;") }
+        if style == "area" { assert svg.contains("polygon") }
+        if style == "line" { assert svg.contains("polyline") }
+    }
+    assert chart_points_from_csv("label,value\na,-1") is .Err(_)
+    assert chart_points_from_csv("label,value\na,no") is .Err(_)
+}
+
+test "editing one callout only invalidates its segment" {
+    let c = CompositionSpec { sequences: [
+        SequenceSpec { id: "a", duration_in_frames: 20u64 },
+        SequenceSpec { id: "b", from_frame: 20u64, duration_in_frames: 20u64 },
+        SequenceSpec { id: "c", from_frame: 40u64, duration_in_frames: 20u64 },
+    ] }
+    let .Ok(a) = motion_segments(c) else { assert false; return }
+    c.sequences[2u64].title = "revised"
+    let .Ok(b) = motion_segments(c) else { assert false; return }
+    assert a.len() == 3u64 && b.len() == 3u64
+    assert a[0u64].digest == b[0u64].digest && a[1u64].digest == b[1u64].digest
+    assert a[2u64].digest != b[2u64].digest
+    c.fps = 60u32
+    let .Ok(d) = motion_segments(c) else { assert false; return }
+    assert d[0u64].digest != a[0u64].digest
+}

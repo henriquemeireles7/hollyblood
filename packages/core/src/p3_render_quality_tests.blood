@@ -1,0 +1,31 @@
+/// Pure unit tests for the Phase 3 `--draft` quality knob: dims, CRF and the output path rule.
+namespace hollyblood.core
+
+test "p3 draft: quality flag, even half dims with a floor, and draft crf floor" {
+    assert render_quality_from_flag(true) == RenderQuality.Draft
+    assert render_quality_from_flag(false) == RenderQuality.Final
+    assert is_draft(RenderQuality.Draft) && !is_draft(RenderQuality.Final)
+    assert draft_dim(1920u32, 2u32) == 960u32
+    assert draft_dim(1080u32, 2u32) == 540u32
+    assert draft_dim(1090u32, 2u32) == 544u32
+    assert draft_dim(1092u32, 2u32) == 546u32
+    assert draft_dim(100u32, 64u32) == 64u32
+    assert draft_dim(130u32, 65u32) == 66u32
+    assert draft_dim(2u32, 2u32) == 2u32
+    assert draft_crf(23u32) == 32u32
+    assert draft_crf(40u32) == 40u32
+    assert scale_flags_for(RenderQuality.Final) == "lanczos"
+    assert scale_flags_for(RenderQuality.Draft) == "bilinear"
+}
+
+test "p3 draft: output path gets .draft before the extension and never collides with the final" {
+    assert draft_output_path("out/cut.mp4") == "out/cut.draft.mp4"
+    assert draft_output_path("/tmp/a/still.png") == "/tmp/a/still.draft.png"
+    assert draft_output_path("cut.final.mp4") == "cut.final.draft.mp4"
+    assert draft_output_path("out/cut.draft.mp4") == "out/cut.draft.mp4"
+    assert draft_output_path("out/cut.draft") == "out/cut.draft"
+    assert draft_output_path("out.v1/cut") == "out.v1/cut.draft"
+    assert draft_output_path("cut") == "cut.draft"
+    assert draft_output_path("out/.hidden") == "out/.hidden.draft"
+    assert draft_output_path("out/cut.mp4") != "out/cut.mp4"
+}

@@ -1,0 +1,472 @@
+/// Pure zero-I/O content-addressed DAG specification, deterministic Kahn topological
+/// sorting, cycle rejection, and Merkle content hashing for `hollyblood`.
+namespace hollyblood.core
+
+pub const GRAPH_SCHEMA_VERSION: str = "hollyblood.graph.v1"
+pub const MAX_GRAPH_NODES: u64 = 128u64
+pub const MAX_NODE_DEPS: u64 = 64u64
+pub const MAX_NODE_PARAMS_BYTES: u64 = 262_144u64
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum GraphNodeKind {
+    Edit
+    Motion
+    Film
+    Gen
+    ComfyUi
+    Plate
+    Audio
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GraphNode {
+    pub id: str
+    pub kind: str
+    pub depends_on: Vec<str> = []
+    pub params_json: str = "{}"
+    pub output_ext: str = "mp4"
+    pub cache_enabled: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RenderGraphSpec {
+    pub schema_version: str = GRAPH_SCHEMA_VERSION
+    pub id: str
+    pub nodes: Vec<GraphNode> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompiledNode {
+    pub id: str
+    pub kind: str
+    pub topo_index: u64
+    pub content_hash: str
+    pub depends_on: Vec<str> = []
+    pub params_json: str = "{}"
+    pub output_ext: str = "mp4"
+}
+
+/// Parses a render-graph node kind string into `GraphNodeKind`.
+pub fn parse_graph_node_kind(raw: str) -> Result<GraphNodeKind, str> {
+    let key = ascii_lower_trim(raw)
+    match key {
+        "edit" => .Ok(.Edit)
+        "motion" => .Ok(.Motion)
+        "film" => .Ok(.Film)
+        "gen" => .Ok(.Gen)
+        "comfyui" => .Ok(.ComfyUi)
+        "plate" => .Ok(.Plate)
+        "audio" => .Ok(.Audio)
+        _ => .Err("unsupported graph node kind: ${raw}")
+    }
+}
+
+/// Returns the canonical lowercase string name of a `GraphNodeKind`.
+pub fn graph_node_kind_name(kind: GraphNodeKind) -> str {
+    match kind {
+        .Edit => "edit"
+        .Motion => "motion"
+        .Film => "film"
+        .Gen => "gen"
+        .ComfyUi => "comfyui"
+        .Plate => "plate"
+        .Audio => "audio"
+    }
+}
+
+/// Returns true when `ext` is a safe lowercase ASCII file extension (`[a-z0-9]`, len 1..=8).
+pub fn is_safe_output_ext(ext: str) -> bool {
+    let n = ext.len()
+    if n == 0u64 || n > 8u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b = ext.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Encodes raw bytes as a lowercase hexadecimal string.
+pub fn bytes_to_hex_lower(data: [u8]) -> str {
+    std.enc.hex_str(data)
+}
+
+/// Computes a deterministic SHA-256 lowercase hex digest of raw bytes.
+pub fn sha256_bytes_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+/// Computes a deterministic SHA-256 lowercase hex digest of UTF-8 text.
+pub fn sha256_hex(text: str) -> str {
+    let bs: [u8] = text
+    sha256_bytes_hex(bs)
+}
+
+priv struct IndexedGraph {
+    dependents: Vec<Vec<u64>>
+    dep_indices: Vec<Vec<u64>>
+}
+
+priv fn validate_single_node(node: GraphNode) -> Result<bool, str> {
+    if !is_safe_ascii_slug(node.id, 64u64) {
+        return .Err("invalid graph node id: '${node.id}'")
+    }
+    let _k = parse_graph_node_kind(node.kind)?
+    if !is_safe_output_ext(node.output_ext) {
+        return .Err("unsafe output_ext '${node.output_ext}' on node '${node.id}'")
+    }
+    if node.params_json.len() > MAX_NODE_PARAMS_BYTES {
+        return .Err("params_json on node '${node.id}' exceeds ${MAX_NODE_PARAMS_BYTES} bytes")
+    }
+    if has_nul_byte(node.params_json) {
+        return .Err("params_json on node '${node.id}' contains NUL byte")
+    }
+    if node.depends_on.len() > MAX_NODE_DEPS {
+        return .Err("node '${node.id}' exceeds max dependency count (${MAX_NODE_DEPS})")
+    }
+    .Ok(true)
+}
+
+priv fn validate_graph_header(spec: RenderGraphSpec) -> Result<u64, str> {
+    if spec.schema_version != GRAPH_SCHEMA_VERSION {
+        return .Err("unsupported graph schema_version: '${spec.schema_version}'")
+    }
+    if !is_safe_ascii_slug(spec.id, 64u64) {
+        return .Err("invalid graph id: '${spec.id}'")
+    }
+    let n = spec.nodes.len()
+    if n == 0u64 {
+        return .Err("render graph must contain at least one node")
+    }
+    if n > MAX_GRAPH_NODES {
+        return .Err("render graph node count (${n}) exceeds max (${MAX_GRAPH_NODES})")
+    }
+    .Ok(n)
+}
+
+priv fn build_node_id_map(nodes: [GraphNode]) -> Result<Map<str, u64>, str> {
+    let id_to_idx: Map<str, u64> = Map.new()
+    let i: u64 = 0u64
+    while i < nodes.len {
+        let _ = validate_single_node(nodes[i])?
+        if id_to_idx.lookup(nodes[i].id).is_some() {
+            return .Err("duplicate graph node id: '${nodes[i].id}'")
+        }
+        id_to_idx.insert(nodes[i].id.clone(), i)
+        i += 1u64
+    }
+    .Ok(id_to_idx)
+}
+
+priv fn validate_and_index_graph(spec: RenderGraphSpec, need_adj: bool) -> Result<IndexedGraph, str> {
+    let n = validate_graph_header(spec)?
+    let nodes = spec.nodes.view_of()
+    let id_to_idx = build_node_id_map(nodes)?
+    let seen_epoch: Vec<u64> = Vec.with_capacity(n)
+    let dependents: Vec<Vec<u64>> = Vec.with_capacity(if need_adj { n } else { 0u64 })
+    let dep_indices: Vec<Vec<u64>> = Vec.with_capacity(if need_adj { n } else { 0u64 })
+    let i: u64 = 0u64
+    while i < n {
+        seen_epoch.push(0u64)
+        if need_adj {
+            dependents.push(Vec.new<u64>())
+            dep_indices.push(Vec.with_capacity<u64>(nodes[i].depends_on.len()))
+        }
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < n {
+        let node = nodes[k]
+        let epoch = k + 1u64
+        for dep_id in node.depends_on {
+            if dep_id == node.id {
+                return .Err("node '${node.id}' cannot depend on itself")
+            }
+            let .Some(dep_idx) = id_to_idx.lookup(dep_id) else {
+                return .Err("node '${node.id}' depends on unknown node '${dep_id}'")
+            }
+            if seen_epoch[dep_idx] == epoch {
+                return .Err("node '${node.id}' has duplicate dependency '${dep_id}'")
+            }
+            seen_epoch[dep_idx] = epoch
+            if need_adj {
+                dependents[dep_idx].push(k)
+                dep_indices[k].push(dep_idx)
+            }
+        }
+        k += 1u64
+    }
+    .Ok(IndexedGraph { dependents: move dependents, dep_indices: move dep_indices })
+}
+
+/// Validates a `RenderGraphSpec` for schema, slug safety, uniqueness, bounds, and dependency integrity.
+pub fn validate_render_graph(spec: RenderGraphSpec) -> Result<bool, str> {
+    let _ = validate_and_index_graph(spec, false)?
+    .Ok(true)
+}
+
+priv fn cmp_str_bytes(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ab.len < bb.len { ab.len } else { bb.len }
+    let i: u64 = 0u64
+    while i < min_len {
+        if ab[i] != bb[i] {
+            return if ab[i] < bb[i] { .Less } else { .Greater }
+        }
+        i += 1u64
+    }
+    if ab.len < bb.len { .Less } else if ab.len > bb.len { .Greater } else { .Equal }
+}
+
+priv fn cmp_id_idx_pair(a: (str, u64), b: (str, u64)) -> std.Ordering {
+    let (ak, _) = a
+    let (bk, _) = b
+    cmp_str_bytes(ak, bk)
+}
+
+priv fn cmp_u64_asc(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn compute_lex_ranks(nodes: [GraphNode]) -> Vec<u64> {
+    let n = nodes.len
+    let pairs: Vec<(str, u64)> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        pairs.push((nodes[i].id.clone(), i))
+        i += 1u64
+    }
+    pairs.sort_by(cmp_id_idx_pair)
+    let ranks: Vec<u64> = Vec.with_capacity(n)
+    i = 0u64
+    while i < n {
+        ranks.push(0u64)
+        i += 1u64
+    }
+    let r: u64 = 0u64
+    while r < n {
+        let (_, orig_idx) = pairs[r]
+        ranks[orig_idx] = r
+        r += 1u64
+    }
+    ranks
+}
+
+priv fn find_first_unemitted_id(nodes: [GraphNode], emitted: [bool], lex_rank: [u64]) -> str {
+    let best_idx: u64 = 0u64
+    let best_rank: u64 = 0xffffffffffffffffu64
+    let i: u64 = 0u64
+    while i < nodes.len {
+        if !emitted[i] && lex_rank[i] < best_rank {
+            best_rank = lex_rank[i]
+            best_idx = i
+        }
+        i += 1u64
+    }
+    nodes[best_idx].id.clone()
+}
+
+priv fn pop_min_ready(mut ready: Vec<u64>) -> u64 {
+    let best_pos: u64 = 0u64
+    let best_key = ready[0u64]
+    let i: u64 = 1u64
+    let n = ready.len()
+    while i < n {
+        let key = ready[i]
+        if key < best_key {
+            best_key = key
+            best_pos = i
+        }
+        i += 1u64
+    }
+    let last = n - 1u64
+    if best_pos != last {
+        ready[best_pos] = ready[last]
+    }
+    let _ = try ready.pop()
+    best_key & 0xffffffffu64
+}
+
+priv fn kahn_topo_order(nodes: [GraphNode], dependents: [Vec<u64>], lex_rank: [u64]) -> Result<Vec<u64>, str> {
+    let n = nodes.len
+    let in_deg: Vec<u64> = Vec.with_capacity(n)
+    let emitted: Vec<bool> = Vec.with_capacity(n)
+    let ready: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let deg = nodes[i].depends_on.len()
+        in_deg.push(deg)
+        emitted.push(false)
+        if deg == 0u64 {
+            ready.push((lex_rank[i] << 32u64) | i)
+        }
+        i += 1u64
+    }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let step: u64 = 0u64
+    while step < n {
+        if ready.is_empty() {
+            let cyc_id = find_first_unemitted_id(nodes, emitted.view_of(), lex_rank)
+            return .Err("cycle detected in render graph involving node '${cyc_id}'")
+        }
+        let idx = pop_min_ready(mut ready)
+        emitted[idx] = true
+        order.push(idx)
+        for dep_of in dependents[idx] {
+            if in_deg[dep_of] > 0u64 {
+                in_deg[dep_of] -= 1u64
+                if in_deg[dep_of] == 0u64 {
+                    ready.push((lex_rank[dep_of] << 32u64) | dep_of)
+                }
+            }
+        }
+        step += 1u64
+    }
+    .Ok(order)
+}
+
+/// Topologically sorts a `RenderGraphSpec` via deterministic Kahn's algorithm with
+/// lexicographical tie-breaking on `node.id`, rejecting cycles with a clear error.
+pub fn topological_sort_graph(spec: RenderGraphSpec) -> Result<Vec<GraphNode>, str> {
+    let ig = validate_and_index_graph(spec, true)?
+    let nodes = spec.nodes.view_of()
+    let lex_rank = compute_lex_ranks(nodes)
+    let order = kahn_topo_order(nodes, ig.dependents.view_of(), lex_rank.view_of())?
+    let ordered: Vec<GraphNode> = Vec.with_capacity(order.len())
+    for orig_idx in order {
+        ordered.push(nodes[orig_idx].clone())
+    }
+    .Ok(ordered)
+}
+
+priv fn cmp_dep_pair(a: (str, str), b: (str, str)) -> std.Ordering {
+    let (ak, av) = a
+    let (bk, bv) = b
+    let ord = cmp_str_bytes(ak, bk)
+    if ord != .Equal { return ord }
+    cmp_str_bytes(av, bv)
+}
+
+priv fn clone_pair(p: (str, str)) -> (str, str) {
+    let (k, v) = p
+    (k.clone(), v.clone())
+}
+
+priv fn sort_dep_hashes(dep_hashes: [(str, str)]) -> Vec<(str, str)> {
+    let sorted: Vec<(str, str)> = Vec.with_capacity(dep_hashes.len)
+    for item in dep_hashes {
+        sorted.push(clone_pair(item))
+    }
+    sorted.sort_by(cmp_dep_pair)
+    sorted
+}
+
+priv fn push_node_hash_header(mut buf: std.bytes.Bytes, norm_kind: str, node: GraphNode, dep_count: u64) {
+    buf.push_str("hollyblood.node.v1\nkind=")
+    buf.push_str(norm_kind)
+    buf.push_str("\next=")
+    buf.push_str(node.output_ext)
+    buf.push_str("\nparams_len=")
+    buf.push_u64(node.params_json.len())
+    buf.push_str("\nparams=")
+    buf.push_str(node.params_json)
+    buf.push_str("\ndeps=")
+    buf.push_u64(dep_count)
+    buf.push_byte('\n')
+}
+
+/// Computes the canonical SHA-256 hex digest of a node's kind, output extension,
+/// parameters JSON, and sorted upstream dependency hashes `(dep_id=dep_hash)`.
+pub fn compute_node_content_hash(node: GraphNode, dep_hashes: [(str, str)]) -> str {
+    let norm_kind = ascii_lower_trim(node.kind)
+    let sorted = sort_dep_hashes(dep_hashes)
+    let buf = std.bytes.Bytes.with_capacity(node.params_json.len() + 128u64 + sorted.len() * 80u64)
+    push_node_hash_header(mut buf, norm_kind, node, sorted.len())
+    for pair in sorted {
+        let (dep_id, dep_hash) = pair
+        buf.push_str(dep_id)
+        buf.push_byte('=')
+        buf.push_str(dep_hash)
+        buf.push_byte('\n')
+    }
+    sha256_bytes_hex(buf.view_of())
+}
+
+priv fn hash_compiled_node(
+    mut buf: std.bytes.Bytes,
+    mut dep_keys: Vec<u64>,
+    node: GraphNode,
+    norm_kind: str,
+    dep_indices: [u64],
+    nodes: [GraphNode],
+    lex_rank: [u64],
+    compiled_hashes: [str],
+) -> str {
+    let deg = dep_indices.len
+    dep_keys.clear()
+    for d in dep_indices {
+        dep_keys.push((lex_rank[d] << 32u64) | d)
+    }
+    if deg > 1u64 {
+        dep_keys.sort_by(cmp_u64_asc)
+    }
+    buf.clear()
+    push_node_hash_header(mut buf, norm_kind, node, deg)
+    for key in dep_keys {
+        let d = key & 0xffffffffu64
+        buf.push_str(nodes[d].id)
+        buf.push_byte('=')
+        buf.push_str(compiled_hashes[d])
+        buf.push_byte('\n')
+    }
+    sha256_bytes_hex(buf.view_of())
+}
+
+/// Validates, topologically sorts, and computes chained Merkle content hashes for a render graph.
+pub fn compile_render_graph(spec: RenderGraphSpec) -> Result<Vec<CompiledNode>, str> {
+    let ig = validate_and_index_graph(spec, true)?
+    let nodes = spec.nodes.view_of()
+    let n = nodes.len
+    let lex_rank = compute_lex_ranks(nodes)
+    let order = kahn_topo_order(nodes, ig.dependents.view_of(), lex_rank.view_of())?
+    let compiled_hashes: Vec<str> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        compiled_hashes.push("")
+        i += 1u64
+    }
+    let compiled: Vec<CompiledNode> = Vec.with_capacity(n)
+    let hash_buf = std.bytes.Bytes.with_capacity(512u64)
+    let dep_keys: Vec<u64> = Vec.with_capacity(64u64)
+    let topo_idx: u64 = 0u64
+    while topo_idx < n {
+        let orig_idx = order[topo_idx]
+        let node = nodes[orig_idx]
+        let norm_kind = ascii_lower_trim(node.kind)
+        let node_hash = hash_compiled_node(
+            mut hash_buf,
+            mut dep_keys,
+            node,
+            norm_kind,
+            ig.dep_indices[orig_idx].view_of(),
+            nodes,
+            lex_rank.view_of(),
+            compiled_hashes.view_of(),
+        )
+        compiled_hashes[orig_idx] = node_hash.clone()
+        compiled.push(CompiledNode {
+            id: node.id.clone(),
+            kind: norm_kind,
+            topo_index: topo_idx,
+            content_hash: node_hash,
+            depends_on: node.depends_on.clone(),
+            params_json: node.params_json.clone(),
+            output_ext: node.output_ext.clone(),
+        })
+        topo_idx += 1u64
+    }
+    .Ok(compiled)
+}

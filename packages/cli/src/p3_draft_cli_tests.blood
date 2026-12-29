@@ -1,0 +1,18 @@
+namespace hollyblood.cli
+
+test "p3 draft: --draft is a known switch on every draft-capable render command and nowhere it is not wired" {
+    provide { std.sys.Host } {
+        for argv in [["film", "render", "--draft"], ["film", "still", "--draft"], ["motion", "render", "--draft"]] {
+            let (c, out) = run_cli(argv)
+            assert c == 1u8
+            assert !out.contains("unknown_flag")
+            assert out.contains("--out is required")
+        }
+        let (c_e, out_e) = run_cli(["edit", "export-v2", "--draft"])
+        assert c_e == 1u8 && !out_e.contains("unknown_flag")
+        let (c_h, out_h) = run_cli(["film", "render", "--help"])
+        assert c_h == 0u8 && out_h.contains("--draft")
+        let (c_c, out_c) = run_cli(["motion", "compose", "--draft"])
+        assert c_c == 1u8 && out_c.contains("unknown_flag")
+    }
+}

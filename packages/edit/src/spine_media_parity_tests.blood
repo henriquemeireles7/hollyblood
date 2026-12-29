@@ -1,0 +1,537 @@
+/// Parity tests for `spine/packages/media` (`cl-2f64`):
+/// - Batch SVG->PNG rasterize (`svg_raster.blood`)
+/// - `whisper-ctranslate2` backend (`transcribe.blood`)
+/// - Re-encode-only `stitch_hook_and_body` (`export.blood`)
+namespace hollyblood.edit
+
+priv layer SpineParityEnv(
+    home: str,
+    hb_model_dir: str,
+    zeny_model_dir: str,
+    ct2_bin: str,
+): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> std.Option<str> {
+        if name == "HOME" { return smp_env_opt(home) }
+        if name == "HOLLYBLOOD_WHISPER_MODEL_DIR" { return smp_env_opt(hb_model_dir) }
+        if name == "ZENY_WHISPER_MODEL_DIR" { return smp_env_opt(zeny_model_dir) }
+        if name == "HOLLYBLOOD_WHISPER_CTRANSLATE2_BIN" { return smp_env_opt(ct2_bin) }
+        std.sys.Env.var(name)
+    }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
+        let picked = if name == "HOME" {
+            home.clone()
+        } else if name == "HOLLYBLOOD_WHISPER_MODEL_DIR" {
+            hb_model_dir.clone()
+        } else if name == "ZENY_WHISPER_MODEL_DIR" {
+            zeny_model_dir.clone()
+        } else if name == "HOLLYBLOOD_WHISPER_CTRANSLATE2_BIN" {
+            ct2_bin.clone()
+        } else {
+            return std.sys.Env.var_bytes(name)
+        }
+        if picked.is_empty() { return .None }
+        let b = std.bytes.of_str(picked)
+        .Some(std.bytes.Bytes.from_vec(move b))
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> std.Option<str> { std.sys.Env.arg(i) }
+    fn arg_bytes(i: u64) -> std.Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+priv fn smp_env_opt(v: str) -> std.Option<str> {
+    if v.is_empty() { .None } else { .Some(v.clone()) }
+}
+
+priv fn smp_sample_svg(w: u32, h: u32, fill: str, label: str) -> str {
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w}\" height=\"${h}\" viewBox=\"0 0 ${w} ${h}\"><rect width=\"100%\" height=\"100%\" fill=\"${fill}\"/><circle cx=\"48\" cy=\"48\" r=\"28\" fill=\"#ffffff\" fill-opacity=\"0.25\"/><text x=\"16\" y=\"72\" font-size=\"20\" fill=\"#ffffff\">${label}</text></svg>"
+}
+
+priv fn smp_write_file(path: str, content: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, content)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn smp_read_file(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    }
+}
+
+priv fn smp_install_script(path: str, body: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    smp_write_file(path, body) && chmod_path("755", path)
+}
+
+priv fn smp_ffmpeg_has_decoder(name: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let res = run_ffmpeg_args(["-hide_banner", "-decoders"], 15_000u64)
+    res.ok && res.stdout.contains(name)
+}
+
+priv fn smp_gen_clip(
+    path: str,
+    width: u32,
+    height: u32,
+    sar: str,
+    dur_s: u32,
+    freq: u32,
+    with_audio: bool,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let vf = if sar.is_empty() { "setsar=1" } else { "setsar=${sar}" }
+    let args: Vec<str> = [
+        "-y", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=c=0x1e293b:s=${width}x${height}:d=${dur_s}:r=25",
+    ]
+    if with_audio {
+        args.push("-f")
+        args.push("lavfi")
+        args.push("-i")
+        args.push("sine=frequency=${freq}:sample_rate=48000:duration=${dur_s}")
+    }
+    args.push("-vf")
+    args.push(vf)
+    args.push("-c:v")
+    args.push("libx264")
+    args.push("-preset")
+    args.push("ultrafast")
+    args.push("-pix_fmt")
+    args.push("yuv420p")
+    if with_audio {
+        args.push("-c:a")
+        args.push("aac")
+        args.push("-ar")
+        args.push("48000")
+        args.push("-shortest")
+    } else {
+        args.push("-an")
+    }
+    args.push(path.clone())
+    run_ffmpeg_args(args.view_of(), 60_000u64).ok
+}
+
+/// Compile-time capability proof: all 3 `cl-2f64` runtime APIs need ONLY `{ Fs, Env, Process }`
+/// (zero `std.sys.Clock`, zero `std.sys.Random`).
+priv fn smp_run_all_fs_env_proc_only(
+    svg_path: str,
+    png_path: str,
+    ct2_bin: str,
+    model_dir: str,
+    audio_path: str,
+    out_dir: str,
+    hook_path: str,
+    body_path: str,
+    stitch_out: str,
+) -> Result<(MediaCmdResult, MediaCmdResult, MediaCmdResult), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let r_svg = rasterize_svg_to_png(svg_path, png_path)?
+    let r_ct2 = run_whisper_ctranslate2_transcribe_with(ct2_bin, model_dir, audio_path, out_dir)?
+    let r_stitch = stitch_hook_and_body(hook_path, body_path, stitch_out)?
+    .Ok((r_svg, r_ct2, r_stitch))
+}
+
+test "cl-2f64: build_svg_raster_chunk_args builds exact argv and clamps bounds" {
+    assert MAX_SVG_RASTER_CHUNK == 32u64
+    let svgs: Vec<str> = ["/tmp/a.svg", "/tmp/b.svg", "/tmp/c.svg", "/tmp/d.svg"]
+    let pngs: Vec<str> = ["/tmp/a.png", "/tmp/b.png", "/tmp/c.png", "/tmp/d.png"]
+
+    // Sub-slice [1..3] resets FFmpeg stream map indices to 0:v, 1:v
+    let args = build_svg_raster_chunk_args(svgs.view_of(), pngs.view_of(), 1u64, 3u64)
+    assert args.len() == 3u64 + 2u64 * 7u64
+    assert args[0u64] == "-y" && args[1u64] == "-loglevel" && args[2u64] == "error"
+    assert args[3u64] == "-i" && args[4u64] == "/tmp/b.svg"
+    assert args[5u64] == "-i" && args[6u64] == "/tmp/c.svg"
+    assert args[7u64] == "-map" && args[8u64] == "0:v"
+    assert args[9u64] == "-frames:v" && args[10u64] == "1" && args[11u64] == "/tmp/b.png"
+    assert args[12u64] == "-map" && args[13u64] == "1:v"
+    assert args[14u64] == "-frames:v" && args[15u64] == "1" && args[16u64] == "/tmp/c.png"
+
+    // Out-of-bounds and empty ranges never panic
+    assert build_svg_raster_chunk_args(svgs.view_of(), pngs.view_of(), 2u64, 2u64).is_empty()
+    assert build_svg_raster_chunk_args(svgs.view_of(), pngs.view_of(), 9u64, 12u64).is_empty()
+    let clamped = build_svg_raster_chunk_args(svgs.view_of(), pngs.view_of(), 3u64, 99u64)
+    assert clamped.len() == 10u64 && clamped[4u64] == "/tmp/d.svg" && clamped[9u64] == "/tmp/d.png"
+}
+
+test "cl-2f64: rasterize_svg_batch_to_png validates inputs and chunks >32 files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-svg-val-")?
+        defer { let _ = try td.close() }
+        let dir = td.path()
+
+        let s1 = std.path.join(dir, "s1.svg")
+        let p1 = std.path.join(dir, "p1.png")
+        let sym = std.path.join(dir, "alias.png")
+        let hard = std.path.join(dir, "hard.png")
+        assert smp_write_file(s1, smp_sample_svg(64u32, 64u32, "#1e293b", "A"))
+        assert symlink_path(s1, sym)
+        let ln = resolve_binary("ln", "/bin/ln")
+        assert bloodkit.proc.run_sandboxed(make_media_proc_policy(ln, 10_000u64), ln, [s1.clone(), hard.clone()]).ok
+
+        // Validation guards
+        assert rasterize_svg_batch_to_png([], []).is_err()
+        assert rasterize_svg_batch_to_png([s1.clone()], [p1.clone(), p1.clone()]).is_err()
+        assert rasterize_svg_batch_to_png(["../bad.svg"], [p1.clone()]).is_err()
+        assert rasterize_svg_batch_to_png([s1.clone()], ["../bad.png"]).is_err()
+        assert rasterize_svg_batch_to_png(["http://127.0.0.1/a.svg"], [p1.clone()]).is_err()
+        assert rasterize_svg_batch_to_png([" /tmp/a.svg "], ["/tmp/a.svg"]) is .Err(m_same) && m_same.contains("must differ")
+        assert rasterize_svg_batch_to_png([s1.clone()], [sym.clone()]).is_err()
+        assert rasterize_svg_batch_to_png([s1.clone()], [hard.clone()]).is_err()
+        assert rasterize_svg_batch_to_png([dir.clone()], [p1.clone()]).is_err()
+        assert rasterize_svg_batch_to_png([std.path.join(dir, "missing.svg")], [p1.clone()]).is_err()
+
+        // Multi-chunk test: 65 files -> exactly 3 FFmpeg invocations (32 + 32 + 1)
+        let fake_home = std.path.join(dir, "home")
+        let fake_bin_dir = std.path.join(fake_home, ".local/bin")
+        std.sys.Fs.make_dir_all(fake_bin_dir)?
+        let log_path = std.path.join(dir, "chunks.log")
+        let fake_ffmpeg = std.path.join(fake_bin_dir, "ffmpeg")
+        let script = "#!/bin/sh\necho \"$$#\" >> '${log_path}'\nexit 0\n"
+        assert smp_install_script(fake_ffmpeg, script)
+
+        let svgs65: Vec<str> = Vec.with_capacity(65u64)
+        let pngs65: Vec<str> = Vec.with_capacity(65u64)
+        let i: u64 = 0u64
+        while i < 65u64 {
+            let sp = std.path.join(dir, "batch_${i}.svg")
+            assert smp_write_file(sp, smp_sample_svg(32u32, 32u32, "#0f172a", "${i}"))
+            svgs65.push(sp)
+            pngs65.push(std.path.join(dir, "batch_${i}.png"))
+            i += 1u64
+        }
+        provide { SpineParityEnv(fake_home, "", "", "") } {
+            let .Ok(res) = rasterize_svg_batch_to_png(svgs65.view_of(), pngs65.view_of()) else { assert false; return }
+            assert res.ok
+        }
+        let log_lines = smp_read_file(log_path).trim().split("\n")
+        assert log_lines.len() == 3u64
+        // 3 + 32*7 = 227 args, 3 + 32*7 = 227 args, 3 + 1*7 = 10 args
+        assert log_lines[0u64] == "227"
+        assert log_lines[1u64] == "227"
+        assert log_lines[2u64] == "10"
+    }
+}
+
+test "cl-2f64: real offline FFmpeg SVG->PNG batch produces valid PNG headers and dimensions" {
+    provide { std.sys.Host } {
+        let doc = media_doctor()
+        if !doc.ffmpeg_ok || !smp_ffmpeg_has_decoder("librsvg") { return }
+
+        let td = std.r#test.TempDir.with_prefix("hb-svg-real-")?
+        defer { let _ = try td.close() }
+        let dir = td.path()
+
+        let s0 = std.path.join(dir, "c0.svg")
+        let s1 = std.path.join(dir, "c1.svg")
+        let s2 = std.path.join(dir, "c2.svg")
+        let s3 = std.path.join(dir, "c3.svg")
+        let p0 = std.path.join(dir, "c0.png")
+        let p1 = std.path.join(dir, "c1.png")
+        let p2 = std.path.join(dir, "c2.png")
+        let p3 = std.path.join(dir, "c3.png")
+        let ps = std.path.join(dir, "single.png")
+
+        assert smp_write_file(s0, smp_sample_svg(320u32, 320u32, "#1e293b", "One"))
+        assert smp_write_file(s1, smp_sample_svg(320u32, 400u32, "#0f766e", "Two"))
+        assert smp_write_file(s2, smp_sample_svg(480u32, 270u32, "#7c2d12", "Three"))
+        assert smp_write_file(s3, smp_sample_svg(240u32, 426u32, "#4338ca", "Four"))
+
+        // Single convenience wrapper
+        let .Ok(single_res) = rasterize_svg_to_png(s0.clone(), ps.clone()) else { assert false; return }
+        assert single_res.ok
+        let .Ok(info_s) = (try bloodkit.visual.inspect_png_file(ps)) else { assert false; return }
+        assert info_s.width == 320u32 && info_s.height == 320u32
+
+        // 4 SVGs rasterized in ONE FFmpeg process
+        let .Ok(batch_res) = rasterize_svg_batch_to_png(
+            [s0.clone(), s1.clone(), s2.clone(), s3.clone()],
+            [p0.clone(), p1.clone(), p2.clone(), p3.clone()],
+        ) else { assert false; return }
+        assert batch_res.ok
+
+        let .Ok(i0) = (try bloodkit.visual.inspect_png_file(p0)) else { assert false; return }
+        let .Ok(i1) = (try bloodkit.visual.inspect_png_file(p1)) else { assert false; return }
+        let .Ok(i2) = (try bloodkit.visual.inspect_png_file(p2)) else { assert false; return }
+        let .Ok(i3) = (try bloodkit.visual.inspect_png_file(p3)) else { assert false; return }
+        assert i0.width == 320u32 && i0.height == 320u32
+        assert i1.width == 320u32 && i1.height == 400u32
+        assert i2.width == 480u32 && i2.height == 270u32
+        assert i3.width == 240u32 && i3.height == 426u32
+    }
+}
+
+test "cl-2f64: whisper-ctranslate2 args, model dir resolution, sandboxed stub, and JSON parsing" {
+    // Pure argv validation
+    let .Ok(argv) = build_whisper_ctranslate2_args("/tmp/audio.wav", "/tmp/out", "/tmp/model") else { assert false; return }
+    assert argv.len() == 15u64
+    assert argv[0u64] == "--model_directory" && argv[1u64] == "/tmp/model"
+    assert argv[2u64] == "--local_files_only" && argv[3u64] == "True"
+    assert argv[4u64] == "--output_dir" && argv[5u64] == "/tmp/out"
+    assert argv[6u64] == "--output_format" && argv[7u64] == "json"
+    assert argv[8u64] == "--word_timestamps" && argv[9u64] == "True"
+    assert argv[10u64] == "--compute_type" && argv[11u64] == "int8"
+    assert argv[12u64] == "--device" && argv[13u64] == "cpu"
+    assert argv[14u64] == "/tmp/audio.wav"
+
+    assert build_whisper_ctranslate2_args("../bad.wav", "/tmp/out", "/tmp/model").is_err()
+    assert build_whisper_ctranslate2_args("/tmp/audio.wav", "/tmp/../out", "/tmp/model").is_err()
+    assert build_whisper_ctranslate2_args("/tmp/audio.wav", "/tmp/out", "http://127.0.0.1/m").is_err()
+    assert build_whisper_ctranslate2_args("-f", "/tmp/out", "/tmp/model").is_err()
+    assert build_whisper_ctranslate2_args("/tmp/a;rm.wav", "/tmp/out", "/tmp/model").is_err()
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-ct2-")?
+        defer { let _ = try td.close() }
+        let dir = td.path()
+
+        let home_a = std.path.join(dir, "home_a")
+        let home_b = std.path.join(dir, "home_b")
+        let home_empty = std.path.join(dir, "home_empty")
+        let zeny_default = std.path.join(home_a, ".local/share/whisper-models/faster-whisper-tiny")
+        let hb_default = std.path.join(home_b, ".cache/hollyblood/models/faster-whisper-tiny")
+        let env_hb = std.path.join(dir, "env_hb_model")
+        let env_zeny = std.path.join(dir, "env_zeny_model")
+        let not_a_dir = std.path.join(dir, "not_a_dir.bin")
+        std.sys.Fs.make_dir_all(zeny_default)?
+        std.sys.Fs.make_dir_all(hb_default)?
+        std.sys.Fs.make_dir_all(env_hb)?
+        std.sys.Fs.make_dir_all(env_zeny)?
+        std.sys.Fs.make_dir_all(home_empty)?
+        assert smp_write_file(not_a_dir, "file-not-dir")
+
+        // Precedence: HOLLYBLOOD_WHISPER_MODEL_DIR > ZENY_WHISPER_MODEL_DIR > ~/.local/share/... > ~/.cache/hollyblood/...
+        provide { SpineParityEnv(home_a, env_hb, env_zeny, "") } {
+            assert resolve_whisper_ctranslate2_model_dir() == env_hb
+        }
+        provide { SpineParityEnv(home_a, "", env_zeny, "") } {
+            assert resolve_whisper_ctranslate2_model_dir() == env_zeny
+        }
+        provide { SpineParityEnv(home_a, "", "", "") } {
+            assert resolve_whisper_ctranslate2_model_dir() == zeny_default
+        }
+        provide { SpineParityEnv(home_b, "", "", "") } {
+            assert resolve_whisper_ctranslate2_model_dir() == hb_default
+        }
+        // Rejects unsafe env path and regular file (not dir), falls through cleanly to ""
+        provide { SpineParityEnv(home_empty, "../etc", not_a_dir, "") } {
+            assert resolve_whisper_ctranslate2_model_dir().is_empty()
+        }
+
+        // Sandboxed execution with fake whisper-ctranslate2 stub script
+        let audio = std.path.join(dir, "clip.wav")
+        assert smp_write_file(audio, "RIFF-stub-audio")
+        let argv_log = std.path.join(dir, "ct2_argv.log")
+        let stub = std.path.join(dir, "whisper-ctranslate2-stub")
+        let ct2_json = "{\"segments\":[{\"start\":0.0,\"end\":1.7,\"text\":\" Stop um scrolling!\",\"words\":[{\"word\":\" Stop\",\"start\":0.10,\"end\":0.35,\"probability\":0.98},{\"word\":\" um,\",\"start\":0.40,\"end\":0.55,\"probability\":0.81},{\"word\":\" scrolling!\",\"start\":1.20,\"end\":1.65,\"probability\":0.97}]}]}"
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '${argv_log}'\nout=\"\"\nwhile [ \"$$#\" -gt 0 ]; do\n  if [ \"$$1\" = \"--output_dir\" ]; then out=\"$$2\"; fi\n  shift\ndone\n[ -n \"$$out\" ] || exit 4\nprintf '%s' '${ct2_json}' > \"$$out/clip.json\"\n"
+        assert smp_install_script(stub, script)
+
+        let out_dir = std.path.join(dir, "nested/transcript_out")
+        let .Ok(res) = run_whisper_ctranslate2_transcribe_with(stub.clone(), env_hb.clone(), audio.clone(), out_dir.clone()) else { assert false; return }
+        assert res.ok
+        let logged = smp_read_file(argv_log)
+        assert logged.contains("--model_directory\n${env_hb}\n")
+        assert logged.contains("--local_files_only\nTrue\n")
+        assert logged.contains("--output_dir\n${out_dir}\n")
+        assert logged.contains("--word_timestamps\nTrue\n")
+        assert logged.contains("--compute_type\nint8\n")
+        assert logged.contains("${audio}\n")
+
+        // Verify whisper-ctranslate2 JSON output parses cleanly via both parse_whisper_json_words & parse_whisper_cpp_json
+        let emitted = smp_read_file(std.path.join(out_dir, "clip.json"))
+        let .Ok(words) = parse_whisper_json_words(emitted) else { assert false; return }
+        assert words.len() == 3u64
+        assert words[0u64].text == "Stop" && words[0u64].start_ms == 100u64 && words[0u64].end_ms == 350u64
+        assert words[1u64].text == "um," && words[1u64].is_filler
+        assert words[2u64].text == "scrolling!" && words[2u64].start_ms == 1200u64 && words[2u64].end_ms == 1650u64
+        let .Ok(via_cpp) = parse_whisper_cpp_json(emitted) else { assert false; return }
+        assert via_cpp == words
+
+        // Env-driven run_whisper_ctranslate2_transcribe works end-to-end too
+        let out_dir2 = std.path.join(dir, "nested2/out")
+        provide { SpineParityEnv(home_empty, "", env_zeny, stub) } {
+            let .Ok(res2) = run_whisper_ctranslate2_transcribe(audio.clone(), out_dir2.clone()) else { assert false; return }
+            assert res2.ok && fs_path_exists(std.path.join(out_dir2, "clip.json"))
+        }
+
+        // Negative validation cases
+        assert run_whisper_ctranslate2_transcribe_with(stub.clone(), env_hb.clone(), "../bad.wav", out_dir.clone()).is_err()
+        assert run_whisper_ctranslate2_transcribe_with(stub.clone(), env_hb.clone(), std.path.join(dir, "missing.wav"), out_dir.clone()).is_err()
+        assert run_whisper_ctranslate2_transcribe_with(stub.clone(), env_hb.clone(), dir.clone(), out_dir.clone()).is_err()
+        assert run_whisper_ctranslate2_transcribe_with(stub.clone(), not_a_dir, audio.clone(), out_dir.clone()).is_err()
+        assert run_whisper_ctranslate2_transcribe_with("", env_hb.clone(), audio.clone(), out_dir.clone()).is_err()
+        assert run_whisper_ctranslate2_transcribe_with("/bin/sh", env_hb.clone(), audio.clone(), out_dir.clone()).is_err()
+
+        let fail_stub = std.path.join(dir, "whisper-fail")
+        assert smp_install_script(fail_stub, "#!/bin/sh\necho 'boom' >&2\nexit 7\n")
+        assert run_whisper_ctranslate2_transcribe_with(fail_stub, env_hb, audio, out_dir) is .Err(fe) && fe.contains("boom")
+    }
+}
+
+test "cl-2f64: stitch_hook_and_body validates paths, never stream-copies, and re-encodes mismatched clips" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-stitch-reenc-")?
+        defer { let _ = try td.close() }
+        let dir = td.path()
+
+        let hook_dummy = std.path.join(dir, "h.mp4")
+        let body_dummy = std.path.join(dir, "b.mp4")
+        let out_dummy = std.path.join(dir, "o.mp4")
+        let sym = std.path.join(dir, "sym.mp4")
+        let hard = std.path.join(dir, "hard.mp4")
+
+        // Validation before files exist (trimmed same-path check must fire before missing-file error)
+        assert stitch_hook_and_body("../bad.mp4", body_dummy, out_dummy).is_err()
+        assert stitch_hook_and_body(" /tmp/a.mp4 ", "/tmp/b.mp4", "/tmp/a.mp4") is .Err(m1) && m1.contains("must differ")
+        assert stitch_hook_and_body("/tmp/a.mp4", " /tmp/b.mp4 ", "/tmp/b.mp4") is .Err(m2) && m2.contains("must differ")
+        assert stitch_hook_and_body(hook_dummy, body_dummy, out_dummy).is_err()
+
+        assert smp_write_file(hook_dummy, "keep-hook")
+        assert smp_write_file(body_dummy, "keep-body")
+        assert symlink_path(hook_dummy, sym)
+        let ln = resolve_binary("ln", "/bin/ln")
+        assert bloodkit.proc.run_sandboxed(make_media_proc_policy(ln, 10_000u64), ln, [body_dummy.clone(), hard.clone()]).ok
+
+        assert stitch_hook_and_body(hook_dummy, body_dummy, hook_dummy).is_err()
+        assert stitch_hook_and_body(hook_dummy, body_dummy, body_dummy).is_err()
+        assert stitch_hook_and_body(hook_dummy, body_dummy, sym).is_err()
+        assert stitch_hook_and_body(hook_dummy, body_dummy, hard).is_err()
+        assert smp_read_file(hook_dummy) == "keep-hook"
+        assert smp_read_file(body_dummy) == "keep-body"
+
+        // Stub check: even when both clips have identical signatures, stitch_hook_and_body ALWAYS re-encodes (never `-c copy`)
+        let .Some(fx) = make_caps_fixture(dir) else { assert false; return }
+        assert install_probe_fixture(fx, r#"{"streams":[{"codec_type":"video","codec_name":"h264","width":160,"height":90,"time_base":"1/90000"}]}"#)
+        provide { CapsCacheEnv(fx.home, fx.xdg, "") } {
+            assert stitch_hook_and_body(hook_dummy, body_dummy, out_dummy).is_ok()
+            let log = read_log(fx)
+            assert !log.contains("-c copy")
+            assert log.contains("libx264")
+        }
+
+        // Real offline FFmpeg test: mismatched dimensions (160x90 SAR 4:3 + audio) + (240x180 SAR 1:1 silent)
+        let doc = media_doctor()
+        if !doc.ffmpeg_ok || !doc.ffprobe_ok { return }
+
+        let hook_real = std.path.join(dir, "hook_sar43.mp4")
+        let body_real = std.path.join(dir, "body_silent.mp4")
+        let stitched_real = std.path.join(dir, "stitched_reenc.mp4")
+        assert smp_gen_clip(hook_real, 160u32, 90u32, "4/3", 1u32, 440u32, true)
+        assert smp_gen_clip(body_real, 240u32, 180u32, "1/1", 1u32, 0u32, false)
+
+        let .Ok(res) = stitch_hook_and_body(hook_real.clone(), body_real.clone(), stitched_real.clone()) else { assert false; return }
+        assert res.ok
+        let .Ok(info) = probe_media_info(stitched_real) else { assert false; return }
+        assert info.has_video && info.has_audio
+        assert info.width == 212u32 && info.height == 90u32
+        assert info.sar_num == 1u32 && info.sar_den == 1u32
+        assert info.duration_ms >= 1750u64 && info.duration_ms <= 2400u64
+
+        // Strict { Fs, Env, Process } end-to-end proof (zero Clock/Random)
+        if smp_ffmpeg_has_decoder("librsvg") {
+            let cap_svg = std.path.join(dir, "cap.svg")
+            let cap_png = std.path.join(dir, "cap.png")
+            let cap_model = std.path.join(dir, "cap_model")
+            let cap_ct2 = std.path.join(dir, "cap_ct2")
+            let cap_out_dir = std.path.join(dir, "cap_out")
+            let cap_stitch = std.path.join(dir, "cap_stitch.mp4")
+            std.sys.Fs.make_dir_all(cap_model)?
+            assert smp_write_file(cap_svg, smp_sample_svg(128u32, 128u32, "#111827", "Cap"))
+            assert smp_install_script(cap_ct2, "#!/bin/sh\nexit 0\n")
+            let .Ok((r_s, r_c, r_k)) = smp_run_all_fs_env_proc_only(
+                cap_svg, cap_png.clone(), cap_ct2, cap_model, hook_real.clone(), cap_out_dir, hook_real, body_real, cap_stitch.clone(),
+            ) else { assert false; return }
+            assert r_s.ok && r_c.ok && r_k.ok
+            let .Ok(png_info) = (try bloodkit.visual.inspect_png_file(cap_png)) else { assert false; return }
+            assert png_info.width == 128u32 && png_info.height == 128u32
+            assert fs_file_size(cap_stitch) > 1000u64
+        }
+    }
+}
+
+test "cl-2f64: speed benchmark svg batch argv + real batch vs sequential ffmpeg" {
+    provide { std.sys.Host } {
+        let svgs32: Vec<str> = Vec.with_capacity(32u64)
+        let pngs32: Vec<str> = Vec.with_capacity(32u64)
+        let i: u64 = 0u64
+        while i < 32u64 {
+            svgs32.push("/tmp/hollyblood/bench/slide_${i}.svg")
+            pngs32.push("/tmp/hollyblood/bench/slide_${i}.png")
+            i += 1u64
+        }
+        let t0 = std.sys.Clock.now()
+        let iters: u64 = 0u64
+        let acc_len: u64 = 0u64
+        while iters < 2000u64 {
+            let args = build_svg_raster_chunk_args(svgs32.view_of(), pngs32.view_of(), 0u64, 32u64)
+            acc_len += args.len()
+            iters += 1u64
+        }
+        let t1 = std.sys.Clock.now()
+        assert acc_len == 2000u64 * 227u64
+
+        // Benchmark validation + 2-chunk (64-file) batching overhead with real files
+        let td_v = std.r#test.TempDir.with_prefix("hb-svg-vbench-")?
+        defer { let _ = try td_v.close() }
+        let vdir = td_v.path()
+        let v_svgs: Vec<str> = Vec.with_capacity(64u64)
+        let v_pngs: Vec<str> = Vec.with_capacity(64u64)
+        let vi: u64 = 0u64
+        while vi < 64u64 {
+            let sp = std.path.join(vdir, "v_${vi}.svg")
+            assert smp_write_file(sp, smp_sample_svg(32u32, 32u32, "#111827", "V"))
+            v_svgs.push(sp)
+            v_pngs.push(std.path.join(vdir, "v_${vi}.png"))
+            vi += 1u64
+        }
+        let tv0 = std.sys.Clock.now()
+        let vr: u64 = 0u64
+        while vr < 40u64 {
+            let p_idx: u64 = 0u64
+            while p_idx < 64u64 {
+                assert validate_svg_raster_pair(v_svgs[p_idx], v_pngs[p_idx]).is_ok()
+                p_idx += 1u64
+            }
+            vr += 1u64
+        }
+        let tv1 = std.sys.Clock.now()
+
+        let doc = media_doctor()
+        let batch_ms: u64 = 0u64
+        let seq_ms: u64 = 0u64
+        if doc.ffmpeg_ok && smp_ffmpeg_has_decoder("librsvg") {
+            let td = std.r#test.TempDir.with_prefix("hb-svg-bench-")?
+            defer { let _ = try td.close() }
+            let dir = td.path()
+            let svgs: Vec<str> = []
+            let pb: Vec<str> = []
+            let ps: Vec<str> = []
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let sp = std.path.join(dir, "b_${k}.svg")
+                assert smp_write_file(sp, smp_sample_svg(480u32, 480u32, "#1e293b", "B${k}"))
+                svgs.push(sp)
+                pb.push(std.path.join(dir, "batch_${k}.png"))
+                ps.push(std.path.join(dir, "seq_${k}.png"))
+                k += 1u64
+            }
+            let tb0 = std.sys.Clock.now()
+            assert rasterize_svg_batch_to_png(svgs.view_of(), pb.view_of()).is_ok()
+            let tb1 = std.sys.Clock.now()
+            let j: u64 = 0u64
+            while j < 4u64 {
+                assert rasterize_svg_to_png(svgs[j], ps[j]).is_ok()
+                j += 1u64
+            }
+            let tb2 = std.sys.Clock.now()
+            batch_ms = (tb1 - tb0) / 1_000_000u64
+            seq_ms = (tb2 - tb1) / 1_000_000u64
+        }
+        let argv_2k_us = (t1 - t0) / 1000u64
+        let val_2560_us = (tv1 - tv0) / 1000u64
+        std.sys.Stdio.eprintln("BENCH_CL2F64 argv_2k_32_us=${argv_2k_us} val_2560_us=${val_2560_us} svg_batch4_ms=${batch_ms} svg_seq4_ms=${seq_ms}")
+    }
+}

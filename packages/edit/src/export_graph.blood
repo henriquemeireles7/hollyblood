@@ -1,0 +1,427 @@
+namespace hollyblood.edit
+
+pub const MAX_FAST_SEEK_INPUTS: u64 = 64u64
+
+@derive(Eq, Show)
+pub struct FusedSegment {
+    pub source_path: str
+    pub src_width: u32
+    pub src_height: u32
+    pub sar_num: u32 = 1u32
+    pub sar_den: u32 = 1u32
+    pub start_ms: u64
+    pub duration_ms: u64
+    pub has_trim: bool
+    pub has_duration_limit: bool
+    pub has_audio: bool
+    pub speed: f64
+}
+
+@derive(Eq, Show)
+pub struct FusedExportPlan {
+    pub output_path: str
+    pub aspect_ratio: str
+    pub ass_path: str
+    pub normalize_loudness: bool
+    pub target_lufs: f64
+    pub true_peak_dbtp: f64
+    pub lra: f64
+    pub fps: u32
+    pub crf: u32
+    pub preset: str
+    pub enforce_upscale_cap: bool
+    pub otel_log_path: str
+}
+
+priv fn push_stmt(mut fc: str, stmt: str) {
+    if !fc.is_empty() { fc.push(";") }
+    fc.push(stmt)
+}
+
+priv fn is_unit_speed(speed: f64) -> bool {
+    speed >= 0.9999 && speed <= 1.0001
+}
+
+priv fn effective_duration_ms(seg: FusedSegment) -> u64 {
+    if seg.duration_ms == 0u64 { return 100u64 }
+    if !is_unit_speed(seg.speed) && seg.speed > 0.0 {
+        let scaled = std.f64.round(seg.duration_ms.to_f64() / seg.speed).to_u64()
+        return if scaled < 10u64 { 10u64 } else { scaled }
+    }
+    seg.duration_ms
+}
+
+/// Builds a chained FFmpeg `atempo` filter string for any speed in `(0.0, 8.0]`.
+pub fn build_atempo_chain(speed: f64) -> str {
+    if is_unit_speed(speed) || !(speed > 0.0) { return "" }
+    let rem = speed
+    let out = ""
+    let steps: u64 = 0u64
+    while rem > 2.0 && steps < 8u64 {
+        if !out.is_empty() { out.push(",") }
+        out.push("atempo=2.0")
+        rem = rem / 2.0
+        steps += 1u64
+    }
+    while rem < 0.5 && steps < 16u64 {
+        if !out.is_empty() { out.push(",") }
+        out.push("atempo=0.5")
+        rem = rem * 2.0
+        steps += 1u64
+    }
+    if !out.is_empty() { out.push(",") }
+    out.push("atempo=${rem}")
+    out
+}
+
+/// Appends fast input-seeking flags (`-ss`, `-t`) and `-i <source_path>` for one segment.
+pub fn push_segment_input_args(mut args: Vec<str>, seg: FusedSegment, audio_only: bool) {
+    if audio_only {
+        args.push("-vn")
+    }
+    if seg.has_trim && seg.start_ms > 0u64 {
+        args.push("-ss")
+        args.push(format_ms_seconds(seg.start_ms))
+    }
+    if seg.has_duration_limit && seg.duration_ms > 0u64 {
+        args.push("-t")
+        args.push(format_ms_seconds(seg.duration_ms))
+    }
+    args.push("-i")
+    args.push(seg.source_path.clone())
+}
+
+priv fn resolve_ratio_filter(
+    plan: FusedExportPlan,
+    src_w: u32,
+    src_h: u32,
+    sar_num: u32,
+    sar_den: u32,
+) -> Result<str, str> {
+    if plan.enforce_upscale_cap {
+        return build_ratio_filter_checked_sar(plan.aspect_ratio, src_w, src_h, sar_num, sar_den)
+    }
+    build_ratio_filter_for_source_sar(plan.aspect_ratio, src_w, src_h, sar_num, sar_den)
+}
+
+priv fn all_segments_same_resolution(segs: [FusedSegment]) -> bool {
+    if segs.len <= 1u64 { return false }
+    let w0 = segs[0u64].src_width
+    let h0 = segs[0u64].src_height
+    let sar0_num = segs[0u64].sar_num
+    let sar0_den = segs[0u64].sar_den
+    if w0 < 2u32 || h0 < 2u32 { return false }
+    if (w0 % 2u32) != 0u32 || (h0 % 2u32) != 0u32 { return false }
+    if sar0_num == 0u32 || sar0_num != sar0_den { return false }
+    let i: u64 = 1u64
+    while i < segs.len {
+        let s = segs[i]
+        if s.src_width != w0 || s.src_height != h0 || s.sar_num != sar0_num || s.sar_den != sar0_den {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn build_segment_video_node(
+    idx: u64,
+    seg: FusedSegment,
+    plan: FusedExportPlan,
+    defer_scale: bool,
+) -> Result<str, str> {
+    let node = "[${idx}:v]setpts=PTS-STARTPTS"
+    if seg.has_duration_limit && seg.duration_ms > 0u64 {
+        node.push(",trim=duration=${format_ms_seconds(seg.duration_ms)}")
+    }
+    if !is_unit_speed(seg.speed) {
+        node.push(",setpts=PTS/${seg.speed}")
+    }
+    if defer_scale {
+        node.push(",setsar=1,fps=${plan.fps},format=yuv420p[v${idx}]")
+    } else {
+        let ratio_f = resolve_ratio_filter(plan, seg.src_width, seg.src_height, seg.sar_num, seg.sar_den)?
+        node.push(",${ratio_f},fps=${plan.fps},format=yuv420p[v${idx}]")
+    }
+    .Ok(node)
+}
+
+priv fn build_segment_audio_node(in_idx: u64, out_idx: u64, seg: FusedSegment) -> str {
+    if !seg.has_audio {
+        let dur = format_ms_seconds(effective_duration_ms(seg))
+        return "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=${dur},aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a${out_idx}]"
+    }
+    let node = "[${in_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS"
+    if seg.has_duration_limit && seg.duration_ms > 0u64 {
+        node.push(",atrim=duration=${format_ms_seconds(seg.duration_ms)}")
+    }
+    let tempo = build_atempo_chain(seg.speed)
+    if !tempo.is_empty() {
+        node.push(",${tempo},asetpts=PTS-STARTPTS")
+    }
+    node.push("[a${out_idx}]")
+    node
+}
+
+priv fn build_concat_statement(count: u64, has_video: bool, has_audio: bool) -> str {
+    let inputs = ""
+    let i: u64 = 0u64
+    while i < count {
+        if has_video { inputs.push("[v${i}]") }
+        if has_audio { inputs.push("[a${i}]") }
+        i += 1u64
+    }
+    let v_flag = if has_video { "1" } else { "0" }
+    let a_flag = if has_audio { "1" } else { "0" }
+    let outs = ""
+    if has_video { outs.push("[vcat]") }
+    if has_audio { outs.push("[acat]") }
+    "${inputs}concat=n=${count}:v=${v_flag}:a=${a_flag}${outs}"
+}
+
+/// Builds a single-pass fused `-filter_complex` graph that trims, normalizes resolution/SAR/FPS/audio,
+/// synthesizes silence for muted or audio-less clips, concatenates N segments, and chains captions + loudnorm.
+pub fn build_fused_export_filtergraph(
+    segs: [FusedSegment],
+    plan: FusedExportPlan,
+    any_audio: bool,
+    loudnorm_filter: str,
+    include_ass: bool,
+) -> Result<(str, str, str), str> {
+    if segs.is_empty() { return .Err("segments must not be empty") }
+    let defer_scale = all_segments_same_resolution(segs)
+    let fc = ""
+    let i: u64 = 0u64
+    while i < segs.len {
+        push_stmt(mut fc, build_segment_video_node(i, segs[i], plan, defer_scale)?)
+        if any_audio {
+            push_stmt(mut fc, build_segment_audio_node(i, i, segs[i]))
+        }
+        i += 1u64
+    }
+    let v_lbl = "[v0]"
+    let a_lbl = if any_audio { "[a0]" } else { "" }
+    if segs.len > 1u64 {
+        push_stmt(mut fc, build_concat_statement(segs.len, true, any_audio))
+        v_lbl = "[vcat]"
+        a_lbl = if any_audio { "[acat]" } else { "" }
+    }
+    let post_v = ""
+    if defer_scale {
+        let s0 = segs[0u64]
+        post_v.push(resolve_ratio_filter(plan, s0.src_width, s0.src_height, s0.sar_num, s0.sar_den)?)
+    }
+    if include_ass && !plan.ass_path.is_empty() {
+        if !post_v.is_empty() { post_v.push(",") }
+        post_v.push("ass=${escape_ass_filter_path(plan.ass_path)}")
+    }
+    if !post_v.is_empty() {
+        push_stmt(mut fc, "${v_lbl}${post_v}[vout]")
+        v_lbl = "[vout]"
+    }
+    if any_audio && !loudnorm_filter.is_empty() {
+        push_stmt(mut fc, "${a_lbl}${loudnorm_filter},aresample=48000[aout]")
+        a_lbl = "[aout]"
+    }
+    .Ok((fc, v_lbl, a_lbl))
+}
+
+/// Builds a single-input fused export filtergraph for > `MAX_FAST_SEEK_INPUTS` keep ranges
+/// so large EDLs stay single-pass without hitting OS open-file limits.
+pub fn build_single_input_ranges_export_graph(
+    ranges: [KeepRange],
+    info: MediaProbeInfo,
+    plan: FusedExportPlan,
+    loudnorm_filter: str,
+    include_ass: bool,
+) -> Result<(str, str, str), str> {
+    let base_fc = build_trim_concat_filter(ranges, info.has_audio)?
+    let ratio_f = resolve_ratio_filter(plan, info.width, info.height, info.sar_num, info.sar_den)?
+    let fc = base_fc
+    let v_chain = "[vout]${ratio_f},fps=${plan.fps},format=yuv420p"
+    if include_ass && !plan.ass_path.is_empty() {
+        v_chain.push(",ass=${escape_ass_filter_path(plan.ass_path)}")
+    }
+    v_chain.push("[vfinal]")
+    push_stmt(mut fc, v_chain)
+    let a_lbl = ""
+    if info.has_audio {
+        let a_chain = "[aout]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
+        if !loudnorm_filter.is_empty() {
+            a_chain.push(",${loudnorm_filter},aresample=48000")
+        }
+        a_chain.push("[afinal]")
+        push_stmt(mut fc, a_chain)
+        a_lbl = "[afinal]"
+    }
+    .Ok((fc, "[vfinal]", a_lbl))
+}
+
+/// Builds fast-seek `-ss/-t -i` pre-args and `-filter_complex` graph for `trim_and_concat_media`.
+pub fn build_fast_trim_concat_graph(
+    ranges: [KeepRange],
+    has_audio: bool,
+) -> Result<str, str> {
+    if ranges.is_empty() { return .Err("ranges must not be empty") }
+    let fc = ""
+    let i: u64 = 0u64
+    let single = ranges.len == 1u64
+    while i < ranges.len {
+        let r = ranges[i]
+        if r.end_ms <= r.start_ms { return .Err("invalid keep range: end_ms <= start_ms") }
+        let dur = format_ms_seconds(r.end_ms - r.start_ms)
+        let v_out = if single { "[vout]" } else { "[v${i}]" }
+        push_stmt(mut fc, "[${i}:v]setpts=PTS-STARTPTS,trim=duration=${dur}${v_out}")
+        if has_audio {
+            let a_out = if single { "[aout]" } else { "[a${i}]" }
+            push_stmt(mut fc, "[${i}:a]asetpts=PTS-STARTPTS,atrim=duration=${dur}${a_out}")
+        }
+        i += 1u64
+    }
+    if !single {
+        let inputs = ""
+        let j: u64 = 0u64
+        while j < ranges.len {
+            inputs.push("[v${j}]")
+            if has_audio { inputs.push("[a${j}]") }
+            j += 1u64
+        }
+        if has_audio {
+            push_stmt(mut fc, "${inputs}concat=n=${ranges.len}:v=1:a=1[vout][aout]")
+        } else {
+            push_stmt(mut fc, "${inputs}concat=n=${ranges.len}:v=1:a=0[vout]")
+        }
+    }
+    .Ok(fc)
+}
+
+/// Builds audio-only Pass-1 `-vn` pre-args and `-filter_complex` graph for 2-pass BS.1770 loudnorm.
+pub fn build_fused_audio_measure_plan(
+    segs: [FusedSegment],
+    target_lufs: f64,
+    true_peak_dbtp: f64,
+    lra: f64,
+) -> (Vec<str>, str) {
+    let pre: Vec<str> = ["-hide_banner", "-nostats"]
+    let fc = ""
+    let in_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < segs.len {
+        let seg = segs[i]
+        if seg.has_audio {
+            push_segment_input_args(mut pre, seg, true)
+            push_stmt(mut fc, build_segment_audio_node(in_idx, i, seg))
+            in_idx += 1u64
+        } else {
+            push_stmt(mut fc, build_segment_audio_node(0u64, i, seg))
+        }
+        i += 1u64
+    }
+    let a_lbl = "[a0]"
+    if segs.len > 1u64 {
+        push_stmt(mut fc, build_concat_statement(segs.len, false, true))
+        a_lbl = "[acat]"
+    }
+    let m_filt = build_loudnorm_measure_filter(target_lufs, true_peak_dbtp, lra)
+    push_stmt(mut fc, "${a_lbl}${m_filt}[anull]")
+    (pre, fc)
+}
+
+/// Measures BS.1770 loudness across fused segments using audio-only `-vn` Pass-1 (zero video decode),
+/// returning a 2-pass linear `loudnorm` filter or falling back cleanly to 1-pass.
+pub fn resolve_fused_loudnorm_filter(
+    segs: [FusedSegment],
+    plan: FusedExportPlan,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if segs.len == 1u64 && !segs[0u64].has_trim && !segs[0u64].has_duration_limit && is_unit_speed(segs[0u64].speed) && segs[0u64].has_audio {
+        return resolve_loudnorm_filter(segs[0u64].source_path, plan.target_lufs, plan.true_peak_dbtp, plan.lra)
+    }
+    let (pre, fc) = build_fused_audio_measure_plan(segs, plan.target_lufs, plan.true_peak_dbtp, plan.lra)
+    let res = run_ffmpeg_with_script(
+        pre.view_of(),
+        "-/filter_complex",
+        fc,
+        ["-map", "[anull]", "-f", "null", "-"],
+        DEFAULT_FFMPEG_TIMEOUT_MS,
+    )
+    if res.ok {
+        if parse_loudnorm_json(res.stderr) is .Ok(rep) {
+            if rep.input_i > -70.0 && rep.input_tp > -90.0 {
+                return build_loudnorm_apply_filter(plan.target_lufs, plan.true_peak_dbtp, plan.lra, rep)
+            }
+        }
+    }
+    "loudnorm=I=${plan.target_lufs}:TP=${plan.true_peak_dbtp}:LRA=${plan.lra}"
+}
+
+priv struct ProbedSource {
+    path: str
+    info: MediaProbeInfo
+}
+
+/// Probes each unique media source once per export and validates that a video stream is present.
+priv fn probe_unique_source_cached(
+    path: str,
+    mut cache: Vec<ProbedSource>,
+) -> Result<MediaProbeInfo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    for entry in cache {
+        if entry.path == path {
+            return .Ok(entry.info.clone())
+        }
+    }
+    let info = probe_media_info(path)?
+    if !info.has_video || info.width == 0u32 || info.height == 0u32 {
+        return .Err("media source has no valid video stream: ${path}")
+    }
+    cache.push(ProbedSource { path: path.clone(), info: info.clone() })
+    .Ok(info)
+}
+
+/// Validates and resolves `TimelineClip`s into `FusedSegment`s with deduplicated source probing.
+pub fn resolve_timeline_segments(
+    clips: [TimelineClip],
+    output_path: str,
+) -> Result<(Vec<FusedSegment>, bool), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    for c in clips {
+        if c.source_path == output_path {
+            return .Err("output_path must differ from clip source_path")
+        }
+        if !fs_path_exists(c.source_path) {
+            return .Err("clip source not found: ${c.source_path}")
+        }
+    }
+    let cache: Vec<ProbedSource> = []
+    let segs: Vec<FusedSegment> = Vec.with_capacity(clips.len)
+    let any_audio = false
+    for c in clips {
+        let info = probe_unique_source_cached(c.source_path, mut cache)?
+        let has_trim = c.start_ms > 0u64 || c.end_ms > 0u64
+        let eff_end = if !has_trim {
+            info.duration_ms
+        } else if c.end_ms == 0u64 || (info.duration_ms > 0u64 && c.end_ms > info.duration_ms) {
+            info.duration_ms
+        } else {
+            c.end_ms
+        }
+        if has_trim && eff_end <= c.start_ms {
+            return .Err("clip trim range collapsed: ${c.start_ms}..${eff_end}")
+        }
+        let dur_ms = if eff_end > c.start_ms { eff_end - c.start_ms } else { info.duration_ms }
+        let clip_audio = info.has_audio && !c.mute
+        if clip_audio { any_audio = true }
+        segs.push(FusedSegment {
+            source_path: c.source_path.clone(),
+            src_width: info.width,
+            src_height: info.height,
+            sar_num: info.sar_num,
+            sar_den: info.sar_den,
+            start_ms: c.start_ms,
+            duration_ms: dur_ms,
+            has_trim: has_trim,
+            has_duration_limit: c.end_ms > 0u64,
+            has_audio: clip_audio,
+            speed: c.speed,
+        })
+    }
+    .Ok((segs, any_audio))
+}

@@ -1,0 +1,99 @@
+namespace hollyblood.edit
+
+priv fn p11_spec(a: str, b: str, badge: str, out_mp4: str) -> TimelineV2Spec {
+    TimelineV2Spec {
+        id: "p11-two-pass",
+        width: 320u32,
+        height: 180u32,
+        fps: 30u32,
+        tracks: [
+            VideoTrack {
+                id: "base",
+                clips: [
+                    TrackClip { id: "a", source_path: a.clone(), duration_ms: 2000u64 },
+                    TrackClip {
+                        id: "b",
+                        source_path: b.clone(),
+                        duration_ms: 2000u64,
+                        transition_in: TransitionSpec { kind: "dissolve", duration_ms: 400u64, audio_crossfade: true },
+                    },
+                ],
+            },
+            VideoTrack {
+                id: "badge",
+                z_index: 1i32,
+                clips: [
+                    TrackClip {
+                        id: "logo", source_path: badge.clone(), kind: "image", timeline_start_ms: 0u64,
+                        duration_ms: 3600u64, x: 8i32, y: 8i32, width: 64u32, height: 32u32,
+                        fit_mode: "fill", mute: true,
+                    },
+                ],
+            },
+        ],
+        export: ExportSpec { output_path: out_mp4.clone(), aspect_ratio: "16:9", fps: 30u32, crf: 28u32, preset: "ultrafast" },
+    }
+}
+
+priv fn p11_make_av_clip(path: str, pattern: str, freq: u32) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    run_ffmpeg_args([
+        "-y", "-loglevel", "error",
+        "-f", "lavfi", "-i", "${pattern}=size=320x180:rate=30:duration=2",
+        "-f", "lavfi", "-i", "sine=frequency=${freq}:sample_rate=48000:duration=2",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", path.clone(),
+    ], 30_000u64).ok
+}
+
+test "p11 loudness graph: measure pass is audio-only, opens inputs with -vn and logs at info" {
+    let spec = p11_spec("/tmp/a.mp4", "/tmp/b.mp4", "/tmp/badge.png", "/tmp/out.mp4")
+    let measure = build_loudnorm_measure_filter(-14.0, -1.5, 11.0)
+    let .Ok((pre, fc, a_lbl)) = build_timeline_v2_loudness_graph(spec, [], measure) else { assert false; return }
+    assert a_lbl == "[aout]"
+    assert fc.contains("loudnorm=I=-14.0:TP=-1.5:LRA=11.0:print_format=json")
+    assert fc.contains("acrossfade=d=0.400")
+    assert !fc.contains(":v]") && !fc.contains("[vout]") && !fc.contains("xfade=") && !fc.contains("scale=")
+    // Two audio-bearing base clips are inputs; the still badge has no audio and is not opened.
+    let inputs: u64 = 0u64
+    let i: u64 = 0u64
+    while i < pre.len() {
+        if pre[i] == "-i" {
+            inputs += 1u64
+            assert i > 0u64 && pre[i - 1u64] == "-vn"
+        }
+        if pre[i] == "-loglevel" { assert pre[i + 1u64] == "info" }
+        i += 1u64
+    }
+    assert inputs == 2u64
+    for arg in pre { assert arg != "/tmp/badge.png" }
+}
+
+test "p11 e2e: export-v2 with video runs two-pass loudnorm and lands on the loudness target" {
+    provide { std.sys.Host } {
+        let doc = media_doctor()
+        assert doc.ready
+
+        let td = std.r#test.TempDir.with_prefix("hb-p11-ln-")?
+        defer { let _ = try td.close() }
+        let a = std.path.join(td.path(), "a.mp4")
+        let b = std.path.join(td.path(), "b.mp4")
+        let badge = std.path.join(td.path(), "badge.png")
+        let out_mp4 = std.path.join(td.path(), "out.mp4")
+        assert p11_make_av_clip(a, "testsrc2", 330u32)
+        assert p11_make_av_clip(b, "smptebars", 550u32)
+        let r_bg = run_ffmpeg_args([
+            "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=yellow:size=64x32:d=0.1",
+            "-frames:v", "1", badge.clone(),
+        ], 30_000u64)
+        assert r_bg.ok
+
+        let .Ok(res) = render_timeline_v2(p11_spec(a, b, badge, out_mp4)) else { assert false; return }
+        assert res.loudness_normalized
+        assert res.loudnorm_two_pass
+        assert res.width == 320u32 && res.height == 180u32
+        // 2000 + 2000 - 400 = 3600ms
+        assert res.duration_ms >= 3500u64 && res.duration_ms <= 3700u64
+        let .Ok(loud) = measure_loudness(out_mp4) else { assert false; return }
+        assert loud.in_range
+    }
+}

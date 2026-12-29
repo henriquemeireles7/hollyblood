@@ -1,0 +1,15 @@
+Workspace {
+    members: [
+        "packages/core",
+        "packages/edit",
+        "packages/gen",
+        "packages/motion",
+        "packages/cli",
+    ]
+    toolchain: "0.0.23"
+    grants: [
+        Grant { via: ["bloodkit.resilience", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["bloodkit.http", "tls"], caps: [.Fs] }
+        Grant { via: ["bloodkit.http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

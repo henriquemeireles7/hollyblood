@@ -1,0 +1,212 @@
+/// Offline procedural SFX (whoosh, riser, click, impact) mastered to a LUFS target, plus an offset-based
+/// dialogue line mixer. Pure FFmpeg filtergraphs: no network, no paid API, deterministic seeds.
+namespace hollyblood.edit
+
+pub const MAX_SFX_DURATION_MS: u64 = 30_000u64
+pub const MAX_DIALOGUE_MIX_INPUTS: u64 = 64u64
+
+@derive(std.Json, Eq, Show)
+pub struct SfxSpec {
+    pub preset: str = "whoosh"
+    pub duration_ms: u64 = 1500u64
+    pub sample_rate: u32 = 48000u32
+    pub target_lufs: f64 = -14.0
+    pub seed: u32 = 7u32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SfxResult {
+    pub output_path: str
+    pub preset: str
+    pub duration_ms: u64
+    pub file_bytes: u64
+    pub loudness: Option<LoudnessReport>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DialogueMixResult {
+    pub output_path: str
+    pub input_count: u64
+    pub duration_ms: u64
+    pub file_bytes: u64
+    pub loudness: Option<LoudnessReport>
+}
+
+/// Lists the supported procedural SFX presets.
+pub fn sfx_presets() -> Vec<str> {
+    ["whoosh", "riser", "click", "impact"]
+}
+
+/// Validates preset, duration (50..=30000 ms), sample rate (44.1/48 kHz) and LUFS target (-30..=-6).
+pub fn validate_sfx_spec(spec: SfxSpec) -> Result<bool, str> {
+    let p = hollyblood.core.ascii_lower_trim(spec.preset)
+    let known = false
+    for name in sfx_presets() {
+        if name == p { known = true }
+    }
+    if !known { return .Err("unknown sfx preset: ${spec.preset} (expected whoosh|riser|click|impact)") }
+    if spec.duration_ms < 50u64 || spec.duration_ms > MAX_SFX_DURATION_MS {
+        return .Err("sfx duration_ms must be in 50..=${MAX_SFX_DURATION_MS}")
+    }
+    if spec.sample_rate != 44100u32 && spec.sample_rate != 48000u32 {
+        return .Err("sfx sample_rate must be 44100 or 48000")
+    }
+    if !std.f64.is_finite(spec.target_lufs) || spec.target_lufs < -30.0 || spec.target_lufs > -6.0 {
+        return .Err("sfx target_lufs must be in -30..=-6")
+    }
+    .Ok(true)
+}
+
+/// Builds the deterministic FFmpeg source filtergraph for a validated SFX spec, labelled `[aout]`.
+pub fn build_sfx_filter(spec: SfxSpec) -> str {
+    let d = format_ms_seconds(spec.duration_ms)
+    let sr = spec.sample_rate
+    let fade_in = format_ms_seconds((spec.duration_ms * 6u64) / 10u64)
+    let tail = format_ms_seconds((spec.duration_ms * 4u64) / 10u64)
+    let tail_start = fade_in
+    let end_fade = format_ms_seconds(spec.duration_ms - 40u64)
+    let src = match hollyblood.core.ascii_lower_trim(spec.preset) {
+        "riser" => "aevalsrc='0.5*(t/${d})*sin(2*PI*(180+900*(t/${d}))*t)+0.15*(t/${d})*sin(2*PI*(360+1800*(t/${d}))*t)':s=${sr}:d=${d}:c=mono,afade=t=out:st=${end_fade}:d=0.040"
+        "click" => "aevalsrc='0.9*sin(2*PI*2400*t)*exp(-90*t)+0.4*sin(2*PI*5200*t)*exp(-140*t)':s=${sr}:d=${d}:c=mono"
+        "impact" => "aevalsrc='0.9*sin(2*PI*(46+70*exp(-14*t))*t)*exp(-5*t)+0.3*sin(2*PI*1700*t)*exp(-45*t)':s=${sr}:d=${d}:c=mono"
+        _ => "anoisesrc=d=${d}:c=pink:r=${sr}:a=0.6:seed=${spec.seed},highpass=f=280,lowpass=f=4200,afade=t=in:st=0:d=${fade_in},afade=t=out:st=${tail_start}:d=${tail}"
+    }
+    "${src},aformat=channel_layouts=stereo,alimiter=limit=0.9[aout]"
+}
+
+priv fn sfx_codec_args(out_path: str, sample_rate: u32) -> Result<Vec<str>, str> {
+    let lower = hollyblood.core.ascii_lower_trim(out_path)
+    if lower.ends_with(".wav") {
+        return .Ok(["-c:a", "pcm_s16le", "-ar", "${sample_rate}", "-ac", "2", out_path.clone()])
+    }
+    if lower.ends_with(".m4a") {
+        return .Ok(["-c:a", "aac", "-ar", "${sample_rate}", "-ac", "2", "-b:a", "192k", out_path.clone()])
+    }
+    if lower.ends_with(".mp3") {
+        return .Ok(["-c:a", "libmp3lame", "-ar", "${sample_rate}", "-ac", "2", "-b:a", "192k", out_path.clone()])
+    }
+    .Err("unsupported audio extension (expected .wav, .m4a or .mp3): ${out_path}")
+}
+
+/// Masters a temp WAV to `out_path` at `target_lufs` with 2-pass loudnorm, removing the temp file.
+priv fn master_temp_to(tmp_raw: str, out_path: str, target_lufs: f64, sample_rate: u32) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let codec = match sfx_codec_args(out_path, sample_rate) {
+        .Ok(c) => c
+        .Err(e) => {
+            cleanup_temp_file(tmp_raw)
+            return .Err(e)
+        }
+    }
+    let loud_af = resolve_loudnorm_filter(tmp_raw, target_lufs, MAX_TRUE_PEAK_DBTP, TARGET_LRA)
+    let res = run_ffmpeg_with_script(["-y", "-loglevel", "error", "-i", tmp_raw.clone()], "-/filter:a", loud_af, codec.view_of(), DEFAULT_FFMPEG_TIMEOUT_MS)
+    cleanup_temp_file(tmp_raw)
+    if !res.ok {
+        return .Err("ffmpeg loudness master failed: ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    .Ok(true)
+}
+
+/// Synthesizes a procedural SFX offline and masters it to `spec.target_lufs`.
+pub fn synthesize_sfx(spec: SfxSpec, out_path: str) -> Result<SfxResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !is_safe_media_path(out_path) { return .Err("unsafe sfx output path") }
+    let _ = validate_sfx_spec(spec)?
+    let _ = sfx_codec_args(out_path, spec.sample_rate)?
+    let tmp_raw = make_temp_file_path("sfx_raw", "wav")?
+    let raw = run_ffmpeg_with_script(
+        ["-y", "-loglevel", "error"],
+        "-/filter_complex",
+        build_sfx_filter(spec),
+        ["-map", "[aout]", "-c:a", "pcm_s16le", "-ar", "${spec.sample_rate}", "-ac", "2", tmp_raw.clone()],
+        DEFAULT_FFMPEG_TIMEOUT_MS,
+    )
+    if !raw.ok {
+        cleanup_temp_file(tmp_raw)
+        return .Err("ffmpeg sfx synthesis failed: ${raw.stderr.trim()} ${raw.blocked_reason}")
+    }
+    let _ = master_temp_to(tmp_raw, out_path, spec.target_lufs, spec.sample_rate)?
+    .Ok(SfxResult {
+        output_path: out_path.clone(),
+        preset: hollyblood.core.ascii_lower_trim(spec.preset),
+        duration_ms: probe_duration_ms(out_path).ok() ?? spec.duration_ms,
+        file_bytes: fs_file_size(out_path),
+        loudness: measure_loudness(out_path).ok(),
+    })
+}
+
+/// Builds the `adelay` + `amix` filtergraph placing input `i` at `offsets_ms[i]`, labelled `[aout]`.
+pub fn build_dialogue_mix_filter(offsets_ms: [u64]) -> str {
+    let fc = ""
+    let labels = ""
+    let i: u64 = 0u64
+    while i < offsets_ms.len {
+        let off = offsets_ms[i]
+        fc.push("[${i}:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay=${off}|${off}[d${i}];")
+        labels.push("[d${i}]")
+        i += 1u64
+    }
+    "${fc}${labels}amix=inputs=${offsets_ms.len}:duration=longest:normalize=0,alimiter=limit=0.95[aout]"
+}
+
+/// Mixes per-line dialogue audio at their timeline offsets into one mastered track at `target_lufs`.
+pub fn mix_dialogue_lines(
+    paths: [str],
+    offsets_ms: [u64],
+    out_path: str,
+    target_lufs: f64,
+) -> Result<DialogueMixResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    mix_dialogue_bed(paths, offsets_ms, out_path, target_lufs, "")
+}
+
+/// Loops optional room tone at -24 dB under the dialogue, stopping with the last line.
+pub fn mix_dialogue_bed(
+    paths: [str],
+    offsets_ms: [u64],
+    out_path: str,
+    target_lufs: f64,
+    room: str,
+) -> Result<DialogueMixResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !(target_lufs >= -30.0 && target_lufs <= -6.0) { return .Err("mix target must be in -30..-6 LUFS") }
+    if paths.len == 0u64 || paths.len != offsets_ms.len { return .Err("paths and offsets_ms must be non-empty and equal length") }
+    if paths.len > MAX_DIALOGUE_MIX_INPUTS { return .Err("too many dialogue lines to mix (max ${MAX_DIALOGUE_MIX_INPUTS})") }
+    if !is_safe_media_path(out_path) { return .Err("unsafe mix output path") }
+    let _ = sfx_codec_args(out_path, 48000u32)?
+    let pre: Vec<str> = ["-y", "-loglevel", "error"]
+    for p in paths {
+        if p == out_path { return .Err("mix output cannot replace source audio") }
+        if !is_safe_media_path(p) || !fs_path_exists(p) { return .Err("missing or unsafe dialogue line audio: ${p}") }
+        pre.push("-i")
+        pre.push(p.clone())
+    }
+    for off in offsets_ms {
+        if off > 3_600_000u64 { return .Err("dialogue offset exceeds 1 hour") }
+    }
+    let graph = build_dialogue_mix_filter(offsets_ms)
+    if !room.is_empty() {
+        if room == out_path || !is_safe_media_path(room) || !fs_path_exists(room) { return .Err("invalid room tone path") }
+        pre.push("-stream_loop")
+        pre.push("-1")
+        pre.push("-i")
+        pre.push(room.clone())
+        graph = graph.replace("[aout]", "[voice];[${paths.len}:a]volume=-24dB[bed];[voice][bed]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]")
+    }
+    let tmp_raw = make_temp_file_path("dlg_mix", "wav")?
+    let res = run_ffmpeg_with_script(
+        pre.view_of(),
+        "-/filter_complex",
+        graph,
+        ["-map", "[aout]", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", tmp_raw.clone()],
+        DEFAULT_FFMPEG_TIMEOUT_MS,
+    )
+    if !res.ok {
+        cleanup_temp_file(tmp_raw)
+        return .Err("ffmpeg dialogue mix failed: ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    let _ = master_temp_to(tmp_raw, out_path, target_lufs, 48000u32)?
+    .Ok(DialogueMixResult {
+        output_path: out_path.clone(),
+        input_count: paths.len,
+        duration_ms: probe_duration_ms(out_path).ok() ?? 0u64,
+        file_bytes: fs_file_size(out_path),
+        loudness: measure_loudness(out_path).ok(),
+    })
+}

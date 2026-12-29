@@ -1,0 +1,74 @@
+/// Phase 9 shot-boundary detection: FFmpeg `scdet` scene-change scores parsed into exact,
+/// frame-aligned cut timestamps (`edit shots`), used by reframing to hard-snap the crop on cuts.
+namespace hollyblood.edit
+
+pub const DEFAULT_SHOT_THRESHOLD: f64 = 10.0
+pub const MAX_SHOT_BOUNDARIES: u64 = 10_000u64
+
+@derive(std.Json, Eq, Show)
+pub struct ShotBoundary {
+    pub at_ms: u64
+    pub frame: u64
+    pub score: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ShotDetectResult {
+    pub source_path: str
+    pub duration_ms: u64
+    pub fps: f64
+    pub threshold: f64
+    pub boundaries: Vec<ShotBoundary>
+    pub elapsed_ms: u64
+}
+
+priv fn parse_after(line: str, key: str) -> Option<f64> {
+    let parts = line.split(key)
+    if parts.len() < 2u64 { return .None }
+    let tail = parts[1u64].trim()
+    let num = tail.split(",")[0u64].trim()
+    let v: Option<f64> = try std.num.parse_f64(num)
+    v
+}
+
+/// Parses `scdet` log lines (`lavfi.scd.score: S, lavfi.scd.time: T`) into boundaries, snapping
+/// each time to the nearest frame at `fps` and dropping duplicates and the t=0 frame.
+pub fn parse_scdet_log(log: str, fps: f64) -> Vec<ShotBoundary> {
+    let out: Vec<ShotBoundary> = []
+    let rate = if fps > 0.0 && fps <= 240.0 { fps } else { 30.0 }
+    for line in log.split("\n") {
+        if !line.contains("lavfi.scd.time:") { continue }
+        let .Some(t) = parse_after(line, "lavfi.scd.time:") else { continue }
+        let score = parse_after(line, "lavfi.scd.score:") ?? 0.0
+        if !(t > 0.0) || t > 86400.0 || !(score >= 0.0 && score <= 100.0) { continue }
+        let frame = std.f64.round(t * rate).to_u64()
+        if frame == 0u64 { continue }
+        if out.len() > 0u64 && out[out.len() - 1u64].frame >= frame { continue }
+        out.push(ShotBoundary { at_ms: std.f64.round(frame.to_f64() * 1000.0 / rate).to_u64(), frame: frame, score: score })
+        if out.len() >= MAX_SHOT_BOUNDARIES { break }
+    }
+    out
+}
+
+/// Runs sandboxed `scdet` over the first video stream and returns frame-exact shot boundaries.
+pub fn detect_shots(path: str, threshold: f64) -> Result<ShotDetectResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    if !is_safe_media_path(path) { return .Err("unsafe media path") }
+    if !(threshold > 0.0 && threshold <= 100.0) { return .Err("threshold must be in (0, 100]") }
+    let info = probe_media_info(path)?
+    if !info.has_video { return .Err("input has no video stream") }
+    let res = run_ffmpeg_args([
+        "-hide_banner", "-nostats", "-loglevel", "info", "-i", path.clone(),
+        "-map", "0:v:0", "-an", "-vf", "scale=320:-2,scdet=threshold=${threshold}",
+        "-f", "null", "-",
+    ], DEFAULT_FFMPEG_TIMEOUT_MS)
+    if !res.ok { return .Err("ffmpeg scdet failed: ${res.stderr.trim()} ${res.blocked_reason}") }
+    .Ok(ShotDetectResult {
+        source_path: path.clone(),
+        duration_ms: info.duration_ms,
+        fps: info.fps,
+        threshold: threshold,
+        boundaries: parse_scdet_log(res.stderr, info.fps),
+        elapsed_ms: (std.sys.Clock.now() - t0) / 1_000_000u64,
+    })
+}

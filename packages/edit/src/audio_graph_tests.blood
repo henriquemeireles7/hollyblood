@@ -1,0 +1,587 @@
+namespace hollyblood.edit
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { b - a }
+}
+
+priv fn probe_audio_codec_name(ffprobe_bin: str, media_path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let res = run_ffprobe_args_with_bin(ffprobe_bin, [
+        "-v", "error",
+        "-select_streams", "a:0",
+        "-show_entries", "stream=codec_name",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        media_path.clone(),
+    ], DEFAULT_FFPROBE_TIMEOUT_MS)
+    if !res.ok { return "" }
+    res.stdout.trim()
+}
+
+/// Strict `{ Fs, Env, Process }` capability proof for `cl-42b3`:
+/// callers (like Eddy) must NOT need `std.sys.Clock` or `std.sys.Random`.
+priv fn run_audio_graph_fs_env_proc_only(
+    ffmpeg_bin: str,
+    input_path: str,
+    out_sync: str,
+    out_prog: str,
+) -> Result<(MediaCmdResult, MediaCmdResult), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let g = build_audio_trim_anull_graph("0:a", 250u64, 1250u64, "aout")?
+    let pre_full: [str; 7] = ["-hide_banner", "-nostdin", "-y", "-v", "error", "-i", input_path.clone()]
+    let r_sync = run_audio_filter_graph_with_bin(
+        ffmpeg_bin.clone(),
+        pre_full,
+        g.clone(),
+        ["-map", "[aout]", "-vn", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", out_sync.clone()],
+        30_000u64,
+    )?
+    let r_prog = run_audio_filter_graph_progress_with_bin(
+        ffmpeg_bin,
+        pre_full,
+        g,
+        ["-map", "[aout]", "-vn", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", out_prog.clone()],
+        0u64,
+        { _ => true },
+    )?
+    .Ok((r_sync, r_prog))
+}
+
+test "cl-42b3: typed multi-stage audio graphs compile deterministically across all filter kinds" {
+    // 1. Canonical two-stage atrim + asetpts -> anull graph
+    let .Ok(trim_g) = build_audio_trim_anull_graph("0:a", 500u64, 2000u64, "aout") else { assert false; return }
+    let .Ok(trim_fc) = build_audio_filter_graph(trim_g.clone()) else { assert false; return }
+    assert trim_fc == "[0:a]atrim=start=0.500:end=2.000,asetpts=PTS-STARTPTS[a0];[a0]anull[aout]"
+    assert validate_audio_filter_graph(trim_g).is_ok()
+
+    // Output pad collision avoidance (a0, ac, seg_0) & long 8..32-char pad names (xxh64 path)
+    let .Ok(trim_a0) = build_audio_trim_anull_graph("0:a:0", 0u64, 1000u64, "a0") else { assert false; return }
+    assert build_audio_filter_graph(trim_a0) == .Ok("[0:a:0]atrim=start=0.000:end=1.000,asetpts=PTS-STARTPTS[atrim_mid];[atrim_mid]anull[a0]")
+    let long_pad = "trimmed_audio_stage_0123456789ab"
+    assert long_pad.len() == 32u64
+    let .Ok(trim_long) = build_audio_trim_anull_graph("0:a", 100u64, 900u64, long_pad.clone()) else { assert false; return }
+    assert build_audio_filter_graph(trim_long) == .Ok("[0:a]atrim=start=0.100:end=0.900,asetpts=PTS-STARTPTS[a0];[a0]anull[${long_pad}]")
+    let .Ok(edl_a0) = build_edl_audio_graph(AudioEdlGraphSpec {
+        ranges: [KeepRange { start_ms: 0u64, end_ms: 500u64 }],
+        output_pad: "a0",
+    }) else { assert false; return }
+    assert build_audio_filter_graph(edl_a0) is .Ok(fc_a0) && fc_a0.contains("[seg_0]") && fc_a0.ends_with("[a0]")
+    let .Ok(edl_ac) = build_edl_audio_graph(AudioEdlGraphSpec {
+        ranges: [KeepRange { start_ms: 0u64, end_ms: 500u64 }],
+        output_pad: "ac",
+    }) else { assert false; return }
+    assert build_audio_filter_graph(edl_ac) is .Ok(fc_ac) && fc_ac.contains("[ac_mid]") && fc_ac.ends_with("[ac]")
+
+    // 2. Eddy multi-cut EDL graph with fades, concat, VoicePresence, 2-pass exact-text loudnorm, resample, final atrim
+    let m = LoudnormText {
+        measured_i: "-27.60",
+        measured_tp: "-9.00",
+        measured_lra: "4.30",
+        measured_thresh: "-38.10",
+        measured_offset: "0.03",
+    }
+    let edl_spec = AudioEdlGraphSpec {
+        input_pad: "0:a",
+        ranges: [
+            KeepRange { start_ms: 4867u64, end_ms: 5300u64 },
+            KeepRange { start_ms: 6000u64, end_ms: 12000u64 },
+        ],
+        seek_base_ms: 4851u64,
+        crossfade_ms: 30u64,
+        voice_clean: .Some(.VoicePresence),
+        loudnorm_mode: .None,
+        loudnorm_target: LoudnessTarget {},
+        loudnorm_measured: .Some(m),
+        resample_hz: 48000u32,
+        trim_to_kept: true,
+        output_pad: "aout",
+    }
+    let .Ok(edl_g) = build_edl_audio_graph(edl_spec) else { assert false; return }
+    let .Ok(edl_fc) = build_audio_filter_graph(edl_g) else { assert false; return }
+    assert edl_fc.contains("[0:a]atrim=start=0.016:end=0.449,asetpts=PTS-STARTPTS,afade=t=out:st=0.418:d=0.015[a0];")
+    assert edl_fc.contains("[0:a]atrim=start=1.149:end=7.149,asetpts=PTS-STARTPTS,afade=t=in:st=0.000:d=0.015[a1];")
+    assert edl_fc.contains("[a0][a1]concat=n=2:v=0:a=1[ac];")
+    assert edl_fc.contains("highpass=f=80,afftdn=nr=10:nf=-45:tn=1,equalizer=f=300:t=q:w=1:g=-2,equalizer=f=3000:t=q:w=1.2:g=2.5")
+    assert edl_fc.contains("measured_I=-27.60:measured_TP=-9.00:measured_LRA=4.30:measured_thresh=-38.10:offset=0.03:linear=true")
+    assert edl_fc.ends_with(",aresample=48000,atrim=end=6.433[aout]")
+
+    // 3. Complex multi-stage graph: asplit + anullsrc + adelay + sidechaincompress + amix + volume + aformat + atempo + eq
+    let complex_g = AudioFilterGraph {
+        stages: [
+            AudioFilterStage { inputs: ["0:a"], filters: [.Highpass { freq_hz: 80u32 }, .Lowpass { freq_hz: 12000u32 }, .Asplit { outputs: 2u64 }], outputs: ["sp", "sc"] },
+            AudioFilterStage { inputs: [], filters: [.AnullSrc { sample_rate: 48000u32, channels: 2u32, duration_ms: .Some(1500u64) }, .VolumeDb { gain_db: -6.5 }, .Adelay { delay_ms: 250u64 }, .Atempo { speed: 2.5 }], outputs: ["bed"] },
+            AudioFilterStage { inputs: ["bed", "sc"], filters: [.SidechainCompress { threshold: 0.04, ratio: 6.0, attack_ms: 15.0, release_ms: 250.0 }], outputs: ["duck"] },
+            AudioFilterStage {
+                inputs: ["sp", "duck"],
+                filters: [
+                    .Amix { inputs: 2u64, duration: .First, dropout_transition_ms: 0u64, normalize: false },
+                    .Aformat { sample_fmt: .Fltp, channels: 2u32, sample_rate: .Some(48000u32) },
+                    .Ebur128 { framelog_verbose: false },
+                ],
+                outputs: ["aout"],
+            },
+        ],
+        output_pad: "aout",
+    }
+    let .Ok(complex_fc) = build_audio_filter_graph(complex_g) else { assert false; return }
+    assert complex_fc.contains("[0:a]highpass=f=80,lowpass=f=12000,asplit=2[sp][sc];")
+    assert complex_fc.contains("anullsrc=r=48000:cl=stereo:d=1.500,volume=-6.5dB,adelay=250:all=1,atempo=2.0,atempo=1.25[bed];")
+    assert complex_fc.contains("[bed][sc]sidechaincompress=threshold=0.04:ratio=6:attack=15:release=250[duck];")
+    assert complex_fc.contains("[sp][duck]amix=inputs=2:duration=first:dropout_transition=0.000:normalize=0,aformat=sample_fmts=fltp:channel_layouts=stereo:sample_rates=48000,ebur128=peak=true[aout]")
+}
+
+test "cl-42b3: pad validation, topology checks, parameter bounds, and injection rejection fail closed" {
+    // Valid input & output pads
+    assert is_valid_audio_input_pad("0:a")
+    assert is_valid_audio_input_pad("12:a:1")
+    assert is_valid_audio_input_pad("aout")
+    assert is_valid_audio_input_pad("Trim_01")
+    assert is_valid_audio_output_pad("aout")
+    assert !is_valid_audio_output_pad("0:a")
+
+    // Hostile/malformed pad labels rejected
+    let bad_pads: [str; 15] = [
+        "", "[a0]", "a0;evil", "a0,anull", "0:v", "0:a:0:1", "0:a?", "999:a",
+        "1abc", "_lead", "a b", "a\nb", "a\0b", "a=1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ]
+    for bp in bad_pads {
+        assert !is_valid_audio_input_pad(bp)
+        assert !is_valid_audio_output_pad(bp)
+    }
+
+    // Empty graph & missing/invalid output_pad
+    assert build_audio_filter_graph(AudioFilterGraph { stages: [], output_pad: "aout" }).is_err()
+    assert build_audio_filter_graph(AudioFilterGraph {
+        stages: [AudioFilterStage { inputs: ["0:a"], filters: [.Anull], outputs: ["a0"] }],
+        output_pad: "missing",
+    }).is_err()
+    assert build_audio_filter_graph(AudioFilterGraph {
+        stages: [AudioFilterStage { inputs: ["0:a"], filters: [.Anull], outputs: ["0:a"] }],
+        output_pad: "0:a",
+    }).is_err()
+
+    // Undefined internal input pad (forward ref / cycle)
+    assert build_audio_filter_graph(AudioFilterGraph {
+        stages: [
+            AudioFilterStage { inputs: ["future"], filters: [.Anull], outputs: ["aout"] },
+            AudioFilterStage { inputs: ["0:a"], filters: [.Anull], outputs: ["future"] },
+        ],
+        output_pad: "aout",
+    }).is_err()
+
+    // Duplicate output pad
+    assert build_audio_filter_graph(AudioFilterGraph {
+        stages: [
+            AudioFilterStage { inputs: ["0:a"], filters: [.Anull], outputs: ["dup"] },
+            AudioFilterStage { inputs: ["dup"], filters: [.Anull], outputs: ["dup"] },
+        ],
+        output_pad: "dup",
+    }).is_err()
+
+    // Double consumption of internal pad without Asplit
+    assert build_audio_filter_graph(AudioFilterGraph {
+        stages: [
+            AudioFilterStage { inputs: ["0:a"], filters: [.Anull], outputs: ["m"] },
+            AudioFilterStage { inputs: ["m", "m"], filters: [.Concat { segments: 2u64 }], outputs: ["aout"] },
+        ],
+        output_pad: "aout",
+    }).is_err()
+
+    // Unconsumed dangling intermediate pad
+    assert build_audio_filter_graph(AudioFilterGraph {
+        stages: [
+            AudioFilterStage { inputs: ["0:a"], filters: [.Asplit { outputs: 2u64 }], outputs: ["used", "dangling"] },
+            AudioFilterStage { inputs: ["used"], filters: [.Anull], outputs: ["aout"] },
+        ],
+        output_pad: "aout",
+    }).is_err()
+
+    // Misplaced head-only filter and non-terminal Asplit and arity mismatch
+    assert build_audio_filter_graph(AudioFilterGraph {
+        stages: [AudioFilterStage { inputs: ["0:a"], filters: [.Anull, .Concat { segments: 1u64 }], outputs: ["aout"] }],
+        output_pad: "aout",
+    }).is_err()
+    assert build_audio_filter_graph(AudioFilterGraph {
+        stages: [AudioFilterStage { inputs: ["0:a"], filters: [.Asplit { outputs: 2u64 }, .Anull], outputs: ["a", "b"] }],
+        output_pad: "a",
+    }).is_err()
+    assert build_audio_filter_graph(AudioFilterGraph {
+        stages: [AudioFilterStage { inputs: ["0:a"], filters: [.SidechainCompress { threshold: 0.03, ratio: 4.0, attack_ms: 10.0, release_ms: 100.0 }], outputs: ["aout"] }],
+        output_pad: "aout",
+    }).is_err()
+    assert build_audio_filter_graph(AudioFilterGraph {
+        stages: [AudioFilterStage { inputs: ["0:a"], filters: [.AnullSrc { sample_rate: 48000u32, channels: 2u32, duration_ms: .Some(1000u64) }], outputs: ["aout"] }],
+        output_pad: "aout",
+    }).is_err()
+
+    // Parameter bounds: Atrim, Afade, Volume, Aresample, Aformat, Adelay, Atempo, Highpass, LoudnormTwoPass
+    let bad_filters: Vec<AudioFilter> = [
+        .Atrim { start_ms: .None, end_ms: .None, duration_ms: .None },
+        .Atrim { start_ms: .Some(1000u64), end_ms: .Some(500u64), duration_ms: .None },
+        .Atrim { start_ms: .Some(0u64), end_ms: .Some(1000u64), duration_ms: .Some(500u64) },
+        .Atrim { start_ms: .None, end_ms: .None, duration_ms: .Some(0u64) },
+        .AfadeIn { start_ms: 0u64, duration_ms: 0u64 },
+        .AfadeOut { start_ms: MAX_AUDIO_TIME_MS + 1u64, duration_ms: 100u64 },
+        .VolumeDb { gain_db: -61.0 },
+        .VolumeDb { gain_db: 25.0 },
+        .VolumeDb { gain_db: 0.0 / 0.0 },
+        .Aresample { sample_rate: 100u32 },
+        .Aformat { sample_fmt: .Fltp, channels: 5u32, sample_rate: .None },
+        .Adelay { delay_ms: MAX_AUDIO_OFFSET_MS + 1u64 },
+        .Atempo { speed: 0.0 },
+        .Atempo { speed: 9.0 },
+        .Highpass { freq_hz: 5u32 },
+        .Lowpass { freq_hz: 30_000u32 },
+        .LoudnormTwoPass {
+            target: LoudnessTarget {},
+            measured: LoudnormText { measured_i: "-14.0,aevalsrc=0", measured_tp: "-1.5", measured_lra: "5.0", measured_thresh: "-24.0", measured_offset: "0.0" },
+        },
+    ]
+    for bf in bad_filters {
+        let g = AudioFilterGraph {
+            stages: [AudioFilterStage { inputs: ["0:a"], filters: [bf.clone()], outputs: ["aout"] }],
+            output_pad: "aout",
+        }
+        assert build_audio_filter_graph(g).is_err()
+    }
+
+    // EDL builder edge validation
+    assert build_edl_audio_graph(AudioEdlGraphSpec { ranges: [] }).is_err()
+    assert build_edl_audio_graph(AudioEdlGraphSpec {
+        ranges: [KeepRange { start_ms: 100u64, end_ms: 500u64 }],
+        seek_base_ms: 200u64,
+    }).is_err()
+    assert build_edl_audio_graph(AudioEdlGraphSpec {
+        ranges: [KeepRange { start_ms: 0u64, end_ms: 1000u64 }],
+        loudnorm_mode: .MeasureJson,
+        loudnorm_measured: .Some(LoudnormText { measured_i: "-14", measured_tp: "-1.5", measured_lra: "5", measured_thresh: "-24", measured_offset: "0" }),
+    }).is_err()
+}
+
+test "cl-42b3: run_ffmpeg_args_with_bin still blocks raw semicolon graphs while typed graph API keeps all safety checks" {
+    provide { std.sys.Host } {
+        let doc = media_doctor()
+        assert doc.ready
+        let td = std.r#test.TempDir.with_prefix("hb-42b3-sec-")?
+        defer { let _ = try td.close() }
+        let iso_tmp = std.path.join(td.path(), "tmp")
+        std.sys.Fs.make_dir_all(iso_tmp)?
+
+        // 1. Regression proof: existing run_ffmpeg_args_with_bin STILL rejects raw two-stage ';' graph
+        let raw_two_stage = "[0:a]atrim=start=0.000:end=1.000,asetpts=PTS-STARTPTS[a0];[a0]anull[aout]"
+        let raw_res = run_ffmpeg_args_with_bin(
+            doc.ffmpeg_path.clone(),
+            ["-hide_banner", "-nostdin", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2", "-filter_complex", raw_two_stage, "-map", "[aout]", "-f", "null", "-"],
+            15_000u64,
+        )
+        assert !raw_res.ok
+        assert raw_res.blocked_reason.contains("metacharacter")
+
+        let .Ok(g) = build_audio_trim_anull_graph("0:a", 0u64, 1000u64, "aout") else { assert false; return }
+
+        provide { TempDirEnv(iso_tmp.clone()) } {
+            let before = list_hb_edit_temps(iso_tmp)
+
+            // 2. Shell binaries, symlink-to-shell, missing bins, and directory bins are rejected in both sync and progress runners
+            let .Ok(r_sh) = run_audio_filter_graph_with_bin("/bin/sh", [], g.clone(), [], 5_000u64) else { assert false; return }
+            assert !r_sh.ok && !r_sh.blocked_reason.is_empty()
+            let .Ok(r_sh_p) = run_audio_filter_graph_progress_with_bin("/bin/sh", [], g.clone(), [], 5_000u64, { _ => true }) else { assert false; return }
+            assert !r_sh_p.ok && !r_sh_p.blocked_reason.is_empty()
+            let sh_link = std.path.join(td.path(), "fake-ffmpeg-to-sh")
+            assert symlink_path("/bin/sh", sh_link)
+            let .Ok(r_sh_sym) = run_audio_filter_graph_with_bin(sh_link.clone(), [], g.clone(), [], 5_000u64) else { assert false; return }
+            assert !r_sh_sym.ok
+            let .Ok(r_sh_sym_p) = run_audio_filter_graph_progress_with_bin(sh_link, [], g.clone(), [], 5_000u64, { _ => true }) else { assert false; return }
+            assert !r_sh_sym_p.ok
+            let .Ok(r_miss) = run_audio_filter_graph_progress_with_bin("/nonexistent/ffmpeg", [], g.clone(), [], 5_000u64, { _ => true }) else { assert false; return }
+            assert !r_miss.ok
+
+            // 3. Metacharacters and '..' traversal in pre_args/post_args are rejected in both sync and progress runners
+            let .Ok(r_meta) = run_audio_filter_graph_with_bin(doc.ffmpeg_path.clone(), ["-i", "/tmp/a;id.mp4"], g.clone(), ["-f", "null", "-"], 5_000u64) else { assert false; return }
+            assert !r_meta.ok && r_meta.blocked_reason.contains("metacharacter")
+            let .Ok(r_meta_p) = run_audio_filter_graph_progress_with_bin(doc.ffmpeg_path.clone(), ["-i", "/tmp/a|id.mp4"], g.clone(), ["-f", "null", "-"], 5_000u64, { _ => true }) else { assert false; return }
+            assert !r_meta_p.ok && r_meta_p.blocked_reason.contains("metacharacter")
+            let .Ok(r_trav) = run_audio_filter_graph_progress_with_bin(doc.ffmpeg_path.clone(), ["-i", "/tmp/../etc/passwd"], g.clone(), ["-f", "null", "-"], 5_000u64, { _ => true }) else { assert false; return }
+            assert !r_trav.ok && r_trav.blocked_reason.contains("traversal")
+
+            // 4. Duplicate -filter_complex / -lavfi / -af / -filter:a flags in caller args are rejected fail-closed
+            assert run_audio_filter_graph_with_bin(doc.ffmpeg_path.clone(), ["-filter_complex", "anull"], g.clone(), [], 5_000u64).is_err()
+            assert run_audio_filter_graph_with_bin(doc.ffmpeg_path.clone(), [], g.clone(), ["-af", "anull"], 5_000u64).is_err()
+            assert run_audio_filter_graph_progress_with_bin(doc.ffmpeg_path.clone(), [], g.clone(), ["-lavfi", "anull"], 5_000u64, { _ => true }).is_err()
+            assert run_audio_filter_graph_progress_with_bin(doc.ffmpeg_path.clone(), [], g.clone(), ["-filter:a", "anull"], 5_000u64, { _ => true }).is_err()
+
+            // 5. Unsupported script flags are rejected fail-closed
+            assert !run_ffmpeg_with_script_with_bin(doc.ffmpeg_path.clone(), [], "-filter_complex", "[0:a]anull[aout]", [], 5_000u64).ok
+            assert !run_ffmpeg_with_script_progress_with_bin(doc.ffmpeg_path.clone(), [], "-af", "[0:a]anull[aout]", [], 5_000u64, { _ => true }).ok
+
+            // Zero temp filter scripts leaked on any rejected invocation
+            let after = list_hb_edit_temps(iso_tmp)
+            assert count_leaked_temps(before.view_of(), after.view_of()) == 0u64
+        }
+    }
+}
+
+test "cl-42b3: live ffmpeg/ffprobe parity with Eddy on two-stage trim+anull and multi-cut EDL export, overrides, progress, and cancel" {
+    provide { std.sys.Host } {
+        let doc = media_doctor()
+        assert doc.ready
+
+        let td = std.r#test.TempDir.with_prefix("hb-42b3-live-")?
+        defer { let _ = try td.close() }
+        let iso_tmp = std.path.join(td.path(), "tmp")
+        std.sys.Fs.make_dir_all(iso_tmp)?
+
+        // Generate 3s 48kHz stereo clip (video + 440Hz sine) offline
+        let src_mp4 = std.path.join(td.path(), "src.mp4")
+        let gen = run_ffmpeg_args_with_bin(doc.ffmpeg_path.clone(), [
+            "-hide_banner", "-nostdin", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=3",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "160k",
+            src_mp4.clone(),
+        ], 30_000u64)
+        assert gen.ok
+
+        provide { TempDirEnv(iso_tmp.clone()) } {
+            let before_temps = list_hb_edit_temps(iso_tmp)
+
+            // 1. Two-stage atrim + anull via typed graph API (sync + progress) vs Eddy baseline
+            let out_typed = std.path.join(td.path(), "trim_anull_typed.m4a")
+            let out_prog = std.path.join(td.path(), "trim_anull_prog.m4a")
+            let out_eddy = std.path.join(td.path(), "trim_anull_eddy.m4a")
+
+            let .Ok(trim_g) = build_audio_trim_anull_graph("0:a", 500u64, 2000u64, "aout") else { assert false; return }
+            let .Ok(r_typed) = run_audio_filter_graph_with_bin(
+                doc.ffmpeg_path.clone(),
+                ["-hide_banner", "-nostdin", "-y", "-v", "error", "-i", src_mp4.clone()],
+                trim_g.clone(),
+                ["-map", "[aout]", "-vn", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-movflags", "+faststart", out_typed.clone()],
+                30_000u64,
+            ) else { assert false; return }
+            assert r_typed.ok
+
+            let prog_seen: Vec<u64> = []
+            let .Ok(r_prog) = run_audio_filter_graph_progress_with_bin(
+                doc.ffmpeg_path.clone(),
+                ["-hide_banner", "-nostdin", "-y", "-v", "error", "-i", src_mp4.clone()],
+                trim_g,
+                ["-map", "[aout]", "-vn", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-movflags", "+faststart", out_prog.clone()],
+                0u64,
+                { ms => prog_seen.push(ms); true },
+            ) else { assert false; return }
+            assert r_prog.ok
+            assert prog_seen.len() >= 1u64
+
+            // Eddy-style direct ffmpeg invocation on the exact same two-stage trim + anull graph
+            let eddy_cmd = std.sys.argv_command([
+                doc.ffmpeg_path.clone(),
+                "-hide_banner", "-nostdin", "-y", "-v", "error",
+                "-i", src_mp4.clone(),
+                "-filter_complex", "[0:a]atrim=start=0.500:end=2.000,asetpts=PTS-STARTPTS[a0];[a0]anull[aout]",
+                "-map", "[aout]", "-vn", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-movflags", "+faststart",
+                out_eddy.clone(),
+            ])
+            bloodkit.proc.scrub_child_env(mut eddy_cmd)
+            let eddy_out = std.sys.Process.run(eddy_cmd)?
+            assert eddy_out.status is .Code { code } && code == 0u8
+
+            let .Ok(info_typed) = probe_media_info_with_bin(doc.ffprobe_path.clone(), out_typed.clone()) else { assert false; return }
+            let .Ok(info_prog) = probe_media_info_with_bin(doc.ffprobe_path.clone(), out_prog.clone()) else { assert false; return }
+            let .Ok(info_eddy) = probe_media_info_with_bin(doc.ffprobe_path.clone(), out_eddy.clone()) else { assert false; return }
+            assert info_typed.has_audio && !info_typed.has_video
+            assert info_typed.sample_rate == info_eddy.sample_rate && info_typed.sample_rate == 48000u32
+            assert info_typed.channels == info_eddy.channels && info_typed.channels == 2u32
+            assert info_prog.sample_rate == info_eddy.sample_rate && info_prog.channels == info_eddy.channels
+            assert abs_diff_u64(info_typed.duration_ms, 1500u64) <= 60u64
+            assert abs_diff_u64(info_typed.duration_ms, info_eddy.duration_ms) <= 10u64
+            assert abs_diff_u64(info_prog.duration_ms, info_eddy.duration_ms) <= 10u64
+            assert probe_audio_codec_name(doc.ffprobe_path.clone(), out_typed) == "aac"
+            assert probe_audio_codec_name(doc.ffprobe_path.clone(), out_eddy) == "aac"
+
+            // 2. Eddy multi-cut EDL audio export parity (2 cuts -> 2000ms kept, VoicePresence + 2-pass loudnorm)
+            let ranges: Vec<KeepRange> = [
+                KeepRange { start_ms: 0u64, end_ms: 800u64 },
+                KeepRange { start_ms: 1600u64, end_ms: 2800u64 },
+            ]
+            let .Ok(p1_g) = build_edl_audio_graph(AudioEdlGraphSpec {
+                input_pad: "0:a",
+                ranges: ranges.clone(),
+                crossfade_ms: 30u64,
+                voice_clean: .Some(.VoicePresence),
+                loudnorm_mode: .MeasureJson,
+                resample_hz: 0u32,
+                trim_to_kept: false,
+                output_pad: "aout",
+            }) else { assert false; return }
+            let .Ok(r_p1) = run_audio_filter_graph_with_bin(
+                doc.ffmpeg_path.clone(),
+                ["-hide_banner", "-nostdin", "-nostats", "-v", "info", "-i", src_mp4.clone()],
+                p1_g,
+                ["-map", "[aout]", "-f", "null", "-"],
+                30_000u64,
+            ) else { assert false; return }
+            assert r_p1.ok
+            let .Ok(measured) = parse_loudnorm_text(r_p1.stderr) else { assert false; return }
+
+            let .Ok(p2_g) = build_edl_audio_graph(AudioEdlGraphSpec {
+                input_pad: "0:a",
+                ranges: ranges,
+                crossfade_ms: 30u64,
+                voice_clean: .Some(.VoicePresence),
+                loudnorm_mode: .None,
+                loudnorm_measured: .Some(measured.clone()),
+                resample_hz: 48000u32,
+                trim_to_kept: true,
+                output_pad: "aout",
+            }) else { assert false; return }
+            let out_edl_hb = std.path.join(td.path(), "edl_hb.m4a")
+            let out_edl_eddy = std.path.join(td.path(), "edl_eddy.m4a")
+            let .Ok(r_p2) = run_audio_filter_graph_progress_with_bin(
+                doc.ffmpeg_path.clone(),
+                ["-hide_banner", "-nostdin", "-y", "-v", "error", "-i", src_mp4.clone()],
+                p2_g,
+                ["-map", "[aout]", "-vn", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-movflags", "+faststart", out_edl_hb.clone()],
+                0u64,
+                { _ => true },
+            ) else { assert false; return }
+            assert r_p2.ok
+
+            // Eddy's exact filtergraph string on the same source & measured loudnorm
+            let eddy_edl_fc = "[0:a]atrim=start=0.000:end=0.800,asetpts=PTS-STARTPTS,afade=t=out:st=0.785:d=0.015[a0];[0:a]atrim=start=1.600:end=2.800,asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.015[a1];[a0][a1]concat=n=2:v=0:a=1[ac];[ac]highpass=f=80,afftdn=nr=10:nf=-45:tn=1,equalizer=f=300:t=q:w=1:g=-2,equalizer=f=3000:t=q:w=1.2:g=2.5,loudnorm=I=-14:TP=-1.5:LRA=11:measured_I=${measured.measured_i}:measured_TP=${measured.measured_tp}:measured_LRA=${measured.measured_lra}:measured_thresh=${measured.measured_thresh}:offset=${measured.measured_offset}:linear=true,aresample=48000,atrim=end=2.000[aout]"
+            let eddy_edl_cmd = std.sys.argv_command([
+                doc.ffmpeg_path.clone(),
+                "-hide_banner", "-nostdin", "-y", "-v", "error",
+                "-i", src_mp4.clone(),
+                "-filter_complex", eddy_edl_fc,
+                "-map", "[aout]", "-vn", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-movflags", "+faststart",
+                out_edl_eddy.clone(),
+            ])
+            bloodkit.proc.scrub_child_env(mut eddy_edl_cmd)
+            let eddy_edl_out = std.sys.Process.run(eddy_edl_cmd)?
+            assert eddy_edl_out.status is .Code { code } && code == 0u8
+
+            let .Ok(i_hb) = probe_media_info_with_bin(doc.ffprobe_path.clone(), out_edl_hb.clone()) else { assert false; return }
+            let .Ok(i_ed) = probe_media_info_with_bin(doc.ffprobe_path.clone(), out_edl_eddy.clone()) else { assert false; return }
+            assert i_hb.has_audio && !i_hb.has_video
+            assert i_hb.sample_rate == i_ed.sample_rate && i_hb.sample_rate == 48000u32
+            assert i_hb.channels == i_ed.channels && i_hb.channels == 2u32
+            assert abs_diff_u64(i_hb.duration_ms, 2000u64) <= 60u64
+            assert abs_diff_u64(i_hb.duration_ms, i_ed.duration_ms) <= 10u64
+            let .Ok(ln_hb) = measure_loudness(out_edl_hb.clone()) else { assert false; return }
+            let .Ok(ln_ed) = measure_loudness(out_edl_eddy.clone()) else { assert false; return }
+            assert is_lufs_in_range(ln_hb.input_i)
+            assert std.f64.abs(ln_hb.input_i - ln_ed.input_i) <= 0.25
+            std.sys.Stdio.eprintln("PARITY_CL42B3 trim_anull_hb=${info_typed.duration_ms}ms/${info_typed.sample_rate}Hz/${info_typed.channels}ch trim_anull_prog=${info_prog.duration_ms}ms trim_anull_eddy=${info_eddy.duration_ms}ms/${info_eddy.sample_rate}Hz/${info_eddy.channels}ch edl_hb=${i_hb.duration_ms}ms/${ln_hb.input_i}LUFS edl_eddy=${i_ed.duration_ms}ms/${ln_ed.input_i}LUFS")
+
+            // 3. Strict {Fs, Env, Process} capability proof + caller binary override + env secret scrub
+            let cap_sync = std.path.join(td.path(), "cap_sync.m4a")
+            let cap_prog = std.path.join(td.path(), "cap_prog.m4a")
+            let .Ok((cs, cp)) = run_audio_graph_fs_env_proc_only(doc.ffmpeg_path.clone(), src_mp4.clone(), cap_sync.clone(), cap_prog.clone()) else { assert false; return }
+            assert cs.ok && cp.ok && fs_file_size(cap_sync) > 500u64 && fs_file_size(cap_prog) > 500u64
+
+            let wrapper = std.path.join(td.path(), "eddy-ffmpeg-wrapper")
+            let wrapper_script = "#!/bin/sh\nif [ -n \"$$STRIPE_SECRET_KEY\" ]; then echo LEAKED >&2; exit 9; fi\nexec '${doc.ffmpeg_path}' \"$$@\"\n"
+            assert make_exec_script(wrapper, wrapper_script)
+            let out_ov = std.path.join(td.path(), "override.m4a")
+            provide { OverrideEnv("EDDY_FFMPEG", wrapper.clone(), "", "") } {
+                let resolved_bin = resolve_binary_env("ffmpeg", "EDDY_FFMPEG", "/usr/bin/ffmpeg")
+                assert resolved_bin == wrapper
+                provide { OverrideEnv("STRIPE_SECRET_KEY", "sk_test_must_not_leak_42b3", "", "") } {
+                    let .Ok(ov_g) = build_audio_trim_anull_graph("0:a", 0u64, 500u64, "aout") else { assert false; return }
+                    let .Ok(r_ov) = run_audio_filter_graph_progress_with_bin(
+                        resolved_bin,
+                        ["-hide_banner", "-nostdin", "-y", "-v", "error", "-i", src_mp4.clone()],
+                        ov_g,
+                        ["-map", "[aout]", "-vn", "-c:a", "aac", "-ar", "48000", out_ov.clone()],
+                        15_000u64,
+                        { _ => true },
+                    ) else { assert false; return }
+                    assert r_ov.ok && !r_ov.stderr.contains("LEAKED")
+                }
+            }
+
+            // 4. Progress cancellation kills process group and cleans up temp script
+            let .Ok(long_g) = build_audio_trim_anull_graph("0:a", 0u64, 600_000u64, "aout") else { assert false; return }
+            let cancel_out = std.path.join(td.path(), "cancelled.m4a")
+            let t0 = std.sys.Clock.now()
+            let .Ok(r_cancel) = run_audio_filter_graph_progress_with_bin(
+                doc.ffmpeg_path.clone(),
+                ["-hide_banner", "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=600"],
+                long_g,
+                ["-map", "[aout]", "-c:a", "aac", "-b:a", "160k", cancel_out],
+                0u64,
+                { _ => false },
+            ) else { assert false; return }
+            let cancel_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+            assert !r_cancel.ok && r_cancel.blocked_reason == "cancelled" && cancel_ms < 4_000u64
+
+            // Zero leaked temp filter scripts across all live runs + cancel
+            let after_temps = list_hb_edit_temps(iso_tmp)
+            assert count_leaked_temps(before_temps.view_of(), after_temps.view_of()) == 0u64
+        }
+    }
+}
+
+test "cl-42b3: speed benchmark for audio graph build and validation" {
+    provide { std.sys.Host } {
+        let .Ok(g_trim) = build_audio_trim_anull_graph("0:a", 500u64, 2000u64, "aout") else { assert false; return }
+        let ranges16: Vec<KeepRange> = Vec.with_capacity(16u64)
+        let r_i: u64 = 0u64
+        while r_i < 16u64 {
+            ranges16.push(KeepRange { start_ms: r_i * 2000u64, end_ms: r_i * 2000u64 + 1250u64 })
+            r_i += 1u64
+        }
+        let edl_spec = AudioEdlGraphSpec {
+            input_pad: "0:a",
+            ranges: ranges16,
+            crossfade_ms: 30u64,
+            voice_clean: .Some(.VoicePresence),
+            loudnorm_mode: .OnePass,
+            resample_hz: 48000u32,
+            trim_to_kept: true,
+            output_pad: "aout",
+        }
+        let .Ok(g_edl16) = build_edl_audio_graph(edl_spec.clone()) else { assert false; return }
+
+        // Warmup so CPU turbo stabilizes before timing
+        let warm: u64 = 0u64
+        let acc: u64 = 0u64
+        while warm < 500u64 {
+            let .Ok(s) = build_audio_filter_graph(g_edl16) else { assert false; return }
+            acc += s.len()
+            warm += 1u64
+        }
+
+        let iters: u64 = 20_000u64
+        let t0 = std.sys.Clock.now()
+        let i: u64 = 0u64
+        while i < iters {
+            let .Ok(s) = build_audio_filter_graph(g_trim) else { assert false; return }
+            acc += s.len()
+            i += 1u64
+        }
+        let t1 = std.sys.Clock.now()
+
+        let j: u64 = 0u64
+        while j < iters {
+            let .Ok(s) = build_audio_filter_graph(g_edl16) else { assert false; return }
+            acc += s.len()
+            j += 1u64
+        }
+        let t2 = std.sys.Clock.now()
+
+        let full_iters: u64 = 5_000u64
+        let k: u64 = 0u64
+        while k < full_iters {
+            let .Ok(g) = build_edl_audio_graph(edl_spec) else { assert false; return }
+            let .Ok(s) = build_audio_filter_graph(g) else { assert false; return }
+            acc += s.len()
+            k += 1u64
+        }
+        let t3 = std.sys.Clock.now()
+
+        assert acc > 0u64
+        let trim_ns = (t1 - t0) / iters
+        let edl16_ns = (t2 - t1) / iters
+        let edl16_full_ns = (t3 - t2) / full_iters
+        std.sys.Stdio.eprintln("BENCH_CL42B3 trim2_ns=${trim_ns} edl16_compile_ns=${edl16_ns} edl16_build_and_compile_ns=${edl16_full_ns}")
+    }
+}

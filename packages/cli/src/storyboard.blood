@@ -1,0 +1,120 @@
+namespace hollyblood.cli
+
+priv fn storyboard_asset(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if !hollyblood.edit.is_safe_media_path(path) || hollyblood.edit.fs_file_size(path) == 0u64 {
+        return .Err("local render requires a readable media file for every clip and AI shot")
+    }
+    .Ok(true)
+}
+
+priv fn check_story_inputs(s: hollyblood.gen.StoryboardSpec, output: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if !hollyblood.edit.is_safe_media_path(output) || !output.ends_with(".mp4") { return .Err("expected local MP4 output") }
+    if hollyblood.edit.fs_path_exists(output) { return .Err("choose a new output file") }
+    if !s.dialogue_path.is_empty() { let _ = storyboard_asset(s.dialogue_path)? }
+    for shot in s.shots {
+        if !shot.keyframes.start.is_empty() { let _ = storyboard_asset(shot.keyframes.start)? }
+        if !shot.keyframes.end.is_empty() { let _ = storyboard_asset(shot.keyframes.end)? }
+        if shot.kind == "ai" || shot.kind == "clip" || !shot.media.is_empty() {
+            let _ = storyboard_asset(shot.media)?
+        }
+    }
+    .Ok(true)
+}
+
+priv fn story_source(
+    shot: hollyblood.gen.StoryboardShotSpec, seed: u64, w: u32, h: u32, mut temps: Vec<str>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !shot.media.is_empty() { return .Ok(shot.media.clone()) }
+    if shot.kind == "plate" {
+        let path = hollyblood.edit.make_temp_file_path("storyplate", "png")?
+        temps.push(path.clone())
+        let plate = hollyblood.motion.PlateSpec { template: "split_hero", title: shot.prompt.clone(), width: w, height: h, capture_backend: "svg" }
+        let _ = hollyblood.motion.render_plate_png(plate, path)?
+        return .Ok(path)
+    }
+    if shot.kind != "film" { return .Err("missing fixture") }
+    if shot.camera.kind != "orbit" && shot.camera.kind != "static" { return .Err("template film renders support orbit or static camera") }
+    let path = hollyblood.edit.make_temp_file_path("storyfilm", "mp4")?
+    temps.push(path.clone())
+    let film = hollyblood.motion.FilmSpec {
+        template: shot.template.clone(), width: w, height: h, duration_ms: shot.duration_ms, seed: seed, backend: "cpu",
+        params: [hollyblood.motion.FilmParam { key: "camera_orbit_deg", value: "${shot.camera.amount}" }],
+    }
+    let _ = hollyblood.motion.film_render(film, path)?
+    .Ok(path)
+}
+
+priv fn story_cleanup(paths: [str]) needs { std.sys.Fs } {
+    for tmp in paths { hollyblood.edit.cleanup_temp_file(tmp) }
+}
+
+priv fn story_bridges(plan: hollyblood.gen.StoryboardPlan, spec: hollyblood.gen.StoryboardSpec, w: u32, h: u32) -> Vec<hollyblood.edit.TrackClip> {
+    let frames: Vec<hollyblood.edit.TrackClip> = []
+    let at = 0u64
+    for shot in plan.shots {
+        let duration = spec.shots[shot.index].duration_ms
+        if shot.kind == "ai" {
+            if !shot.keyframes.start.is_empty() {
+                frames.push(hollyblood.edit.TrackClip { id: "in-${shot.index}", kind: "image", source_path: shot.keyframes.start.clone(), timeline_start_ms: at, width: w, height: h, duration_ms: 33u64, mute: true })
+            }
+            if !shot.keyframes.end.is_empty() {
+                frames.push(hollyblood.edit.TrackClip { id: "out-${shot.index}", kind: "image", source_path: shot.keyframes.end.clone(), timeline_start_ms: at + duration - 34u64, width: w, height: h, duration_ms: 33u64, mute: true })
+            }
+        }
+        at += duration
+    }
+    frames
+}
+
+/// Local assembly never invokes the generation transport. Missing AI footage is a hard error.
+pub fn render_storyboard(s: hollyblood.gen.StoryboardSpec, output: str) -> Result<hollyblood.gen.StoryboardPlan, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let plan = hollyblood.gen.plan_storyboard(s)?
+    let zone = hollyblood.edit.platform_safe_zone(s.aspect_ratio)?
+    let _ = check_story_inputs(s, output)?
+    let divisor = if s.quality == "draft_turbo" { 2u32 } else { 1u32 }
+    let w = zone.width / divisor
+    let h = zone.height / divisor / 2u32 * 2u32
+    let temps: Vec<str> = []
+    defer { story_cleanup(temps.view_of()) }
+    let clips: Vec<hollyblood.edit.TrackClip> = []
+    for i in 0u64..s.shots.len() {
+        let shot = s.shots[i]
+        let path = story_source(shot, s.references.seed.to_u64(), w, h, mut temps)?
+        let image = shot.kind == "plate"
+        clips.push(hollyblood.edit.TrackClip {
+            id: "shot-${i}", source_path: path, kind: if image { "image" } else { "video" },
+            source_end_ms: shot.duration_ms, duration_ms: shot.duration_ms, mute: true,
+        })
+    }
+    let audio: Vec<hollyblood.edit.AudioLayer> = []
+    if !s.dialogue_path.is_empty() { audio.push(hollyblood.edit.AudioLayer { id: "dialogue", source_path: s.dialogue_path.clone() }) }
+    let tracks: Vec<hollyblood.edit.VideoTrack> = [hollyblood.edit.VideoTrack { id: "story", clips: clips }]
+    let bridges = story_bridges(plan, s, w, h)
+    if !bridges.is_empty() { tracks.push(hollyblood.edit.VideoTrack { id: "keys", z_index: 1i32, clips: bridges }) }
+    let pending = pending_mp4(output)
+    defer { hollyblood.edit.cleanup_temp_file(pending) }
+    let timeline = hollyblood.edit.TimelineV2Spec {
+        id: "storyboard", width: w, height: h, tracks: tracks,
+        audio_layers: audio, export: hollyblood.edit.ExportSpec { output_path: pending.clone(), preset: "veryfast", crf: 18u32, aspect_ratio: s.aspect_ratio.clone(), normalize_loudness: !s.dialogue_path.is_empty() },
+    }
+    let _ = hollyblood.edit.render_timeline_v2(timeline)?
+    let _ = publish_video(pending, output)?
+    plan.mode = "local_render"
+    plan.output = output.clone()
+    .Ok(plan)
+}
+
+pub fn cmd_storyboard(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let path = flag_str(args, "--spec", "")
+    let .Ok(raw) = read_safe_text_file(path, "storyboard") else { return err_json("missing_storyboard", "storyboard --spec story.json [--out new.mp4]") }
+    let decoded: Option<hollyblood.gen.StoryboardSpec> = try std.json.decode<hollyblood.gen.StoryboardSpec>(raw)
+    let .Some(s) = decoded else { return err_json("invalid_storyboard", "invalid StoryboardSpec JSON") }
+    let quality = flag_str(args, "--quality", "")
+    if !quality.is_empty() { s.quality = quality }
+    let out = flag_str(args, "--out", "")
+    let result = if out.is_empty() || flag_bool(args, "--dry-run") { hollyblood.gen.plan_storyboard(s) } else { render_storyboard(s, out) }
+    match result {
+        .Ok(plan) => (0u8, std.json.encode(plan))
+        .Err(reason) => err_json("storyboard_failed", reason)
+    }
+}

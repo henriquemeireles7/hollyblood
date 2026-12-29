@@ -1,0 +1,167 @@
+/// Declarative scenes. Coordinates are right handed, +Y up, camera on +Z by default.
+namespace hollyblood.motion
+
+@derive(std.Json, Eq, Show)
+pub struct ScenePoint {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CameraKeyframe {
+    pub at_ms: u64 = 0u64
+    pub eye: ScenePoint = ScenePoint { z: 4.0 }
+    pub target: ScenePoint = ScenePoint {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TextureBinding {
+    pub path: str = ""
+    pub video: bool = false
+    pub width: u32 = 640u32
+    pub height: u32 = 360u32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MeshAssetRef {
+    pub name: str = ""
+    pub path: str = ""
+    pub mesh: u64 = 0u64
+    pub primitive: u64 = 0u64
+    pub translation: ScenePoint = ScenePoint {}
+    pub rotation_deg: ScenePoint = ScenePoint {}
+    pub scale: ScenePoint = ScenePoint { x: 1.0, y: 1.0, z: 1.0 }
+    pub color: str = "#C4CCD6"
+    pub metallic: f64 = 0.5
+    pub roughness: f64 = 0.35
+    pub texture: TextureBinding = TextureBinding {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StudioLightRig {
+    pub hdri: str = ""
+    pub accent: str = "#77CCFF"
+    pub key: f64 = 1.0
+    pub fill: f64 = 1.0
+    pub rim: f64 = 1.0
+    pub exposure: f32 = 0.0f32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Scene3DSpec {
+    pub schema_version: str = "hollyblood.scene3d.v1"
+    pub width: u32 = 1280u32
+    pub height: u32 = 720u32
+    pub fps: u32 = 30u32
+    pub duration_ms: u64 = 2000u64
+    pub fov_deg: f64 = 40.0
+    pub background_top: str = "#35425F"
+    pub background_bottom: str = "#070A12"
+    pub rig: StudioLightRig = StudioLightRig {}
+    pub camera: Vec<CameraKeyframe> = []
+    pub meshes: Vec<MeshAssetRef> = []
+}
+
+priv fn scene_vec(p: ScenePoint) -> Vec3 { Vec3.new(p.x, p.y, p.z) }
+
+priv fn scene_bounded(p: ScenePoint, limit: f64) -> bool {
+    scene_vec(p).finite() && p.x.abs() <= limit && p.y.abs() <= limit && p.z.abs() <= limit
+}
+
+priv fn scene_range(n: f64, lo: f64, hi: f64) -> bool {
+    std.f64.is_finite(n) && n >= lo && n <= hi
+}
+
+priv fn scene_validate_mesh(m: MeshAssetRef, frames: u64) -> Result<u64, str> {
+    if m.name.is_empty() || m.name.len() > 128u64 { return .Err("expected a short mesh name") }
+    if !m.path.is_empty() { let _ = validate_safe_output_path(m.path)? }
+    if !scene_bounded(m.translation, 1000.0) || !scene_bounded(m.rotation_deg, 3600.0) || !scene_bounded(m.scale, 100.0) {
+        return .Err("scene transform out of range")
+    }
+    let _ = validate_hex_field("mesh color", m.color)?
+    if !scene_range(m.metallic, 0.0, 1.0) || !scene_range(m.roughness, 0.0, 1.0) { return .Err("invalid PBR material") }
+    let tex = m.texture
+    if tex.path.is_empty() { return .Ok(0u64) }
+    let _ = validate_safe_output_path(tex.path)?
+    if tex.width < 1u32 || tex.height < 1u32 || tex.width > 3840u32 || tex.height > 2160u32 {
+        return .Err("invalid scene texture dimensions")
+    }
+    let count = if tex.video { frames } else { 1u64 }
+    .Ok(tex.width.to_u64() * tex.height.to_u64() * count * 3u64)
+}
+
+priv fn scene_validate_camera(spec: Scene3DSpec) -> Result<bool, str> {
+    if !scene_range(spec.fov_deg, 5.0, 150.0) || spec.camera.len() > 1024u64 { return .Err("invalid camera parameters") }
+    let prev: u64 = 0u64
+    for i in 0..spec.camera.len() {
+        let c = spec.camera[i]
+        if (i > 0u64 && c.at_ms <= prev) || c.at_ms > spec.duration_ms { return .Err("unordered camera keys") }
+        if !scene_bounded(c.eye, 1000.0) || !scene_bounded(c.target, 1000.0) || c.eye == c.target {
+            return .Err("invalid camera pose")
+        }
+        prev = c.at_ms
+    }
+    .Ok(true)
+}
+
+priv fn scene_validate_rig(spec: Scene3DSpec) -> Result<bool, str> {
+    let r = spec.rig
+    if !r.hdri.is_empty() { let _ = validate_safe_output_path(r.hdri)? }
+    let _ = validate_hex_field("rig accent", r.accent)?
+    let _ = validate_hex_field("background top", spec.background_top)?
+    let _ = validate_hex_field("background bottom", spec.background_bottom)?
+    if !scene_range(r.key, 0.0, 10.0) || !scene_range(r.fill, 0.0, 10.0) || !scene_range(r.rim, 0.0, 10.0) ||
+        !scene_range(r.exposure.to_f64(), -8.0, 8.0) { return .Err("invalid light rig") }
+    .Ok(true)
+}
+
+/// Reuse film delivery limits and cap the total decoded texture budget at 256 MiB.
+pub fn validate_scene3d(spec: Scene3DSpec) -> Result<u64, str> {
+    if spec.schema_version != "hollyblood.scene3d.v1" { return .Err("unknown Scene3D schema") }
+    let film = FilmSpec { width: spec.width, height: spec.height, fps: spec.fps, duration_ms: spec.duration_ms }
+    let _ = validate_film_spec(film)?
+    let frames = film_total_frames(film)
+    let _ = scene_validate_camera(spec)?
+    let _ = scene_validate_rig(spec)?
+    if spec.meshes.is_empty() || spec.meshes.len() > 32u64 { return .Err("expected 1..32 scene meshes") }
+    let bytes: u64 = 0u64
+    for i in 0..spec.meshes.len() {
+        let m = spec.meshes[i]
+        for j in 0..i {
+            if spec.meshes[j].name == m.name { return .Err("duplicate scene mesh name") }
+        }
+        bytes += scene_validate_mesh(m, frames)?
+    }
+    if bytes > 268_435_456u64 { return .Err("decoded textures exceed 256 MiB, reduce resolution or duration") }
+    .Ok(frames)
+}
+
+priv fn scene_spline(a: Vec3, b: Vec3, c: Vec3, d: Vec3, t: f64) -> Vec3 {
+    let t2 = t * t
+    let t3 = t2 * t
+    let p0 = a.scaled(-0.5 * t3 + t2 - 0.5 * t)
+    let p1 = b.scaled(1.5 * t3 - 2.5 * t2 + 1.0)
+    let p2 = c.scaled(-1.5 * t3 + 2.0 * t2 + 0.5 * t)
+    let p3 = d.scaled(0.5 * t3 - 0.5 * t2)
+    p0.add(p1).add(p2).add(p3)
+}
+
+priv fn scene_camera(eye: Vec3, target: Vec3, fov: f64) -> Camera3D {
+    Camera3D { eye, target, up: Vec3.new(0.0, 1.0, 0.0), fov_deg: fov, near_z: 0.1 }
+}
+
+pub fn scene_camera_at(keys: [CameraKeyframe], ms: u64, fov: f64) -> Camera3D {
+    if keys.len == 0u64 { return scene_camera(Vec3.new(0.0, 0.0, 4.0), Vec3 {}, fov) }
+    let i: u64 = 0u64
+    while i + 1u64 < keys.len && ms >= keys[i + 1u64].at_ms { i += 1u64 }
+    let b = keys[i]
+    if i + 1u64 >= keys.len || ms <= b.at_ms { return scene_camera(scene_vec(b.eye), scene_vec(b.target), fov) }
+    let a = keys[if i == 0u64 { 0u64 } else { i - 1u64 }]
+    let c = keys[i + 1u64]
+    let d = keys[std.num.min<u64>(i + 2u64, keys.len - 1u64)]
+    let t = (ms - b.at_ms).to_f64() / (c.at_ms - b.at_ms).to_f64()
+    let eye = scene_spline(scene_vec(a.eye), scene_vec(b.eye), scene_vec(c.eye), scene_vec(d.eye), t)
+    let target = scene_spline(scene_vec(a.target), scene_vec(b.target), scene_vec(c.target), scene_vec(d.target), t)
+    scene_camera(eye, target, fov)
+}

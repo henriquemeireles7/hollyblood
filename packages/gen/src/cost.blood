@@ -1,0 +1,240 @@
+namespace hollyblood.gen
+
+pub const MAX_PROMPT_BYTES: u64 = 16_384u64
+pub const DEFAULT_MAX_COST_CENTS: i64 = 500i64
+const MIN_IMAGE_DIM: i64 = 256i64
+const MAX_IMAGE_DIM: i64 = 4096i64
+const MAX_VIDEO_SEC: f64 = 600.0
+const MAX_MUSIC_SEC: f64 = 3600.0
+const MAX_SFX_SEC: f64 = 30.0
+const MAX_SAFE_CENTS: i64 = 100_000_000i64
+
+@derive(std.Json, Eq, Show)
+pub struct GenRequest {
+    pub modality: MediaModality
+    pub provider: str = ""
+    pub model: str = ""
+    pub prompt: str
+    pub negative_prompt: str = ""
+    pub width: i64 = 1024i64
+    pub height: i64 = 1024i64
+    pub duration_sec: f64 = 5.0
+    pub count: i64 = 1i64
+    pub voice_id: str = ""
+    pub seed: i64 = 0i64
+    pub idempotency_key: str = ""
+    pub dry_run: bool = true
+    pub allow_live_spend: bool = false
+    pub max_cost_cents: i64 = DEFAULT_MAX_COST_CENTS
+    pub output_path: str = ""
+    pub vault_path: str = ""
+    pub otel_log_path: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CostEstimate {
+    pub provider: str
+    pub model: str
+    pub modality: MediaModality
+    pub units: i64
+    pub unit_label: str
+    pub unit_cost_cents: i64
+    pub estimated_cents: i64
+    pub currency: str = "USD"
+    pub breakdown: str
+}
+
+pub fn GenRequest.default_for(modality: MediaModality, prompt: str) -> GenRequest {
+    GenRequest {
+        modality: modality,
+        prompt: prompt.clone(),
+        dry_run: true,
+        allow_live_spend: false,
+        max_cost_cents: DEFAULT_MAX_COST_CENTS,
+    }
+}
+
+priv fn validate_prompt_text(prompt: str, negative_prompt: str) -> Result<bool, str> {
+    let trimmed = prompt.trim()
+    if trimmed.is_empty() {
+        return .Err("prompt must not be empty")
+    }
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return .Err("prompt exceeds maximum length of ${MAX_PROMPT_BYTES} bytes")
+    }
+    if hollyblood.core.has_nul_byte(prompt) {
+        return .Err("prompt must not contain NUL bytes")
+    }
+    if negative_prompt.len() > MAX_PROMPT_BYTES {
+        return .Err("negative_prompt exceeds maximum length of ${MAX_PROMPT_BYTES} bytes")
+    }
+    if hollyblood.core.has_nul_byte(negative_prompt) {
+        return .Err("negative_prompt must not contain NUL bytes")
+    }
+    .Ok(true)
+}
+
+priv fn safe_mul_cents(units: i64, unit_cents: i64) -> Result<i64, str> {
+    if units <= 0i64 || unit_cents <= 0i64 {
+        return .Err("cost calculation requires positive units and unit cost")
+    }
+    if units > MAX_SAFE_CENTS / unit_cents {
+        return .Err("estimated cost exceeds safe upper bound")
+    }
+    .Ok(units * unit_cents)
+}
+
+priv fn ceil_positive_sec(duration_sec: f64, max_sec: f64) -> Result<i64, str> {
+    if !std.f64.is_finite(duration_sec) {
+        return .Err("duration_sec must be finite")
+    }
+    if duration_sec <= 0.0 {
+        return .Err("duration_sec must be greater than zero")
+    }
+    if duration_sec > max_sec {
+        return .Err("duration_sec exceeds maximum allowed duration")
+    }
+    let truncated = duration_sec.to_i64()
+    let ceiled = if duration_sec > truncated.to_f64() { truncated + 1i64 } else { truncated }
+    .Ok(if ceiled < 1i64 { 1i64 } else { ceiled })
+}
+
+priv fn image_resolution_tier(width: i64, height: i64) -> Result<i64, str> {
+    if width < MIN_IMAGE_DIM || width > MAX_IMAGE_DIM {
+        return .Err("image width must be in ${MIN_IMAGE_DIM}..=${MAX_IMAGE_DIM}")
+    }
+    if height < MIN_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        return .Err("image height must be in ${MIN_IMAGE_DIM}..=${MAX_IMAGE_DIM}")
+    }
+    let pixels = width * height
+    if pixels <= 1_048_576i64 {
+        .Ok(1i64)
+    } else if pixels <= 2_359_296i64 {
+        .Ok(2i64)
+    } else {
+        .Ok(4i64)
+    }
+}
+
+priv fn estimate_image_cost(adapter: ProviderAdapterSpec, req: GenRequest) -> Result<CostEstimate, str> {
+    if req.count < 1i64 || req.count > adapter.max_units {
+        return .Err("image count must be in 1..=${adapter.max_units}")
+    }
+    let tier = match image_resolution_tier(req.width, req.height) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let unit_cents = match safe_mul_cents(adapter.unit_cost_cents, tier) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let total = match safe_mul_cents(req.count, unit_cents) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(CostEstimate {
+        provider: adapter.provider.clone(),
+        model: adapter.model.clone(),
+        modality: .Image,
+        units: req.count,
+        unit_label: adapter.unit_label.clone(),
+        unit_cost_cents: unit_cents,
+        estimated_cents: total,
+        currency: "USD",
+        breakdown: "${req.count} image(s) at ${req.width}x${req.height} (tier ${tier}x, ${unit_cents}c each) = ${total}c USD",
+    })
+}
+
+/// Shared per-second estimator for video and SFX adapters (rejects durations above `max_sec` or adapter max).
+priv fn estimate_per_second_cost(adapter: ProviderAdapterSpec, req: GenRequest, max_sec: f64, kind: str) -> Result<CostEstimate, str> {
+    let secs = match ceil_positive_sec(req.duration_sec, max_sec) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    if secs > adapter.max_units {
+        return .Err("${kind} duration ${secs}s exceeds max ${adapter.max_units}s for ${adapter.provider}/${adapter.model}")
+    }
+    let total = match safe_mul_cents(secs, adapter.unit_cost_cents) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(CostEstimate {
+        provider: adapter.provider.clone(),
+        model: adapter.model.clone(),
+        modality: adapter.modality,
+        units: secs,
+        unit_label: adapter.unit_label.clone(),
+        unit_cost_cents: adapter.unit_cost_cents,
+        estimated_cents: total,
+        currency: "USD",
+        breakdown: "${secs} second(s) x ${adapter.unit_cost_cents}c/s = ${total}c USD",
+    })
+}
+
+priv fn estimate_voice_cost(adapter: ProviderAdapterSpec, req: GenRequest) -> Result<CostEstimate, str> {
+    let chars = req.prompt.trim().len().to_i64()
+    let units = (chars + 999i64) / 1000i64
+    let bounded = if units < 1i64 { 1i64 } else { units }
+    if bounded > adapter.max_units {
+        return .Err("voice prompt requires ${bounded} 1k-char units, exceeding max ${adapter.max_units}")
+    }
+    let total = match safe_mul_cents(bounded, adapter.unit_cost_cents) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(CostEstimate {
+        provider: adapter.provider.clone(),
+        model: adapter.model.clone(),
+        modality: .Voice,
+        units: bounded,
+        unit_label: adapter.unit_label.clone(),
+        unit_cost_cents: adapter.unit_cost_cents,
+        estimated_cents: total,
+        currency: "USD",
+        breakdown: "${chars} chars -> ${bounded} unit(s) of 1k chars x ${adapter.unit_cost_cents}c = ${total}c USD",
+    })
+}
+
+priv fn estimate_music_cost(adapter: ProviderAdapterSpec, req: GenRequest) -> Result<CostEstimate, str> {
+    let secs = match ceil_positive_sec(req.duration_sec, MAX_MUSIC_SEC) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let mins = (secs + 59i64) / 60i64
+    let bounded = if mins < 1i64 { 1i64 } else { mins }
+    if bounded > adapter.max_units {
+        return .Err("music duration requires ${bounded} minute(s), exceeding max ${adapter.max_units}")
+    }
+    let total = match safe_mul_cents(bounded, adapter.unit_cost_cents) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(CostEstimate {
+        provider: adapter.provider.clone(),
+        model: adapter.model.clone(),
+        modality: .Music,
+        units: bounded,
+        unit_label: adapter.unit_label.clone(),
+        unit_cost_cents: adapter.unit_cost_cents,
+        estimated_cents: total,
+        currency: "USD",
+        breakdown: "${secs}s -> ${bounded} minute(s) x ${adapter.unit_cost_cents}c/min = ${total}c USD",
+    })
+}
+
+pub fn estimate_cost(req: GenRequest) -> Result<CostEstimate, str> {
+    if validate_prompt_text(req.prompt, req.negative_prompt) is .Err(e) {
+        return .Err(e)
+    }
+    let adapter = match resolve_adapter(req.modality, req.provider, req.model) {
+        .Ok(a) => a
+        .Err(e) => return .Err(e)
+    }
+    match req.modality {
+        .Image => estimate_image_cost(adapter, req)
+        .Video => estimate_per_second_cost(adapter, req, MAX_VIDEO_SEC, "video")
+        .Voice => estimate_voice_cost(adapter, req)
+        .Music => estimate_music_cost(adapter, req)
+        .Sfx => estimate_per_second_cost(adapter, req, MAX_SFX_SEC, "sfx")
+    }
+}

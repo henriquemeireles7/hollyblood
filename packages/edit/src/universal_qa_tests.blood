@@ -1,0 +1,32 @@
+namespace hollyblood.edit
+
+test "QA detects alternating flashes, black frames and frozen shots" {
+    let samples = std.bytes.Bytes.with_capacity(5760u64)
+    for i in 0u64..10u64 {
+        for j in 0u64..576u64 {
+            samples.push_byte(if i % 2u64 == 0u64 { 0u8 } else { 255u8 })
+        }
+    }
+    let .Ok(f) = inspect_gray_frames(samples.view_of(), 10.0, 1000u64) else { assert false; return }
+    assert !f.ok && f.flash_transitions_per_second == 9u64 && f.black_frames == 5u64
+    assert f.longest_freeze_ms == 0u64
+    let hold = std.bytes.Bytes.with_capacity(1152u64)
+    for i in 0u64..1152u64 { hold.push_byte(85u8) }
+    let .Ok(h) = inspect_gray_frames(hold.view_of(), 1.0, 1000u64) else { assert false; return }
+    assert !h.ok && h.longest_freeze_ms == 1000u64 && h.black_frames == 0u64
+    assert inspect_gray_frames(hold.view_of(), 0.0, 1000u64).is_err()
+    hold.push_byte(1u8)
+    assert inspect_gray_frames(hold.view_of(), 24.0, 1000u64).is_err()
+}
+
+test "QA checks platform dimensions and rejects overflowing safe boxes" {
+    let r = UniversalQaReport { width: 1080u32, height: 1920u32 }
+    let p = QaProfile { aspect_ratio: "9:16", boxes: [QaBox { x: 120u32, y: 300u32, width: 300u32, height: 160u32 }] }
+    assert check_geometry(mut r, p).is_ok()
+    assert r.failures.is_empty() && r.boxes_checked == 1u64
+    p.boxes[0u64].width = 4294967295u32
+    assert check_geometry(mut r, p).is_ok()
+    assert r.failures[0u64] == "safe_zone"
+    p.aspect_ratio = ""
+    assert check_geometry(mut r, p).is_err()
+}

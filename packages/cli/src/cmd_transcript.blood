@@ -1,0 +1,180 @@
+/// Headless JSON CLI for speech-first editing: `edit transcribe`, `edit disfluency`,
+/// `edit transcript-cut`, and `edit voice-clean`.
+namespace hollyblood.cli
+
+pub const MAX_DELETE_IDS: u64 = 100_000u64
+
+@derive(std.Json, Eq, Show)
+pub struct DisfluencyPayload {
+    pub ok: bool = true
+    pub word_count: u64 = 0u64
+    pub hits: Vec<hollyblood.edit.DisfluencyHit> = []
+}
+
+priv fn parse_id_token(tok: str, mut out: Vec<u64>) -> Result<bool, str> {
+    let t = tok.trim()
+    if t.is_empty() { return .Ok(true) }
+    let parts = t.split("-")
+    if parts.len() > 2u64 { return .Err("invalid id range: ${t}") }
+    let a: Option<u64> = try std.num.parse_u64(parts[0u64].trim())
+    let .Some(lo) = a else { return .Err("invalid word id: ${t}") }
+    let hi = if parts.len() == 2u64 {
+        let b: Option<u64> = try std.num.parse_u64(parts[1u64].trim())
+        let .Some(v) = b else { return .Err("invalid word id: ${t}") }
+        v
+    } else {
+        lo
+    }
+    if hi < lo || hi - lo >= MAX_DELETE_IDS { return .Err("invalid id range: ${t}") }
+    let k = lo
+    while k <= hi {
+        out.push(k)
+        if out.len() > MAX_DELETE_IDS { return .Err("too many word ids") }
+        k += 1u64
+    }
+    .Ok(true)
+}
+
+/// Parses `--delete` word id lists such as `3,4,10-15`.
+pub fn parse_word_id_list(raw: str) -> Result<Vec<u64>, str> {
+    let out: Vec<u64> = []
+    for tok in raw.split(",") {
+        let _ = parse_id_token(tok, mut out)?
+    }
+    .Ok(out)
+}
+
+priv fn load_transcript_words(path: str) -> Result<Vec<hollyblood.edit.WordToken>, str> needs { std.sys.Fs } {
+    let raw = read_safe_text_file(path, "transcript")?
+    if raw.trim().starts_with("{") {
+        let .Ok(doc) = try std.json.decode<hollyblood.edit.TranscriptDoc>(raw) else { return .Err("invalid TranscriptDoc") }
+        if doc.schema != hollyblood.edit.TRANSCRIPT_SCHEMA_VERSION { return .Err("invalid transcript schema") }
+        return .Ok(doc.words)
+    }
+    let arr: Option<Vec<hollyblood.edit.WordToken>> = try std.json.decode<Vec<hollyblood.edit.WordToken>>(raw)
+    match arr {
+        .Some(w) => .Ok(w)
+        .None => .Err("transcript must be a TranscriptDoc or a WordToken array")
+    }
+}
+
+priv fn write_json_out(path: str, body: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if path.is_empty() { return .Ok(false) }
+    if !hollyblood.edit.is_safe_media_path(path) { return .Err("unsafe output json path") }
+    match try std.sys.Fs.write_atomic(path, std.bytes.of_str(body).view_of()) {
+        .Ok(_) => .Ok(true)
+        .Err(_) => .Err("failed writing ${path}")
+    }
+}
+
+priv fn cmd_edit_transcribe(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let target = if args.len > 0u64 && !args[0u64].starts_with("-") { args[0u64].clone() } else { flag_str(args, "--in", "") }
+    if target.is_empty() {
+        return err_json("missing_input", "usage: hollyblood edit transcribe <media> [--model P] [--whisper-bin P] [--lang en] [--threads 4] [--cache-dir D] [--no-cache] [--out doc.json]")
+    }
+    let .Ok(threads) = flag_u32(args, "--threads", 4u32) else { return err_json("bad_flag", "invalid --threads value") }
+    let spec = hollyblood.edit.TranscribeSpec {
+        input_path: target,
+        model_path: flag_str(args, "--model", ""),
+        whisper_bin: flag_str(args, "--whisper-bin", ""),
+        language: flag_str(args, "--lang", "en"),
+        threads: threads,
+        cache_dir: flag_str(args, "--cache-dir", ""),
+        use_cache: !flag_bool(args, "--no-cache"),
+    }
+    match hollyblood.edit.transcribe_media(spec) {
+        .Ok(doc) => {
+            let body = std.json.encode(doc)
+            if write_json_out(flag_str(args, "--out", ""), body) is .Err(e) { return err_json("write_failed", e) }
+            (0u8, body)
+        }
+        .Err(e) => err_json("transcribe_failed", e)
+    }
+}
+
+priv fn cmd_edit_disfluency(args: [str]) -> (u8, str) needs { std.sys.Fs } {
+    let path = flag_str(args, "--transcript", "")
+    if path.is_empty() { return err_json("missing_args", "usage: hollyblood edit disfluency --transcript doc.json [--no-fillers] [--no-retakes]") }
+    let words = match load_transcript_words(path) {
+        .Ok(w) => w
+        .Err(e) => return err_json("bad_transcript", e)
+    }
+    let hits = hollyblood.edit.detect_disfluencies(words.view_of(), !flag_bool(args, "--no-fillers"), !flag_bool(args, "--no-retakes"))
+    (0u8, std.json.encode(DisfluencyPayload { ok: true, word_count: words.len(), hits: hits }))
+}
+
+priv fn build_patch_from_args(args: [str]) -> Result<hollyblood.edit.TranscriptPatch, str> {
+    let ids = parse_word_id_list(flag_str(args, "--delete", ""))?
+    let xf = flag_u64(args, "--crossfade-ms", hollyblood.edit.DEFAULT_CROSSFADE_MS)?
+    let pad = flag_u64(args, "--pad-ms", hollyblood.edit.DEFAULT_BREATH_PAD_MS)?
+    .Ok(hollyblood.edit.TranscriptPatch {
+        delete_word_ids: ids,
+        remove_fillers: flag_bool(args, "--remove-fillers"),
+        remove_retakes: flag_bool(args, "--remove-retakes"),
+        crossfade_ms: xf,
+        breath_pad_ms: pad,
+    })
+}
+
+priv fn cmd_edit_transcript_cut(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let input = flag_str(args, "--in", "")
+    let tpath = flag_str(args, "--transcript", "")
+    let out = flag_str(args, "--out", "")
+    if input.is_empty() || tpath.is_empty() || out.is_empty() {
+        return err_json("missing_args", "usage: hollyblood edit transcript-cut --in media --transcript doc.json --out out.mp4 [--delete 3,4,10-15] [--remove-fillers] [--remove-retakes] [--crossfade-ms 20] [--pad-ms 60] [--words-out words.json]")
+    }
+    let patch = match build_patch_from_args(args) {
+        .Ok(p) => p
+        .Err(e) => return err_json("bad_flag", e)
+    }
+    let words = match load_transcript_words(tpath) {
+        .Ok(w) => w
+        .Err(e) => return err_json("bad_transcript", e)
+    }
+    match hollyblood.edit.transcript_cut_media(input, words.view_of(), patch, out) {
+        .Ok(res) => {
+            if write_json_out(flag_str(args, "--words-out", ""), std.json.encode(res.words)) is .Err(e) { return err_json("write_failed", e) }
+            (0u8, std.json.encode(res))
+        }
+        .Err(e) => err_json("transcript_cut_failed", e)
+    }
+}
+
+priv fn cmd_edit_voice_clean(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let input = flag_str(args, "--in", "")
+    let out = flag_str(args, "--out", "")
+    if input.is_empty() || out.is_empty() {
+        return err_json("missing_args", "usage: hollyblood edit voice-clean --in media --out out.mp4 [--wet 0.65] [--denoise afftdn|arnndn|none] [--rnnoise-model P] [--highpass 80] [--nr-db 12] [--no-deess] [--no-normalize] [--lufs -14]")
+    }
+    let .Ok(wet) = flag_f64(args, "--wet", hollyblood.edit.DEFAULT_VOICE_WET) else { return err_json("bad_flag", "invalid --wet value") }
+    let .Ok(hp) = flag_u32(args, "--highpass", 80u32) else { return err_json("bad_flag", "invalid --highpass value") }
+    let .Ok(nr) = flag_f64(args, "--nr-db", 12.0) else { return err_json("bad_flag", "invalid --nr-db value") }
+    let .Ok(lufs) = flag_f64(args, "--lufs", -14.0) else { return err_json("bad_flag", "invalid --lufs value") }
+    let spec = hollyblood.edit.VoiceCleanSpec {
+        input_path: input,
+        output_path: out,
+        wet: wet,
+        highpass_hz: hp,
+        denoise: flag_str(args, "--denoise", "afftdn"),
+        noise_reduction_db: nr,
+        rnnoise_model_path: flag_str(args, "--rnnoise-model", ""),
+        deess: !flag_bool(args, "--no-deess"),
+        normalize: !flag_bool(args, "--no-normalize"),
+        target_lufs: lufs,
+    }
+    match hollyblood.edit.voice_clean_media(spec) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("voice_clean_failed", e)
+    }
+}
+
+/// Dispatches speech-first edit subcommands; returns `.None` for unrelated subcommands.
+pub fn dispatch_transcript_edit(sub: str, rest: [str]) -> Option<(u8, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    match sub {
+        "transcribe" => .Some(cmd_edit_transcribe(rest))
+        "disfluency" => .Some(cmd_edit_disfluency(rest))
+        "transcript-cut" | "transcript_cut" => .Some(cmd_edit_transcript_cut(rest))
+        "voice-clean" | "voice_clean" => .Some(cmd_edit_voice_clean(rest))
+        _ => .None
+    }
+}

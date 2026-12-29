@@ -1,0 +1,118 @@
+/// Phase 7 tests: offline forced alignment on energy envelopes and FFmpeg fixtures, procedural SFX
+/// mastered to -14 LUFS, and offset-based dialogue line mixing. No network, no paid API.
+namespace hollyblood.edit
+
+priv fn p7_burst_envelope() -> Vec<f64> {
+    let env: Vec<f64> = []
+    let i: u64 = 0u64
+    while i < 170u64 {
+        let voiced = (i >= 10u64 && i < 40u64) || (i >= 60u64 && i < 90u64) || (i >= 110u64 && i < 150u64)
+        env.push(if voiced { 0.6 } else { 0.01 })
+        i += 1u64
+    }
+    env
+}
+
+test "p7: envelope aligner maps words to voiced segments, merges, spreads and falls back" {
+    let env = p7_burst_envelope()
+    let segs = detect_voiced_segments(env.view_of(), 10u64, 0.12, 40u64, 30u64)
+    assert segs.len() == 3u64
+    assert segs[0u64] == VoicedSegment { start_ms: 100u64, end_ms: 400u64 }
+    assert segs[2u64] == VoicedSegment { start_ms: 1100u64, end_ms: 1500u64 }
+
+    let exact = align_text_to_envelope("one two three", env.view_of(), 10u64, "ana")
+    assert exact.method == "segment_per_word"
+    assert exact.word_count == 3u64 && exact.duration_ms == 1700u64
+    assert exact.words[1u64].text == "two" && exact.words[1u64].start_ms == 600u64 && exact.words[1u64].end_ms == 900u64
+    assert exact.words[0u64].confidence == 0.9 && exact.words[0u64].speaker_id == "ana"
+
+    let merged = align_text_to_envelope("hello world", env.view_of(), 10u64, "")
+    assert merged.word_count == 2u64
+    assert merged.words[0u64].start_ms == 100u64 && merged.words[0u64].end_ms == 900u64
+    assert merged.words[1u64].start_ms == 1100u64
+
+    let spread = align_text_to_envelope("a bb ccc dddd e ff", env.view_of(), 10u64, "ben")
+    assert spread.method == "weighted_spread"
+    assert spread.word_count == 6u64
+    assert hollyblood.core.words_are_monotonic(spread.words.view_of())
+    for w in spread.words {
+        assert w.start_ms >= 100u64 && w.end_ms <= 1500u64
+    }
+
+    let silent: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    let uni = align_text_to_envelope("quiet words", silent.view_of(), 10u64, "")
+    assert uni.method == "uniform" && uni.word_count == 2u64 && uni.words[1u64].end_ms == 40u64
+    assert align_text_to_envelope("   ", env.view_of(), 10u64, "").word_count == 0u64
+
+    // Gap bridging: a 20 ms dip inside a word does not split it.
+    let dip: Vec<f64> = [0.0, 0.5, 0.5, 0.0, 0.0, 0.5, 0.5, 0.5, 0.0]
+    let dsegs = detect_voiced_segments(dip.view_of(), 10u64, 0.12, 40u64, 30u64)
+    assert dsegs.len() == 1u64 && dsegs[0u64].start_ms == 10u64 && dsegs[0u64].end_ms == 80u64
+
+    let tokens = aligned_to_word_tokens(exact.words.view_of())
+    assert tokens.len() == 3u64 && tokens[2u64].start_ms == 1100u64 && !tokens[0u64].is_filler
+    let um = aligned_to_word_tokens([hollyblood.core.AlignedWord { text: "um", start_ms: 0u64, end_ms: 100u64 }])
+    assert um[0u64].is_filler
+}
+
+test "p7 offline FFmpeg: forced alignment on tone bursts, -14 LUFS SFX presets and dialogue line mix" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p7-audio-")?
+        defer { let _ = try td.close() }
+
+        let bursts = std.path.join(td.path(), "bursts.wav")
+        // Parentheses are blocked in argv by the proc sandbox, so the fixture graph goes through a filter script.
+        let burst_graph = "aevalsrc='0.6*sin(2*PI*440*t)*(between(t,0.1,0.4)+between(t,0.6,0.9)+between(t,1.1,1.5))':s=16000:d=1.7[aout]"
+        let gr = run_ffmpeg_with_script(["-y", "-loglevel", "error"], "-/filter_complex", burst_graph, ["-map", "[aout]", "-c:a", "pcm_s16le", bursts.clone()], 30_000u64)
+        assert gr.ok
+        let .Ok(fa) = align_audio_text(bursts, "one two three", "ana") else { assert false; return }
+        assert fa.method == "segment_per_word"
+        assert fa.word_count == 3u64
+        assert fa.words[0u64].start_ms >= 70u64 && fa.words[0u64].start_ms <= 130u64
+        assert fa.words[1u64].start_ms >= 570u64 && fa.words[1u64].start_ms <= 630u64
+        assert fa.words[2u64].end_ms >= 1470u64 && fa.words[2u64].end_ms <= 1530u64
+        assert align_audio_text("../etc/passwd", "x", "").is_err()
+        assert align_audio_text(bursts, "  ", "").is_err()
+
+        let whoosh = std.path.join(td.path(), "whoosh.wav")
+        let .Ok(w) = synthesize_sfx(SfxSpec { preset: "whoosh", duration_ms: 2000u64 }, whoosh) else { assert false; return }
+        assert w.preset == "whoosh" && w.file_bytes > 10_000u64
+        assert w.duration_ms >= 1900u64 && w.duration_ms <= 2100u64
+        assert w.loudness is .Some(lw) && lw.input_i >= -15.5 && lw.input_i <= -12.5
+
+        let riser = std.path.join(td.path(), "riser.m4a")
+        let .Ok(r) = synthesize_sfx(SfxSpec { preset: "Riser", duration_ms: 2000u64 }, riser) else { assert false; return }
+        assert r.file_bytes > 1_000u64
+        assert r.loudness is .Some(lr) && lr.input_i >= -15.5 && lr.input_i <= -12.5
+
+        let click = std.path.join(td.path(), "click.wav")
+        let .Ok(c) = synthesize_sfx(SfxSpec { preset: "click", duration_ms: 300u64 }, click) else { assert false; return }
+        assert c.file_bytes > 1_000u64
+
+        assert synthesize_sfx(SfxSpec { preset: "laser" }, std.path.join(td.path(), "x.wav")).is_err()
+        assert synthesize_sfx(SfxSpec { duration_ms: 10u64 }, std.path.join(td.path(), "x.wav")).is_err()
+        assert synthesize_sfx(SfxSpec {}, std.path.join(td.path(), "x.ogg")).is_err()
+        assert build_sfx_filter(SfxSpec { seed: 42u32 }).contains("seed=42")
+
+        let mixed = std.path.join(td.path(), "dialogue_mix.wav")
+        let bed_mix = std.path.join(td.path(), "with_bed.wav")
+        let .Ok(layered) = mix_dialogue_bed([bursts.clone()], [0u64], bed_mix, -14.0, click) else { assert false; return }
+        assert layered.duration_ms >= 1600u64 && layered.duration_ms <= 1800u64
+        let .Ok(m) = mix_dialogue_lines([bursts.clone(), whoosh.clone()], [0u64, 1950u64], mixed, -14.0) else { assert false; return }
+        assert m.input_count == 2u64
+        assert m.duration_ms >= 3850u64 && m.duration_ms <= 4050u64
+        assert m.file_bytes > 10_000u64
+        assert build_dialogue_mix_filter([0u64, 850u64]).contains("adelay=850|850")
+        assert mix_dialogue_lines([bursts.clone()], [0u64, 5u64], mixed, -14.0).is_err()
+        assert mix_dialogue_lines([std.path.join(td.path(), "missing.wav")], [0u64], mixed, -14.0).is_err()
+    }
+}
+
+test "p7: Whisper word timing preserves script punctuation and rejects mismatches" {
+    let a = WordToken { text: "hello", start_ms: 10u64, end_ms: 300u64, confidence: 0.9, is_filler: false }
+    let doc = TranscriptDoc { duration_ms: 600u64, words: [a] }
+    let .Ok(res) = align_whisper_words(doc, "Hello!", "host") else { assert false; return }
+    assert res.words[0u64].text == "Hello!" && res.words[0u64].end_ms == 300u64
+    assert align_whisper_words(doc, "wrong", "host").is_err()
+    assert align_whisper_words(doc, "too many", "host").is_err()
+}

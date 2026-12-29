@@ -1,0 +1,467 @@
+/// De-risk verification tests (`cl-ba35` / `cl-d952`) for the pure-Blood RGB24 compositor:
+/// 1. Direct raw RGB24 pixel parity vs reference `librsvg` on overlapping translucent layers.
+/// 2. Dirty-rect edge cases: top/bottom clipping, spring overshoot, disjoint exit, backdrop restore, hold->exit.
+/// 3. Bounded LRU layer cache: memory cap invariants, evictions/reloads, streaming bypass, and 0-byte diff parity.
+/// 4. High-sequence-count (24 sequences) MP4 render under a strict 256 KiB cache budget.
+namespace hollyblood.motion
+
+priv struct RgbDiffStats {
+    mean_abs: f64
+    p99_diff: u8
+    max_diff: u8
+    nonzero_bytes: u64
+}
+
+priv fn render_ref_svg_to_rgb24(
+    ffmpeg_bin: str,
+    svg_text: str,
+    svg_path: str,
+    raw_path: str,
+    expected_bytes: u64,
+) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bs = std.bytes.of_str(svg_text)
+    let _ = comp_write_temp_file(svg_path, bs.view_of())?
+    let policy = comp_ffmpeg_policy(ffmpeg_bin)
+    let args: [str; 10] = [
+        "-y", "-loglevel", "error",
+        "-i", svg_path.clone(),
+        "-f", "rawvideo",
+        "-pix_fmt", "rgb24",
+        raw_path.clone(),
+    ]
+    let res = bloodkit.proc.run_sandboxed(policy, ffmpeg_bin, args)
+    if !res.ok {
+        return .Err("reference librsvg render failed: ${res.stderr}")
+    }
+    read_layer_frame_bytes(raw_path, 0u64, expected_bytes)
+}
+
+priv fn compute_rgb_diff_range(a: [u8], b: [u8], start: u64, end: u64) -> RgbDiffStats {
+    let hist = Vec.with_capacity<u64>(256u64)
+    let hi: u64 = 0u64
+    while hi < 256u64 { hist.push(0u64); hi += 1u64 }
+    let sum_diff: u64 = 0u64
+    let max_d: u8 = 0u8
+    let nonzero: u64 = 0u64
+    let i = start
+    while i < end {
+        let d = if a[i] >= b[i] { a[i] - b[i] } else { b[i] - a[i] }
+        sum_diff += d.to_u64()
+        if d > max_d { max_d = d }
+        if d != 0u8 { nonzero += 1u64 }
+        hist[d.to_u64()] += 1u64
+        i += 1u64
+    }
+    let count = end - start
+    let target = (count * 99u64 + 99u64) / 100u64
+    let acc: u64 = 0u64
+    let p99: u8 = 0u8
+    let bi: u64 = 0u64
+    while bi < 256u64 {
+        acc += hist[bi]
+        if acc >= target {
+            p99 = bi.to_u8()
+            break
+        }
+        bi += 1u64
+    }
+    let mean_abs = if count == 0u64 { 0.0 } else { sum_diff.to_f64() / count.to_f64() }
+    RgbDiffStats { mean_abs: mean_abs, p99_diff: p99, max_diff: max_d, nonzero_bytes: nonzero }
+}
+
+priv fn count_file_byte_diffs(path_a: str, path_b: str, total_bytes: u64) -> Result<u64, str> needs { std.sys.Fs } {
+    let ba = read_layer_frame_bytes(path_a, 0u64, total_bytes)?
+    let bb = read_layer_frame_bytes(path_b, 0u64, total_bytes)?
+    let va = ba.view_of()
+    let vb = bb.view_of()
+    let diffs: u64 = 0u64
+    let i: u64 = 0u64
+    while i < total_bytes {
+        if va[i] != vb[i] { diffs += 1u64 }
+        i += 1u64
+    }
+    .Ok(diffs)
+}
+
+priv fn build_overlapping_alpha_comp() -> CompositionSpec {
+    CompositionSpec {
+        id: "derisk-overlap-alpha",
+        width: 320u32,
+        height: 180u32,
+        fps: 30u32,
+        duration_in_frames: 36u64,
+        bg_hex: "#0B0C10",
+        accent_hex: "#F59E0B",
+        fg_hex: "#F5F6FA",
+        theme_preset: "obsidian",
+        theme_mode: "dark",
+        sequences: [
+            SequenceSpec {
+                id: "ov-plate", from_frame: 0u64, duration_in_frames: 36u64,
+                kind: "plate_svg", plate_template: "title_card",
+                title: "BASE PLATE", subtitle: "Translucent stack", badge: "LAYER 1",
+                spring_enter: false, enter_frames: 12u64, exit_frames: 10u64,
+            },
+            SequenceSpec {
+                id: "ov-typo", from_frame: 0u64, duration_in_frames: 36u64,
+                kind: "typography", title: "OVERLAP", subtitle: "Drop shadow",
+                font_role: "condensed_display", x_pct: 0.14, y_pct: 0.34,
+                font_size_px: 34.0, accent_hex: "#FBBF24", fg_hex: "#F5F6FA",
+                stroke_hex: "#0B0C10", stroke_width_px: 1.5,
+                spring_enter: false, enter_frames: 12u64, exit_frames: 10u64,
+            },
+            SequenceSpec {
+                id: "ov-badge", from_frame: 0u64, duration_in_frames: 36u64,
+                kind: "badge", badge: "STACKED", x_pct: 0.18, y_pct: 0.42,
+                font_size_px: 18.0, accent_hex: "#FF3B5C", fg_hex: "#F5F6FA",
+                spring_enter: false, enter_frames: 12u64, exit_frames: 10u64,
+            },
+            SequenceSpec {
+                id: "ov-shape", from_frame: 0u64, duration_in_frames: 36u64,
+                kind: "shape", x_pct: 0.14, y_pct: 0.50,
+                font_size_px: 18.0, accent_hex: "#38BDF8", fg_hex: "#F5F6FA",
+                spring_enter: false, enter_frames: 12u64, exit_frames: 10u64,
+            },
+        ],
+    }
+}
+
+priv fn build_dirty_rect_edge_comp() -> CompositionSpec {
+    CompositionSpec {
+        id: "derisk-dirty-edges",
+        width: 320u32,
+        height: 180u32,
+        fps: 30u32,
+        duration_in_frames: 56u64,
+        bg_hex: "#0B0C10",
+        accent_hex: "#F59E0B",
+        fg_hex: "#F5F6FA",
+        theme_preset: "obsidian",
+        theme_mode: "dark",
+        sequences: [
+            SequenceSpec {
+                id: "top-clip", from_frame: 0u64, duration_in_frames: 48u64,
+                kind: "badge", badge: "TOP EDGE", x_pct: 0.08, y_pct: 0.01,
+                font_size_px: 18.0, accent_hex: "#F59E0B", fg_hex: "#0B0C10",
+                spring_enter: true, enter_frames: 14u64, exit_frames: 6u64,
+            },
+            SequenceSpec {
+                id: "bot-clip", from_frame: 0u64, duration_in_frames: 36u64,
+                kind: "badge", badge: "BOTTOM EDGE", x_pct: 0.12, y_pct: 0.90,
+                font_size_px: 18.0, accent_hex: "#38BDF8", fg_hex: "#0B0C10",
+                spring_enter: true, enter_frames: 14u64, exit_frames: 5u64,
+            },
+            SequenceSpec {
+                id: "mid-mover", from_frame: 34u64, duration_in_frames: 14u64,
+                kind: "typography", title: "DISJOINT", subtitle: "Moving mid",
+                font_role: "condensed_display", x_pct: 0.10, y_pct: 0.36,
+                font_size_px: 28.0, accent_hex: "#FBBF24", fg_hex: "#F5F6FA",
+                spring_enter: true, enter_frames: 10u64, exit_frames: 4u64,
+            },
+        ],
+    }
+}
+
+priv fn build_cache_stress_comp() -> CompositionSpec {
+    CompositionSpec {
+        id: "derisk-cache-7seq",
+        width: 320u32,
+        height: 180u32,
+        fps: 30u32,
+        duration_in_frames: 36u64,
+        bg_hex: "#0B0C10",
+        accent_hex: "#F59E0B",
+        fg_hex: "#F5F6FA",
+        theme_preset: "obsidian",
+        theme_mode: "dark",
+        sequences: [
+            SequenceSpec {
+                id: "c-b1", from_frame: 0u64, duration_in_frames: 28u64,
+                kind: "badge", badge: "SLOT ONE", x_pct: 0.05, y_pct: 0.08,
+                font_size_px: 18.0, accent_hex: "#F59E0B", fg_hex: "#0B0C10",
+                spring_enter: true, enter_frames: 10u64, exit_frames: 6u64,
+            },
+            SequenceSpec {
+                id: "c-t1", from_frame: 2u64, duration_in_frames: 30u64,
+                kind: "typography", title: "LAYER TWO", subtitle: "Staggered A",
+                font_role: "condensed_display", x_pct: 0.06, y_pct: 0.28,
+                font_size_px: 26.0, accent_hex: "#FBBF24", fg_hex: "#F5F6FA",
+                spring_enter: true, enter_frames: 10u64, exit_frames: 6u64,
+            },
+            SequenceSpec {
+                id: "c-b2", from_frame: 4u64, duration_in_frames: 28u64,
+                kind: "badge", badge: "SLOT THREE", x_pct: 0.45, y_pct: 0.12,
+                font_size_px: 18.0, accent_hex: "#38BDF8", fg_hex: "#0B0C10",
+                spring_enter: true, enter_frames: 10u64, exit_frames: 6u64,
+            },
+            SequenceSpec {
+                id: "c-t2", from_frame: 6u64, duration_in_frames: 28u64,
+                kind: "typography", title: "LAYER FOUR", subtitle: "Staggered B",
+                font_role: "condensed_display", x_pct: 0.08, y_pct: 0.52,
+                font_size_px: 26.0, accent_hex: "#FF3B5C", fg_hex: "#F5F6FA",
+                spring_enter: true, enter_frames: 10u64, exit_frames: 6u64,
+            },
+            SequenceSpec {
+                id: "c-b3", from_frame: 8u64, duration_in_frames: 26u64,
+                kind: "badge", badge: "SLOT FIVE", x_pct: 0.42, y_pct: 0.68,
+                font_size_px: 18.0, accent_hex: "#22C55E", fg_hex: "#0B0C10",
+                spring_enter: true, enter_frames: 10u64, exit_frames: 6u64,
+            },
+            SequenceSpec {
+                id: "c-t3", from_frame: 10u64, duration_in_frames: 26u64,
+                kind: "typography", title: "LAYER SIX", subtitle: "Staggered C",
+                font_role: "condensed_display", x_pct: 0.36, y_pct: 0.34,
+                font_size_px: 24.0, accent_hex: "#A855F7", fg_hex: "#F5F6FA",
+                spring_enter: true, enter_frames: 10u64, exit_frames: 6u64,
+            },
+            SequenceSpec {
+                id: "c-sh", from_frame: 3u64, duration_in_frames: 30u64,
+                kind: "shape", x_pct: 0.06, y_pct: 0.84,
+                font_size_px: 18.0, accent_hex: "#F59E0B", fg_hex: "#F5F6FA",
+                spring_enter: true, enter_frames: 10u64, exit_frames: 6u64,
+            },
+        ],
+    }
+}
+
+priv fn build_24_sequence_comp() -> CompositionSpec {
+    let seqs = Vec.with_capacity<SequenceSpec>(24u64)
+    let i: u64 = 0u64
+    while i < 24u64 {
+        let start = (i * 2u64) % 24u64
+        let dur: u64 = 24u64
+        let y = 0.08 + ((i % 6u64).to_f64() * 0.13)
+        let x = 0.05 + (((i / 6u64) % 4u64).to_f64() * 0.16)
+        let mode = i % 4u64
+        if mode == 0u64 {
+            seqs.push(SequenceSpec {
+                id: "s24-${i}", from_frame: start, duration_in_frames: dur,
+                kind: "badge", badge: "CARD ${i}", x_pct: x, y_pct: y,
+                font_size_px: 16.0, accent_hex: "#F59E0B", fg_hex: "#0B0C10",
+                spring_enter: true, enter_frames: 10u64, exit_frames: 6u64,
+            })
+        } else if mode == 1u64 {
+            seqs.push(SequenceSpec {
+                id: "s24-${i}", from_frame: start, duration_in_frames: dur,
+                kind: "typography", title: "SEQ ${i}", subtitle: "Cap test",
+                font_role: "condensed_display", x_pct: x, y_pct: y,
+                font_size_px: 24.0, accent_hex: "#38BDF8", fg_hex: "#F5F6FA",
+                spring_enter: true, enter_frames: 10u64, exit_frames: 6u64,
+            })
+        } else if mode == 2u64 {
+            seqs.push(SequenceSpec {
+                id: "s24-${i}", from_frame: start, duration_in_frames: dur,
+                kind: "plate_svg", plate_template: "lower_third_card",
+                title: "PLATE ${i}", subtitle: "Bounded cache", badge: "P${i}",
+                spring_enter: true, enter_frames: 10u64, exit_frames: 6u64,
+            })
+        } else {
+            seqs.push(SequenceSpec {
+                id: "s24-${i}", from_frame: start, duration_in_frames: dur,
+                kind: "shape", x_pct: x, y_pct: y,
+                font_size_px: 16.0, accent_hex: "#FF3B5C", fg_hex: "#F5F6FA",
+                spring_enter: true, enter_frames: 10u64, exit_frames: 6u64,
+            })
+        }
+        i += 1u64
+    }
+    CompositionSpec {
+        id: "derisk-24-seq",
+        width: 320u32,
+        height: 180u32,
+        fps: 30u32,
+        duration_in_frames: 48u64,
+        bg_hex: "#0B0C10",
+        accent_hex: "#F59E0B",
+        fg_hex: "#F5F6FA",
+        theme_preset: "obsidian",
+        theme_mode: "dark",
+        sequences: move seqs,
+    }
+}
+
+test "derisk: direct RGB24 pixel parity vs librsvg on 4 overlapping translucent layers (enter, peak, exit)" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-derisk-ov-")?
+        defer { let _ = try td.close() }
+        let comp = build_overlapping_alpha_comp()
+        assert validate_composition(comp).is_ok()
+
+        let .Ok(ffmpeg_bin) = resolve_ffmpeg_bin() else { assert false; return }
+        let comp_tmp = std.path.join(td.path(), "comp_tmp")
+        assert (try std.sys.Fs.make_dir_all(comp_tmp)).is_ok()
+        let out_raw = std.path.join(td.path(), "composited.rgb24")
+        let .Ok(.Some((unique, cstats))) = render_composition_rgb24_cached_with_budget(
+            comp, ffmpeg_bin, comp_tmp, out_raw, DEFAULT_LAYER_CACHE_MAX_BYTES,
+        ) else {
+            assert false
+            return
+        }
+        assert unique > 10u64 && unique < 36u64
+        assert cstats.evictions == 0u64 && cstats.peak_resident_bytes > 0u64
+
+        let frame_bytes = comp.width.to_u64() * comp.height.to_u64() * 3u64
+        // f=6 (mid-enter alpha=0.5, dy=18 exact), f=18 (peak settled alpha=1.0), f=30 (mid-exit alpha=0.6), f=32 (late-exit alpha=0.4)
+        let check_frames: [u64; 4] = [6u64, 18u64, 30u64, 32u64]
+        for fi in check_frames {
+            let .Ok(got) = read_layer_frame_bytes(out_raw, fi * frame_bytes, frame_bytes) else { assert false; return }
+            let .Ok(svg) = build_composition_frame_svg(comp, fi) else { assert false; return }
+            let ref_svg = std.path.join(td.path(), "ref_${fi}.svg")
+            let ref_raw = std.path.join(td.path(), "ref_${fi}.rgb24")
+            let .Ok(ref_bytes) = render_ref_svg_to_rgb24(ffmpeg_bin, svg, ref_svg, ref_raw, frame_bytes) else {
+                assert false
+                return
+            }
+            let diff = compute_rgb_diff_range(got.view_of(), ref_bytes.view_of(), 0u64, frame_bytes)
+            assert diff.mean_abs < 0.5
+            assert diff.p99_diff <= 2u8
+            // On settled/exit frames (dy == 0), pure-SVG translucent stack (rows 0..86 above shape bar) matches within <=3/255 max
+            if fi >= 18u64 {
+                let svg_diff = compute_rgb_diff_range(got.view_of(), ref_bytes.view_of(), 0u64, 86u64 * comp.width.to_u64() * 3u64)
+                assert svg_diff.mean_abs < 0.3
+                assert svg_diff.max_diff <= 3u8
+            }
+        }
+    }
+}
+
+test "derisk: dirty-rect edge cases (top/bottom clip, spring overshoot, disjoint exit, backdrop restore, hold->exit)" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-derisk-dirty-")?
+        defer { let _ = try td.close() }
+        let comp = build_dirty_rect_edge_comp()
+        assert validate_composition(comp).is_ok()
+
+        let .Ok(ffmpeg_bin) = resolve_ffmpeg_bin() else { assert false; return }
+        let comp_tmp = std.path.join(td.path(), "comp_tmp")
+        assert (try std.sys.Fs.make_dir_all(comp_tmp)).is_ok()
+        let out_raw = std.path.join(td.path(), "dirty.rgb24")
+        let .Ok(.Some(_)) = render_composition_rgb24_cached_with_budget(
+            comp, ffmpeg_bin, comp_tmp, out_raw, DEFAULT_LAYER_CACHE_MAX_BYTES,
+        ) else {
+            assert false
+            return
+        }
+
+        let frame_bytes = comp.width.to_u64() * comp.height.to_u64() * 3u64
+        let row_bytes = comp.width.to_u64() * 3u64
+
+        // 1. Entering (f=2, dy_px > 0) and spring overshoot (f=9, dy_px == -3 at BOTH y_pct=0.01 and y_pct=0.90)
+        let .Ok(svg_f2) = build_composition_frame_svg(comp, 2u64) else { assert false; return }
+        let .Ok(ref_f2) = render_ref_svg_to_rgb24(ffmpeg_bin, svg_f2, std.path.join(td.path(), "f2.svg"), std.path.join(td.path(), "f2.rgb"), frame_bytes) else { assert false; return }
+        let .Ok(got_f2) = read_layer_frame_bytes(out_raw, 2u64 * frame_bytes, frame_bytes) else { assert false; return }
+        let d_f2 = compute_rgb_diff_range(got_f2.view_of(), ref_f2.view_of(), 0u64, frame_bytes)
+        assert d_f2.mean_abs < 1.5
+
+        let .Ok(svg_f9) = build_composition_frame_svg(comp, 9u64) else { assert false; return }
+        let .Ok(ref_f9) = render_ref_svg_to_rgb24(ffmpeg_bin, svg_f9, std.path.join(td.path(), "f9.svg"), std.path.join(td.path(), "f9.rgb"), frame_bytes) else { assert false; return }
+        let .Ok(got_f9) = read_layer_frame_bytes(out_raw, 9u64 * frame_bytes, frame_bytes) else { assert false; return }
+        let d_f9 = compute_rgb_diff_range(got_f9.view_of(), ref_f9.view_of(), 0u64, frame_bytes)
+        // Bottom edge rows 175..179 must match tightly (overscan eliminates the old 240-level notch bug)
+        let d_f9_bot = compute_rgb_diff_range(got_f9.view_of(), ref_f9.view_of(), 175u64 * row_bytes, 180u64 * row_bytes)
+        assert d_f9.mean_abs < 1.5
+        assert d_f9.p99_diff <= 6u8
+        assert d_f9_bot.mean_abs < 1.5 && d_f9_bot.max_diff <= 40u8
+
+        // 2. Settled hold frames (f=28 == f=29, same_as_prev == true) followed by bottom-exit frame (f=32 != f=29)
+        let .Ok(got_f28) = read_layer_frame_bytes(out_raw, 28u64 * frame_bytes, frame_bytes) else { assert false; return }
+        let .Ok(got_f29) = read_layer_frame_bytes(out_raw, 29u64 * frame_bytes, frame_bytes) else { assert false; return }
+        let .Ok(got_f32) = read_layer_frame_bytes(out_raw, 32u64 * frame_bytes, frame_bytes) else { assert false; return }
+        let d_hold = compute_rgb_diff_range(got_f28.view_of(), got_f29.view_of(), 0u64, frame_bytes)
+        let d_exit_step = compute_rgb_diff_range(got_f29.view_of(), got_f32.view_of(), 0u64, frame_bytes)
+        assert d_hold.nonzero_bytes == 0u64
+        assert d_exit_step.nonzero_bytes > 0u64
+
+        // 3. Exact reference backdrop (via f=52 empty composition SVG)
+        let .Ok(svg_bg) = build_composition_frame_svg(comp, 52u64) else { assert false; return }
+        let .Ok(ref_bg) = render_ref_svg_to_rgb24(ffmpeg_bin, svg_bg, std.path.join(td.path(), "bg.svg"), std.path.join(td.path(), "bg.rgb"), frame_bytes) else { assert false; return }
+
+        // 4. Disjoint exit at f=37: bottom badge exited at f=36 while mid typography is actively moving
+        let .Ok(got_f37) = read_layer_frame_bytes(out_raw, 37u64 * frame_bytes, frame_bytes) else { assert false; return }
+        let d_f37_bot = compute_rgb_diff_range(got_f37.view_of(), ref_bg.view_of(), 150u64 * row_bytes, 180u64 * row_bytes)
+        assert d_f37_bot.nonzero_bytes == 0u64
+
+        // 5. All-exited frames (f=49 and f=55): byte-for-byte exact backdrop restoration across entire canvas
+        let .Ok(got_f49) = read_layer_frame_bytes(out_raw, 49u64 * frame_bytes, frame_bytes) else { assert false; return }
+        let .Ok(got_f55) = read_layer_frame_bytes(out_raw, 55u64 * frame_bytes, frame_bytes) else { assert false; return }
+        assert compute_rgb_diff_range(got_f49.view_of(), ref_bg.view_of(), 0u64, frame_bytes).nonzero_bytes == 0u64
+        assert compute_rgb_diff_range(got_f55.view_of(), ref_bg.view_of(), 0u64, frame_bytes).nonzero_bytes == 0u64
+    }
+}
+
+test "derisk: bounded LRU cache enforces default, tight, and tiny budgets with bit-for-bit RGB24 parity" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-derisk-cache-")?
+        defer { let _ = try td.close() }
+        let comp = build_cache_stress_comp()
+        assert validate_composition(comp).is_ok()
+
+        let .Ok(ffmpeg_bin) = resolve_ffmpeg_bin() else { assert false; return }
+        let total_bytes = comp.duration_in_frames * comp.width.to_u64() * comp.height.to_u64() * 3u64
+
+        // 1. Default 64 MiB budget: zero evictions, zero reloads, zero bypasses
+        let tmp_def = std.path.join(td.path(), "tmp_def")
+        assert (try std.sys.Fs.make_dir_all(tmp_def)).is_ok()
+        let raw_def = std.path.join(td.path(), "def.rgb24")
+        let .Ok(.Some((u_def, cs_def))) = render_composition_rgb24_cached_with_budget(
+            comp, ffmpeg_bin, tmp_def, raw_def, DEFAULT_LAYER_CACHE_MAX_BYTES,
+        ) else { assert false; return }
+        assert cs_def.max_bytes == DEFAULT_LAYER_CACHE_MAX_BYTES
+        assert cs_def.evictions == 0u64
+        assert cs_def.reloads == 0u64
+        assert cs_def.streaming_bypasses == 0u64
+        assert cs_def.peak_resident_bytes > 0u64 && cs_def.peak_resident_bytes <= DEFAULT_LAYER_CACHE_MAX_BYTES
+
+        // 2. Tight budget (~1/3 of uncapped peak): forces LRU evictions + reloads with exact 0-byte diff
+        let tight_budget = cs_def.peak_resident_bytes / 3u64
+        let tmp_tight = std.path.join(td.path(), "tmp_tight")
+        assert (try std.sys.Fs.make_dir_all(tmp_tight)).is_ok()
+        let raw_tight = std.path.join(td.path(), "tight.rgb24")
+        let .Ok(.Some((u_tight, cs_tight))) = render_composition_rgb24_cached_with_budget(
+            comp, ffmpeg_bin, tmp_tight, raw_tight, tight_budget,
+        ) else { assert false; return }
+        assert u_tight == u_def
+        assert cs_tight.max_bytes == tight_budget
+        assert cs_tight.evictions > 0u64
+        assert cs_tight.reloads > 0u64
+        assert cs_tight.peak_resident_bytes > 0u64 && cs_tight.peak_resident_bytes <= tight_budget
+        assert count_file_byte_diffs(raw_def, raw_tight, total_bytes) == .Ok(0u64)
+
+        // 3. Tiny budget (64 bytes, smaller than any cropped layer): streaming bypass, 0 peak resident, 0-byte diff
+        let tmp_tiny = std.path.join(td.path(), "tmp_tiny")
+        assert (try std.sys.Fs.make_dir_all(tmp_tiny)).is_ok()
+        let raw_tiny = std.path.join(td.path(), "tiny.rgb24")
+        let .Ok(.Some((u_tiny, cs_tiny))) = render_composition_rgb24_cached_with_budget(
+            comp, ffmpeg_bin, tmp_tiny, raw_tiny, 64u64,
+        ) else { assert false; return }
+        assert u_tiny == u_def
+        assert cs_tiny.max_bytes == 64u64
+        assert cs_tiny.streaming_bypasses > 0u64
+        assert cs_tiny.peak_resident_bytes == 0u64
+        assert count_file_byte_diffs(raw_def, raw_tiny, total_bytes) == .Ok(0u64)
+    }
+}
+
+test "derisk: 24-sequence composition MP4 with 256 KiB cache budget enforces cap and outputs valid MP4" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-derisk-24seq-")?
+        defer { let _ = try td.close() }
+        let comp = build_24_sequence_comp()
+        assert validate_composition(comp).is_ok()
+
+        let budget: u64 = 256u64 * 1024u64
+        let out_mp4 = std.path.join(td.path(), "comp24.mp4")
+        let .Ok((vr, fstats, cstats)) = render_composition_mp4_with_budget(comp, out_mp4, budget) else {
+            assert false
+            return
+        }
+        assert vr.width == 320u32 && vr.height == 180u32
+        assert vr.frame_count == 48u64
+        assert vr.bytes_written > 1000u64
+        assert fstats.total_frames == 48u64
+        assert fstats.unique_frames_rendered + fstats.settled_skipped_frames == 48u64
+        assert cstats.max_bytes == budget
+        assert cstats.peak_resident_bytes <= budget
+        assert cstats.evictions > 0u64
+    }
+}

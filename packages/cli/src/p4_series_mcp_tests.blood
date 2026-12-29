@@ -1,0 +1,170 @@
+/// Phase 4 tests: TransitionSeries compilation and the native `hollyblood mcp` server.
+namespace hollyblood.cli
+
+priv fn p4_series_fixture() -> TransitionSeriesSpec {
+    TransitionSeriesSpec {
+        id: "series-a",
+        title: "Series A",
+        width: 640u32,
+        height: 360u32,
+        fps: 24u32,
+        scenes: [
+            SeriesScene {
+                id: "intro", kind: "image", source_path: "media/intro.png", duration_ms: 2000u64,
+                transition_in: hollyblood.edit.TransitionSpec { kind: "fade", duration_ms: 300u64 },
+            },
+            SeriesScene {
+                id: "body", kind: "video", source_path: "media/body.mp4", duration_ms: 3000u64,
+                transition_in: hollyblood.edit.TransitionSpec { kind: "wipeleft", duration_ms: 400u64 },
+            },
+            SeriesScene {
+                id: "outro", kind: "composition", source_path: "specs/outro.json", duration_ms: 1500u64,
+                transition_in: hollyblood.edit.TransitionSpec { kind: "fade", duration_ms: 250u64 },
+            },
+        ],
+        layers: [
+            MediaLayer {
+                id: "pip", kind: "video", source_path: "media/pip.mp4", start_ms: 500u64, duration_ms: 1500u64,
+                x: 400i32, y: 20i32, width: 200u32, height: 112u32,
+            },
+            MediaLayer { id: "bed", kind: "audio", source_path: "media/bed.wav", start_ms: 250u64, gain_db: -6.0 },
+            MediaLayer {
+                id: "logo", kind: "image", source_path: "media/logo.png", duration_ms: 6000u64,
+                x: 16i32, y: 16i32, width: 64u32, height: 64u32, opacity: 0.8,
+            },
+        ],
+        export: hollyblood.edit.ExportSpec { output_path: "out/series.mp4", aspect_ratio: "16:9", fps: 24u32 },
+    }
+}
+
+test "series compiles scenes to a base track, visual layers to stacked overlays, audio to layers" {
+    let spec = p4_series_fixture()
+    let paths = planned_series_scene_paths(spec)
+    assert paths.len() == 3u64
+    assert paths[0u64] == "media/intro.png"
+    assert paths[2u64] == "out/series.mp4.work/scene_2.mp4"
+    let .Ok(tl) = compile_series_to_timeline(spec, paths.view_of()) else { assert false; return }
+    assert tl.schema_version == hollyblood.edit.TIMELINE_V2_SCHEMA_VERSION
+    assert tl.tracks.len() == 3u64
+    assert tl.tracks[0u64].id == "series-base" && tl.tracks[0u64].z_index == 0i32
+    assert tl.tracks[0u64].clips.len() == 3u64
+    assert tl.tracks[0u64].clips[0u64].transition_in.kind == "none"
+    assert tl.tracks[0u64].clips[1u64].transition_in.kind == "wipeleft"
+    assert tl.tracks[0u64].clips[1u64].width == 640u32
+    assert tl.tracks[0u64].clips[2u64].source_path == "out/series.mp4.work/scene_2.mp4"
+    assert tl.tracks[1u64].id == "layer-track-0" && tl.tracks[1u64].z_index == 1i32
+    assert tl.tracks[1u64].clips[0u64].timeline_start_ms == 500u64
+    assert tl.tracks[2u64].id == "layer-track-2" && tl.tracks[2u64].z_index == 2i32
+    assert tl.audio_layers.len() == 1u64
+    assert tl.audio_layers[0u64].offset_ms == 250u64
+    assert tl.audio_layers[0u64].gain_db == -6.0
+    let work = p4_series_fixture()
+    work.work_dir = "tmp/w"
+    assert series_scene_output_path(work, 2u64) == "tmp/w/scene_2.mp4"
+}
+
+test "series validation rejects bad schema, kinds, unsafe paths, still durations and path mismatch" {
+    let base = p4_series_fixture()
+    let bad_schema = base.clone()
+    bad_schema.schema_version = "hollyblood.series.v0"
+    assert validate_transition_series(bad_schema) is .Err(_)
+    let empty = base.clone()
+    empty.scenes = []
+    assert validate_transition_series(empty) is .Err(_)
+    let bad_kind = base.clone()
+    bad_kind.scenes = [SeriesScene { kind: "hologram", source_path: "a.mp4", duration_ms: 10u64 }]
+    assert validate_transition_series(bad_kind) is .Err(_)
+    let unsafe_path = base.clone()
+    unsafe_path.scenes = [SeriesScene { kind: "video", source_path: "../etc/passwd", duration_ms: 10u64 }]
+    assert validate_transition_series(unsafe_path) is .Err(_)
+    let still = base.clone()
+    still.scenes = [SeriesScene { kind: "image", source_path: "a.png" }]
+    assert validate_transition_series(still) is .Err(_)
+    let bad_tr = base.clone()
+    bad_tr.scenes = [SeriesScene {
+        kind: "video", source_path: "a.mp4", duration_ms: 10u64,
+        transition_in: hollyblood.edit.TransitionSpec { kind: "explode" },
+    }]
+    assert validate_transition_series(bad_tr) is .Err(_)
+    assert compile_series_to_timeline(base, ["only-one.mp4"]) is .Err(_)
+    assert parse_transition_series_json("{\"schema_version\":") is .Err(_)
+}
+
+test "mcp tool argv maps JSON args to CLI flags" {
+    assert mcp_flag_name("shard_dir") == "shard-dir"
+    assert mcp_flag_name("duration_ms") == "duration-ms"
+    let .Ok(plate) = mcp_tool_argv(
+        "hollyblood_render_plate",
+        "{\"out\":\"p.png\",\"title\":\"Hi\",\"width\":320,\"height\":180,\"transparent\":true}",
+    ) else { assert false; return }
+    assert plate[0u64] == "motion" && plate[1u64] == "plate"
+    assert flag_str(plate.view_of(), "--out", "") == "p.png"
+    assert flag_str(plate.view_of(), "--title", "") == "Hi"
+    assert flag_str(plate.view_of(), "--width", "") == "320"
+    assert flag_bool(plate.view_of(), "--transparent")
+    let .Ok(film) = mcp_tool_argv("hollyblood_render_film", "{\"out\":\"f.mp4\",\"shard_dir\":\"s\",\"workers\":3}") else { assert false; return }
+    assert film[0u64] == "film" && film[1u64] == "shards" && film[2u64] == "run"
+    assert flag_str(film.view_of(), "--mode", "") == "local_parallel"
+    assert flag_str(film.view_of(), "--shard-dir", "") == "s"
+    assert flag_str(film.view_of(), "--workers", "") == "3"
+    let .Ok(film_direct) = mcp_tool_argv("hollyblood_render_film", "{\"mode\":\"local_direct\"}") else { assert false; return }
+    assert flag_str(film_direct.view_of(), "--mode", "") == "local_direct"
+    let .Ok(plan) = mcp_tool_argv("hollyblood_render_series", "{\"spec\":\"s.json\",\"plan_only\":true}") else { assert false; return }
+    assert plan[0u64] == "series" && plan[1u64] == "plan"
+    let .Ok(probe) = mcp_tool_argv("hollyblood_probe", "{\"path\":\"clip.mp4\"}") else { assert false; return }
+    assert probe.len() == 3u64 && probe[2u64] == "clip.mp4"
+    assert mcp_tool_argv("hollyblood_probe", "{}") is .Err(_)
+    assert mcp_tool_argv("hollyblood_gen_run", "{}") is .Err(_)
+    assert mcp_tool_argv("hollyblood_render_motion", r#"{"title":"--spec"}"#) is .Err(_)
+    let .Ok(ad) = mcp_tool_argv("hollyblood_export_ad_kit", r#"{"spec":"ad.json"}"#) else { assert false; return }
+    assert ad[1u64] == "ad-kit" && ad[3u64] == "ad.json"
+    let .Ok(qa) = mcp_tool_argv("hollyblood_qa", r#"{"samples":5}"#) else { assert false; return }
+    assert qa[1u64] == "qa" && qa[3u64] == "5"
+    assert mcp_tool_argv("hollyblood_render_plate", "{\"width\":-4}") is .Err(_)
+    let .Ok(doctor) = mcp_tool_argv("hollyblood_doctor", "") else { assert false; return }
+    assert doctor.len() == 1u64 && doctor[0u64] == "doctor"
+}
+
+test "mcp server answers initialize, tools/list, notifications, errors and renders a plate" {
+    provide { std.sys.Host } {
+        let server = build_hollyblood_mcp_server()
+        let .Some(init) = handle_hollyblood_mcp_line(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") else {
+            assert false
+            return
+        }
+        assert init.contains("\"id\":1") && init.contains("protocolVersion")
+        let .Some(list) = handle_hollyblood_mcp_line(server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") else {
+            assert false
+            return
+        }
+        assert list.contains("hollyblood_render_plate") && list.contains("hollyblood_render_series")
+        assert !list.contains("hollyblood_gen_run")
+        assert handle_hollyblood_mcp_line(server, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+        assert handle_hollyblood_mcp_line(server, "   ") is .None
+        let .Some(unknown) = handle_hollyblood_mcp_line(
+            server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{}}}",
+        ) else {
+            assert false
+            return
+        }
+        assert unknown.contains("-32602")
+        let .Some(bad) = handle_hollyblood_mcp_line(server, "{not json") else {
+            assert false
+            return
+        }
+        assert bad.contains("\"error\"")
+
+        let td = std.r#test.TempDir.with_prefix("hb-p4-mcp-")?
+        defer { let _ = try td.close() }
+        let png = std.path.join(td.path(), "mcp_plate.png")
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"hollyblood_render_plate\",\"arguments\":{\"out\":\"${png}\",\"title\":\"MCP\",\"width\":320,\"height\":180,\"transparent\":true}}}"
+        let .Some(res) = handle_hollyblood_mcp_line(server, call) else {
+            assert false
+            return
+        }
+        assert res.contains("\"id\":4")
+        assert res.contains("\"isError\":false")
+        let info = bloodkit.visual.inspect_png_file(png)?
+        assert info.width == 320u32 && info.height == 180u32
+    }
+}

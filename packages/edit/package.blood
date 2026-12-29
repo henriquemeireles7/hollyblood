@@ -1,0 +1,13 @@
+Package {
+    name: "hollyblood.edit"
+    version: "0.1.0"
+    caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Random, .Net, .Scheduler]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Net, .Scheduler]
+    deps: [
+        Dep { name: "hollyblood.core", caps: [] }
+        Dep { name: "bloodkit.proc", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90", path: "packages/proc" }, caps: [.Fs, .Env, .Process, .Clock] }
+        Dep { name: "bloodkit.fs", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "9cd9894c4823f47b78a197935a58777de218ef35", path: "packages/fs" }, caps: [.Fs, .Env, .Random] }
+        Dep { name: "bloodkit.otel_sink", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90", path: "packages/otel-sink" }, caps: [.Fs, .Clock, .Random, .Net, .Scheduler] }
+        Dep { name: "bloodkit.visual", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90", path: "packages/visual" }, caps: [.Fs] }
+    ]
+}

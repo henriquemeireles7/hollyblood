@@ -1,0 +1,402 @@
+namespace hollyblood.edit
+
+test "p1 timeline v2: validation, transition bounds, opacity/fit_mode, and unsafe paths" {
+    let good = TimelineV2Spec {
+        id: "tl2-valid",
+        title: "Multi-Track Demo",
+        width: 1080u32,
+        height: 1920u32,
+        fps: 30u32,
+        tracks: [
+            VideoTrack {
+                id: "base",
+                z_index: 0i32,
+                clips: [
+                    TrackClip { id: "c1", source_path: "/tmp/a.mp4", duration_ms: 2000u64 },
+                    TrackClip {
+                        id: "c2",
+                        source_path: "/tmp/b.mp4",
+                        duration_ms: 2000u64,
+                        transition_in: TransitionSpec { kind: "dissolve", duration_ms: 400u64, audio_crossfade: true },
+                    },
+                ],
+            },
+            VideoTrack {
+                id: "pip",
+                z_index: 2i32,
+                clips: [
+                    TrackClip {
+                        id: "ov1",
+                        source_path: "/tmp/broll.mp4",
+                        timeline_start_ms: 500u64,
+                        duration_ms: 1500u64,
+                        x: 40i32,
+                        y: 60i32,
+                        width: 320u32,
+                        height: 320u32,
+                        opacity: 0.85,
+                        fit_mode: "contain",
+                        matte: MatteSpec { mode: "luma", source_path: "/tmp/matte.png" },
+                    },
+                ],
+            },
+        ],
+        export: ExportSpec { output_path: "/tmp/out.mp4", aspect_ratio: "9:16", preset: "ultrafast" },
+    }
+    assert validate_timeline_v2(good).is_ok()
+
+    // Deterministic canonical hash
+    let h1 = canonical_timeline_v2_hash(good)
+    let h2 = canonical_timeline_v2_hash(good)
+    assert h1.is_ok()
+    assert h1 == h2
+
+    // Reject transition duration >= clip duration
+    let bad_tr = TimelineV2Spec {
+        width: 640u32,
+        height: 360u32,
+        fps: 30u32,
+        tracks: [
+            VideoTrack {
+                id: "base",
+                z_index: 0i32,
+                clips: [
+                    TrackClip {
+                        id: "c1",
+                        source_path: "/tmp/a.mp4",
+                        duration_ms: 500u64,
+                        transition_in: TransitionSpec { kind: "fade", duration_ms: 500u64 },
+                    },
+                ],
+            },
+        ],
+        export: ExportSpec { output_path: "/tmp/out.mp4" },
+    }
+    assert validate_timeline_v2(bad_tr).is_err()
+
+    // Reject opacity > 1.0 and invalid fit_mode
+    let bad_opacity = TimelineV2Spec {
+        width: 640u32,
+        height: 360u32,
+        tracks: [VideoTrack { clips: [TrackClip { source_path: "/tmp/a.mp4", opacity: 1.25 }] }],
+        export: ExportSpec { output_path: "/tmp/out.mp4" },
+    }
+    assert validate_timeline_v2(bad_opacity).is_err()
+
+    let bad_fit = TimelineV2Spec {
+        width: 640u32,
+        height: 360u32,
+        tracks: [VideoTrack { clips: [TrackClip { source_path: "/tmp/a.mp4", fit_mode: "stretch" }] }],
+        export: ExportSpec { output_path: "/tmp/out.mp4" },
+    }
+    assert validate_timeline_v2(bad_fit).is_err()
+
+    // Reject unsafe matte path (SSRF/traversal)
+    let bad_matte = TimelineV2Spec {
+        width: 640u32,
+        height: 360u32,
+        tracks: [
+            VideoTrack {
+                clips: [
+                    TrackClip {
+                        source_path: "/tmp/a.mp4",
+                        matte: MatteSpec { mode: "luma", source_path: "http://169.254.169.254/matte.png" },
+                    },
+                ],
+            },
+        ],
+        export: ExportSpec { output_path: "/tmp/out.mp4" },
+    }
+    assert validate_timeline_v2(bad_matte).is_err()
+}
+
+test "p1 timeline v2: lossless v1 to v2 up-conversion and auto-detect JSON parsing" {
+    let v1 = TimelineSpec {
+        id: "tl-v1-legacy",
+        title: "Legacy Short",
+        clips: [
+            TimelineClip { id: "c1", source_path: "/tmp/clip1.mp4", start_ms: 0u64, end_ms: 1500u64, speed: 1.0, mute: false },
+            TimelineClip { id: "c2", source_path: "/tmp/clip2.mp4", start_ms: 500u64, end_ms: 2500u64, speed: 2.0, mute: true },
+        ],
+        audio_layers: [
+            AudioLayer { id: "bg", source_path: "/tmp/bed.wav", offset_ms: 100u64, gain_db: -8.0, duck_under_speech: true },
+        ],
+        export: ExportSpec { output_path: "/tmp/legacy_out.mp4", aspect_ratio: "16:9", fps: 24u32, preset: "fast" },
+    }
+    let v1_json = timeline_to_json(v1)
+    assert !is_timeline_v2_json(v1_json)
+
+    let .Ok(v2) = parse_timeline_v2_or_v1_json(v1_json) else { assert false; return }
+    assert v2.schema_version == TIMELINE_V2_SCHEMA_VERSION
+    assert v2.id == "tl-v1-legacy"
+    assert v2.width == 1920u32
+    assert v2.height == 1080u32
+    assert v2.fps == 24u32
+    assert v2.tracks.len() == 1u64
+    assert v2.tracks[0u64].clips.len() == 2u64
+    assert v2.tracks[0u64].clips[0u64].timeline_start_ms == 0u64
+    assert v2.tracks[0u64].clips[0u64].duration_ms == 1500u64
+    assert v2.tracks[0u64].clips[1u64].timeline_start_ms == 1500u64
+    assert v2.tracks[0u64].clips[1u64].duration_ms == 1000u64
+    assert v2.tracks[0u64].clips[1u64].mute
+    assert v2.audio_layers.len() == 1u64
+    assert validate_timeline_v2(v2).is_ok()
+
+    // Round-trip v2 JSON
+    let v2_json = timeline_v2_to_json(v2)
+    assert is_timeline_v2_json(v2_json)
+    assert parse_timeline_v2_or_v1_json(v2_json) == .Ok(v2)
+}
+
+test "p1 timeline v2: pure filtergraph builds xfade, acrossfade, luma alphamerge, and overlay enable" {
+    let spec = TimelineV2Spec {
+        id: "graph-test",
+        width: 320u32,
+        height: 180u32,
+        fps: 15u32,
+        tracks: [
+            // Intentionally unsorted z_index to verify ascending z-order sorting
+            VideoTrack {
+                id: "top-matte",
+                z_index: 10i32,
+                clips: [
+                    TrackClip {
+                        id: "pip1",
+                        source_path: "/tmp/broll.mp4",
+                        timeline_start_ms: 400u64,
+                        duration_ms: 1200u64,
+                        x: 20i32,
+                        y: 16i32,
+                        width: 120u32,
+                        height: 120u32,
+                        opacity: 0.9,
+                        fit_mode: "cover",
+                        mute: true,
+                        matte: MatteSpec { mode: "luma", source_path: "/tmp/circle_matte.png", invert: true },
+                    },
+                ],
+            },
+            VideoTrack {
+                id: "base",
+                z_index: 0i32,
+                clips: [
+                    TrackClip { id: "a", source_path: "/tmp/base_a.mp4", duration_ms: 1500u64 },
+                    TrackClip {
+                        id: "b",
+                        source_path: "/tmp/base_b.mp4",
+                        duration_ms: 1500u64,
+                        transition_in: TransitionSpec { kind: "dissolve", duration_ms: 400u64, audio_crossfade: true },
+                    },
+                ],
+            },
+        ],
+        audio_layers: [
+            AudioLayer { id: "music", source_path: "/tmp/music.wav", offset_ms: 200u64, gain_db: -6.0, duck_under_speech: false },
+        ],
+        export: ExportSpec { output_path: "/tmp/out.mp4", preset: "ultrafast" },
+        emit_progress_ndjson: true,
+    }
+    let .Ok((pre, fc, v_lbl, a_lbl)) = build_timeline_v2_filtergraph(spec, [], "", "", false, "lanczos") else {
+        assert false
+        return
+    }
+    assert v_lbl == "[vout]"
+    assert !a_lbl.is_empty()
+    assert pre.len() > 6u64
+    assert fc.contains("xfade=transition=dissolve:duration=0.400:offset=1.100")
+    assert fc.contains("acrossfade=d=0.400")
+    assert fc.contains("format=gray,negate")
+    assert fc.contains("alphamerge")
+    assert fc.contains("colorchannelmixer=aa=0.9")
+    assert fc.contains("overlay=x=20:y=16:eof_action=pass:enable='between(t,0.400,1.600)'")
+    assert fc.contains("amix=inputs=2:duration=first:normalize=0")
+}
+
+test "p1 progress: NDJSON formatting and monotonic FFmpeg progress timestamp parsing" {
+    let ev = ProgressEvent {
+        stage: "encode",
+        pct: 50.0,
+        out_time_ms: 1500u64,
+        total_ms: 3000u64,
+        frame: 45u64,
+        speed: "2.5x",
+    }
+    let line = format_progress_ndjson(ev)
+    assert !line.contains("\n")
+    assert line.contains("\"hollyblood.progress.v1\"")
+    assert line.contains("\"encode\"")
+    assert line.contains("1500")
+
+    let sample = "frame=10\nout_time_us=500000\nout_time_ms=500000\nspeed= 2.1x\nprogress=continue\nframe=20\nout_time_us=400000\nout_time_us=1200000\nspeed=3.0x\nprogress=continue\nframe=30 time=00:00:02.50 speed=4.0x\rframe=40 time=00:00:03.00 speed=5.0x\nprogress=end\n"
+    let times = parse_ffmpeg_progress_time_ms(sample)
+    assert times.len() == 4u64
+    assert times[0u64] == 500u64
+    assert times[1u64] == 1200u64
+    assert times[2u64] == 2500u64
+    assert times[3u64] == 3000u64
+
+    let events = parse_ffmpeg_progress_events(sample, 3000u64, "encode")
+    assert events.len() == 4u64
+    assert events[0u64].pct > 16.0 && events[0u64].pct < 17.0
+    assert events[3u64].pct == 100.0
+    assert events[3u64].frame == 40u64
+    assert events[3u64].speed == "5.0x"
+
+    provide { std.sys.Host } {
+        emit_progress_stderr(ev)
+    }
+}
+
+test "p1 e2e: real FFmpeg 3-track TimelineV2Spec with xfade dissolve and circular luma-matte PiP" {
+    provide { std.sys.Host } {
+        let doc = media_doctor()
+        assert doc.ready
+
+        let td = std.r#test.TempDir.with_prefix("hb-p1-v2-")?
+        defer { let _ = try td.close() }
+
+        let base_a = std.path.join(td.path(), "base_a.mp4")
+        let base_b = std.path.join(td.path(), "base_b.mp4")
+        let broll = std.path.join(td.path(), "broll.mp4")
+        let matte_png = std.path.join(td.path(), "circle_matte.png")
+        let badge_png = std.path.join(td.path(), "badge.png")
+        let out_mp4 = std.path.join(td.path(), "v2_out.mp4")
+
+        // 1. Base clip A (1.5s, 320x180, 440Hz sine)
+        let r_a = run_ffmpeg_args([
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=1.5",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.5",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", base_a.clone(),
+        ], 30_000u64)
+        assert r_a.ok
+
+        // 2. Base clip B (1.5s, 320x180, 660Hz sine)
+        let r_b = run_ffmpeg_args([
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "smptebars=size=320x180:rate=15:duration=1.5",
+            "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=1.5",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", base_b.clone(),
+        ], 30_000u64)
+        assert r_b.ok
+
+        // 3. B-roll PiP clip (1.2s, 160x160 solid red/animated)
+        let r_br = run_ffmpeg_args([
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=red:size=160x160:rate=15:duration=1.2",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            broll.clone(),
+        ], 30_000u64)
+        assert r_br.ok
+
+        // 4. Circular luma matte PNG (160x160) via geq
+        // geq needs quotes and parens, which the argv sandbox blocks, so it goes through a filter script.
+        let r_m = run_ffmpeg_with_script(
+            ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:size=160x160:d=0.1"],
+            "-/filter_complex",
+            "[0:v]format=gray,geq=lum='if(lte(pow(X-W/2,2)+pow(Y-H/2,2),pow(60,2)),255,0)'[m]",
+            ["-map", "[m]", "-frames:v", "1", matte_png.clone()],
+            30_000u64,
+        )
+        assert r_m.ok
+
+        // 5. Third track semi-transparent badge PNG (64x32)
+        let r_bg = run_ffmpeg_args([
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=yellow:size=64x32:d=0.1",
+            "-frames:v", "1", badge_png.clone(),
+        ], 30_000u64)
+        assert r_bg.ok
+
+        // Render 3-track TimelineV2Spec in a single fused FFmpeg pass
+        let spec = TimelineV2Spec {
+            id: "e2e-3track",
+            title: "3-Track xfade + luma matte PiP",
+            width: 320u32,
+            height: 180u32,
+            fps: 15u32,
+            tracks: [
+                VideoTrack {
+                    id: "base",
+                    z_index: 0i32,
+                    clips: [
+                        TrackClip { id: "a", source_path: base_a, duration_ms: 1500u64 },
+                        TrackClip {
+                            id: "b",
+                            source_path: base_b,
+                            duration_ms: 1500u64,
+                            transition_in: TransitionSpec { kind: "dissolve", duration_ms: 400u64, audio_crossfade: true },
+                        },
+                    ],
+                },
+                VideoTrack {
+                    id: "pip-luma",
+                    z_index: 1i32,
+                    clips: [
+                        TrackClip {
+                            id: "pip",
+                            source_path: broll,
+                            timeline_start_ms: 400u64,
+                            duration_ms: 1200u64,
+                            x: 16i32,
+                            y: 10i32,
+                            width: 120u32,
+                            height: 120u32,
+                            opacity: 0.9,
+                            fit_mode: "cover",
+                            mute: true,
+                            matte: MatteSpec { mode: "luma", source_path: matte_png },
+                        },
+                    ],
+                },
+                VideoTrack {
+                    id: "badge-overlay",
+                    z_index: 2i32,
+                    clips: [
+                        TrackClip {
+                            id: "badge",
+                            source_path: badge_png,
+                            kind: "image",
+                            timeline_start_ms: 200u64,
+                            duration_ms: 1800u64,
+                            x: 240i32,
+                            y: 12i32,
+                            width: 64u32,
+                            height: 32u32,
+                            opacity: 0.75,
+                            fit_mode: "fill",
+                            mute: true,
+                        },
+                    ],
+                },
+            ],
+            export: ExportSpec {
+                output_path: out_mp4.clone(),
+                aspect_ratio: "16:9",
+                fps: 15u32,
+                crf: 28u32,
+                preset: "ultrafast",
+                normalize_loudness: false,
+            },
+            emit_progress_ndjson: true,
+        }
+
+        let .Ok(res) = render_timeline_v2(spec) else { assert false; return }
+        assert res.width == 320u32
+        assert res.height == 180u32
+        assert res.aspect_ratio == "16:9"
+        assert res.tracks_rendered == 3u64
+        assert res.clips_rendered == 4u64
+        assert res.file_bytes > 1000u64
+        // 1500 + 1500 - 400 = 2600ms expected duration
+        assert res.duration_ms >= 2200u64 && res.duration_ms <= 3000u64
+
+        let .Ok(probed) = probe_media_info(out_mp4) else { assert false; return }
+        assert probed.has_video
+        assert probed.has_audio
+        assert probed.width == 320u32
+        assert probed.height == 180u32
+    }
+}

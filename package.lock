@@ -1,0 +1,217 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "bloodkit.browser"
+      url: "https://github.com/henriquemeireles7/bloodkit.git"
+      version: "0.1.0"
+      commit: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90"
+      hash: "blake3:604d1b730e0cea7dfdf2d8bb1ee21064da25e3593d6dd13b13c05f09bebee979"
+      path: "packages/browser"
+      deps: ["bloodkit.http"]
+      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    }
+    LockedDep {
+      name: "bloodkit.color"
+      url: "https://github.com/henriquemeireles7/bloodkit.git"
+      version: "0.1.0"
+      commit: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90"
+      hash: "blake3:42ab3ffdb5221c9afdea0e26566754783f6cfb03c6736797bdfdf14e07d8fde0"
+      path: "packages/color"
+    }
+    LockedDep {
+      name: "bloodkit.fs"
+      url: "https://github.com/henriquemeireles7/bloodkit.git"
+      version: "0.1.0"
+      commit: "9cd9894c4823f47b78a197935a58777de218ef35"
+      hash: "blake3:5794a841be96b14d401ef52aa8ae32020326098b701d6d3a0e2b307ad7aa37fd"
+      path: "packages/fs"
+      caps: [.Env, .Fs, .Random]
+    }
+    LockedDep {
+      name: "bloodkit.http"
+      url: "https://github.com/henriquemeireles7/bloodkit.git"
+      version: "0.1.0"
+      commit: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90"
+      hash: "blake3:f14a2c99f9282937e65608bb164044bbc7f21f9103327491d4b4758d075c1bdc"
+      path: "packages/http"
+      deps: ["brotli", "clot.lib", "tls", "tls.io"]
+      caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "bloodkit.mcp"
+      url: "https://github.com/henriquemeireles7/bloodkit.git"
+      version: "0.1.0"
+      commit: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90"
+      hash: "blake3:d4dea54dfbf830f3d2df292d8ff7be35eb8bbcfc77ae5296c4b3103cb1c4114b"
+      path: "packages/mcp"
+      caps: [.Stdio]
+    }
+    LockedDep {
+      name: "bloodkit.otel_sink"
+      url: "https://github.com/henriquemeireles7/bloodkit.git"
+      version: "0.1.1"
+      commit: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90"
+      hash: "blake3:cfe711b20dfca2cb02d2e90d704609b95ad3f2354c18516bcbe4787216043b23"
+      path: "packages/otel-sink"
+      deps: ["bloodkit.http", "bloodkit.vault"]
+      caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "bloodkit.proc"
+      url: "https://github.com/henriquemeireles7/bloodkit.git"
+      version: "0.1.0"
+      commit: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90"
+      hash: "blake3:19eb37ef7012f49ef3536d09bb7a4290e9740af7c5a22b0324281124f76686c6"
+      path: "packages/proc"
+      caps: [.Clock, .Env, .Fs, .Process]
+    }
+    LockedDep {
+      name: "bloodkit.resilience"
+      url: "https://github.com/henriquemeireles7/bloodkit.git"
+      version: "0.1.1"
+      commit: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90"
+      hash: "blake3:2ee8138cdc9f5a5a9ec30491d46c30d0f55b4cc617179e5a70f5b59f8e3cb387"
+      path: "packages/resilience"
+      deps: ["bloodkit.resilience_core", "bsqlite"]
+      caps: [.Clock, .Fs, .Random, .Stdio]
+    }
+    LockedDep {
+      name: "bloodkit.resilience_core"
+      url: "https://github.com/henriquemeireles7/bloodkit.git"
+      version: "0.1.0"
+      commit: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90"
+      hash: "blake3:1a9713b5e3e399ed37751518ae0487ee3febdc40d8d9d993bc3ae8a13634e855"
+      path: "packages/resilience-core"
+    }
+    LockedDep {
+      name: "bloodkit.sqlite"
+      url: "https://github.com/henriquemeireles7/bloodkit.git"
+      version: "0.1.0"
+      commit: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90"
+      hash: "blake3:efc09f91e6adc68502db374f2bbe3de03dd5f67461c6b7c6d73ca68e53a17ad0"
+      path: "packages/sqlite"
+      deps: ["bsqlite", "clot.lib"]
+      caps: [.Clock, .Fs, .Random, .Stdio]
+    }
+    LockedDep {
+      name: "bloodkit.vault"
+      url: "https://github.com/henriquemeireles7/bloodkit.git"
+      version: "0.1.1"
+      commit: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90"
+      hash: "blake3:d2bffd4686a94064efd8d487806e50164c285274c774e870f8d29462d75ef9ce"
+      path: "packages/vault"
+      caps: [.Fs, .Random]
+    }
+    LockedDep {
+      name: "bloodkit.visual"
+      url: "https://github.com/henriquemeireles7/bloodkit.git"
+      version: "0.1.0"
+      commit: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90"
+      hash: "blake3:2c108662fc5feb26d57fa20ae62cdcc221ccf47effabd45f3fbb65a9a2ae4377"
+      path: "packages/visual"
+      deps: ["bloodkit.color"]
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "bloodui.core"
+      url: "https://github.com/henriquemeireles7/bloodui.git"
+      version: "0.1.0"
+      commit: "587353cfcf98d1645a9955dcf46dcdb0d7925e17"
+      hash: "blake3:f3424196411a80c0f06ba7f9700d724266d4cbc95908a898011f92bd396ea1dd"
+      path: "packages/core"
+    }
+    LockedDep {
+      name: "bloodui.themes"
+      url: "https://github.com/henriquemeireles7/bloodui.git"
+      version: "0.1.0"
+      commit: "587353cfcf98d1645a9955dcf46dcdb0d7925e17"
+      hash: "blake3:73c814a1e1b0742b21f13cbcadd4cbe40863f29d09839e53ce7f385ef28af5ae"
+      path: "packages/themes"
+    }
+    LockedDep {
+      name: "brotli"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:34e30df77accd39de278609f30181eeae12ff323e1950d86f8089570b24ef1a6"
+      path: "pkg/brotli"
+    }
+    LockedDep {
+      name: "bsqlite"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:4075b713203aec2f36d0313fe8a335ba8d6973f8a2fa26412854b11e6e87e520"
+      path: "pkg/bsqlite"
+      caps: [.Clock, .Fs, .Stdio]
+    }
+    LockedDep {
+      name: "clot.lib"
+      url: "https://github.com/henriquemeireles7/clot.git"
+      version: "0.9.0"
+      commit: "3f3bc989e930824a6e76e5a03ce787fb793c69f2"
+      hash: "blake3:9134a3c11a94af1bee4a15e850d378d6da6fc2558c45b50a5740968e0d70e177"
+      path: "lib"
+      deps: ["jsonrpc", "regex", "xml", "zip"]
+    }
+    LockedDep {
+      name: "jsonrpc"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:fcc5c001d06cb238663ad2203126fa269886105c948fb5524c289e2b74874937"
+      path: "pkg/jsonrpc"
+    }
+    LockedDep {
+      name: "regex"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:694abf513f0defd8bd3113ea156bf25a4aebecebce52cfe3962bcba4ca3a3578"
+      path: "pkg/regex"
+    }
+    LockedDep {
+      name: "tls"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:0fc3519b29a4a027a03da5eaa22d50248e6969b880cc2a98cc9ad513e634369e"
+      path: "pkg/tls"
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "tls.io"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:3fcfe5968dffca7ee721e4322cd84e04cbe50f74a805190272bb7936d453d69c"
+      path: "pkg/tls/io"
+      deps: ["tls"]
+      caps: [.Fs, .Net]
+    }
+    LockedDep {
+      name: "xml"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:ca2dd77929802bd272f4bb002db52121cb9a962fe95f6949831f1b8f889f070e"
+      path: "pkg/xml"
+    }
+    LockedDep {
+      name: "zip"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:951c1133ef0bbb5eb0bc53469f510a1b6b005c0ef0e2cbe7f255a96318cc5caa"
+      path: "pkg/zip"
+    }
+  ]
+}

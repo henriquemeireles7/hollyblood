@@ -1,0 +1,167 @@
+namespace hollyblood.motion
+
+test "bloodshot vendor info and vendored math primitives work deterministically" {
+    let info = bloodshot_vendor_info()
+    assert info.upstream_repo == "https://github.com/anomalyco/bloodshot"
+    assert info.license.contains("MIT")
+    assert info.blood_toolchain == "0.0.23"
+    assert info.vendored_modules.len() >= 7u64
+    assert info.shims_applied.len() >= 1u64
+
+    // Vendored easing bounds & monotonicity
+    let (v0, _) = ease_eval(Ease.CubicOut, 0.0f32)
+    let (v5, _) = ease_eval(Ease.CubicOut, 0.5f32)
+    let (v1, _) = ease_eval(Ease.CubicOut, 1.0f32)
+    assert v0 >= -0.001f32 && v0 <= 0.001f32
+    assert v5 > 0.5f32 && v5 < 1.0f32
+    assert v1 >= 0.999f32 && v1 <= 1.001f32
+
+    // Vendored color sRGB <-> linear roundtrip
+    let lin = srgb_u8_to_linear_rgb(128u8, 64u8, 255u8)
+    let r8 = linear_to_srgb_u8(lin.r)
+    let g8 = linear_to_srgb_u8(lin.g)
+    let b8 = linear_to_srgb_u8(lin.b)
+    assert r8 >= 127u8 && r8 <= 129u8
+    assert g8 >= 63u8 && g8 <= 65u8
+    assert b8 == 255u8
+
+    // Vendored 3D quaternion / matrix rotation preserves vector length
+    let q = Quat.euler_deg(Vec3.new(15.0, 45.0, 0.0))
+    let m = q.matrix()
+    let v = Vec3.new(1.0, 2.0, 3.0)
+    let r = m.vector(v)
+    let d_in = v.dot(v)
+    let d_out = r.dot(r)
+    assert (d_in - d_out).abs() < 1e-6
+}
+
+test "motion spec validation, JSON roundtrip, and bounds guards" {
+    let spec = MotionSceneSpec {
+        template: "product_reveal_3d",
+        title: "HOLLYBLOOD",
+        subtitle: "HEADLESS 3D",
+        badge: "v0.1",
+        width: 320u32,
+        height: 180u32,
+        fps: 10u32,
+        duration_ms: 500u64,
+    }
+    assert validate_motion_spec(spec).is_ok()
+    assert motion_total_frames(spec) == 5u64
+    assert list_motion_templates().len() == 4u64
+
+    let json = motion_spec_to_json(spec)
+    let parsed = parse_motion_spec_json(json)
+    assert parsed == .Ok(spec)
+
+    // Reject odd dimensions (breaks YUV420)
+    let bad_odd = MotionSceneSpec { width: 321u32, height: 180u32 }
+    assert validate_motion_spec(bad_odd).is_err()
+
+    // Reject unknown template
+    let bad_tmpl = MotionSceneSpec { template: "nonexistent_scene" }
+    assert validate_motion_spec(bad_tmpl).is_err()
+
+    // Reject invalid hex color
+    let bad_hex = MotionSceneSpec { accent_hex: "not-a-hex" }
+    assert validate_motion_spec(bad_hex).is_err()
+
+    // Reject excessive frame budget (> 3600)
+    let bad_frames = MotionSceneSpec { fps: 60u32, duration_ms: 120_000u64 }
+    assert validate_motion_spec(bad_frames).is_err()
+}
+
+test "all 4 motion templates render deterministically and differ across frames" {
+    let names = list_motion_templates()
+    for name in names {
+        let spec = MotionSceneSpec {
+            template: name.clone(),
+            title: "HOLLYBLOOD",
+            subtitle: "RENDER CHECK",
+            badge: "LIVE",
+            width: 160u32,
+            height: 90u32,
+            fps: 10u32,
+            duration_ms: 400u64,
+        }
+        let .Ok(f0a) = render_frame_rgba(spec, 0u64) else { assert false; return }
+        let .Ok(f0b) = render_frame_rgba(spec, 0u64) else { assert false; return }
+        assert f0a.rgba.len() == (160u64 * 90u64 * 4u64)
+        assert f0a.rgba == f0b.rgba
+
+        let .Ok(f2) = render_frame_rgba(spec, 2u64) else { assert false; return }
+        assert f2.rgba.len() == f0a.rgba.len()
+    }
+}
+
+test "render_frame_png and render_motion_mp4 write real verified media and reject unsafe paths" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-motion-")?
+        defer { let _ = try td.close() }
+
+        let spec = MotionSceneSpec {
+            template: "product_reveal_3d",
+            title: "HOLLYBLOOD 3D",
+            subtitle: "OFFLINE STUDIO",
+            badge: "MIT",
+            width: 320u32,
+            height: 180u32,
+            fps: 10u32,
+            duration_ms: 300u64,
+        }
+
+        // Unsafe path traversal & shell metachars must be blocked
+        assert render_frame_png(spec, 0u64, "../escape.png").is_err()
+        assert render_frame_png(spec, 0u64, "/tmp/bad;rm.png").is_err()
+        assert render_motion_mp4(spec, "../escape.mp4").is_err()
+
+        // Real PNG render + inspection
+        let png_path = std.path.join(td.path(), "frame0.png")
+        let png_res = render_frame_png(spec, 1u64, png_path)
+        assert png_res.is_ok()
+        if png_res is .Ok(r) {
+            assert r.width == 320u32
+            assert r.height == 180u32
+            assert r.bytes_written > 100u64
+        }
+
+        // Real MP4 render via sandboxed ffmpeg
+        let mp4_path = std.path.join(td.path(), "reveal.mp4")
+        let mp4_res = render_motion_mp4(spec, mp4_path)
+        assert mp4_res.is_ok()
+        if mp4_res is .Ok(v) {
+            assert v.width == 320u32
+            assert v.height == 180u32
+            assert v.frame_count == 3u64
+            assert v.bytes_written > 500u64
+        }
+    }
+}
+
+test "security: blocks leading-dash option injection, protocol colons, control chars, and pixel-budget DoS" {
+    provide { std.sys.Host } {
+        let spec = MotionSceneSpec {
+            template: "animated_title",
+            width: 320u32,
+            height: 180u32,
+            fps: 10u32,
+            duration_ms: 200u64,
+        }
+        assert render_frame_png(spec, 0u64, "-f").is_err()
+        assert render_frame_png(spec, 0u64, "http://127.0.0.1/out.png").is_err()
+        assert render_frame_png(spec, 0u64, "/tmp/bad\nout.png").is_err()
+        assert render_motion_mp4(spec, "-y").is_err()
+        assert render_motion_mp4(spec, "file:///tmp/out.mp4").is_err()
+        assert render_motion_mp4(spec, "/tmp/a\\b.mp4").is_err()
+
+        // Pixel-budget DoS cap blocks 4K @ 60fps x 30s = 1800 frames (~14.9B pixels)
+        let dos_spec = MotionSceneSpec {
+            template: "product_reveal_3d",
+            width: 3840u32,
+            height: 2160u32,
+            fps: 60u32,
+            duration_ms: 30_000u64,
+        }
+        assert validate_motion_spec(dos_spec).is_err()
+    }
+}

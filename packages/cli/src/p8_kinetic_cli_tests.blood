@@ -1,0 +1,45 @@
+/// CLI tests for the Phase 8 motion `edit` subcommands (captions-kinetic, speed-ramp, beats, beat-cut).
+namespace hollyblood.cli
+
+test "ramp point lists parse at_ms:speed pairs and reject malformed input" {
+    let .Ok(pts) = parse_ramp_points("0:1, 2000:2.5,4000:0.5") else { assert false; return }
+    assert pts.len() == 3u64
+    assert pts[1u64].at_ms == 2000u64 && pts[1u64].speed == 2.5
+    assert parse_ramp_points("0-1").is_err()
+    assert parse_ramp_points("x:1").is_err()
+    assert parse_ramp_points("0:fast").is_err()
+}
+
+test "motion edit CLI reports usage errors and writes a kinetic ASS with brand colors" {
+    provide { std.sys.Host } {
+        let (c_k, out_k) = run_cli(["edit", "captions-kinetic"])
+        assert c_k != 0u8 && out_k.contains("missing_flag")
+        let (c_r, out_r) = run_cli(["edit", "speed-ramp", "--in", "/tmp/a.mp4"])
+        assert c_r != 0u8 && out_r.contains("missing_flag")
+        let (c_rb, out_rb) = run_cli(["edit", "speed-ramp", "--in", "/tmp/a.mp4", "--out", "/tmp/b.mp4", "--points", "0:9"])
+        assert c_rb != 0u8 && out_rb.contains("speed_ramp_failed")
+        let (c_b, out_b) = run_cli(["edit", "beats"])
+        assert c_b != 0u8 && out_b.contains("missing_input")
+        let (c_bc, out_bc) = run_cli(["edit", "beat-cut", "--music", "/tmp/m.wav"])
+        assert c_bc != 0u8 && out_bc.contains("missing_flag")
+        let (_c_none, out_none) = run_cli(["edit"])
+        assert out_none.contains("captions-kinetic") && out_none.contains("beat-cut")
+
+        let td = std.r#test.TempDir.with_prefix("hb-p8-cli-")?
+        defer { let _ = try td.close() }
+        let tpath = std.path.join(td.path(), "words.json")
+        let bpath = std.path.join(td.path(), "brand.json")
+        let ass = std.path.join(td.path(), "k.ass")
+        let words = "[{\"text\":\"big\",\"start_ms\":0,\"end_ms\":300,\"confidence\":1.0,\"is_filler\":false},{\"text\":\"news\",\"start_ms\":300,\"end_ms\":700,\"confidence\":1.0,\"is_filler\":false}]"
+        let _ = std.sys.Fs.write_atomic(tpath, std.bytes.of_str(words).view_of())?
+        let _ = std.sys.Fs.write_atomic(bpath, std.bytes.of_str("{\"primary_hex\":\"#00FF00\",\"font_display\":\"Brand Sans\"}").view_of())?
+        let (c_ok, out_ok) = run_cli(["edit", "captions-kinetic", "--transcript", tpath.clone(), "--ass-out", ass.clone(), "--brand", bpath.clone(), "--width", "720", "--height", "1280"])
+        assert c_ok == 0u8
+        assert out_ok.contains("\"events\":2") && out_ok.contains("\"font_family\":\"Brand Sans\"")
+        let body = std.sys.Fs.read_text(ass)?
+        assert body.contains("Style: Kinetic,Brand Sans,64,")
+        assert body.contains("\\3c&H0000FF00")
+        let (c_bad, out_bad) = run_cli(["edit", "captions-kinetic", "--transcript", tpath.clone(), "--ass-out", ass.clone(), "--mode", "wiggle"])
+        assert c_bad != 0u8 && out_bad.contains("bad_style")
+    }
+}

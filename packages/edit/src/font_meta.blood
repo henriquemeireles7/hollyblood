@@ -1,0 +1,134 @@
+/// Minimal clean-room TrueType/OpenType `name` table reader so caption styles can bind any
+/// discovered TTF/OTF file by its real family name (libass matches `Fontname` against it).
+namespace hollyblood.edit
+
+pub const MAX_FONT_FILE_BYTES: u64 = 33_554_432u64
+pub const MAX_FONT_FAMILY_BYTES: u64 = 128u64
+
+priv fn be_u16(b: [u8], off: u64) -> u64 {
+    (b[off].to_u64() << 8u64) | b[off + 1u64].to_u64()
+}
+
+priv fn be_u32(b: [u8], off: u64) -> u64 {
+    (be_u16(b, off) << 16u64) | be_u16(b, off + 2u64)
+}
+
+/// Returns true for a TrueType (`0x00010000`, `true`) or CFF OpenType (`OTTO`) sfnt header.
+pub fn is_sfnt_font_header(b: [u8]) -> bool {
+    if b.len < 12u64 { return false }
+    let tag = be_u32(b, 0u64)
+    tag == 0x00010000u64 || tag == 0x4F54544Fu64 || tag == 0x74727565u64
+}
+
+priv fn find_table(b: [u8], tag: u64) -> Option<(u64, u64)> {
+    let n = be_u16(b, 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let rec = 12u64 + i * 16u64
+        if rec + 16u64 > b.len { return .None }
+        if be_u32(b, rec) == tag {
+            let off = be_u32(b, rec + 8u64)
+            let len = be_u32(b, rec + 12u64)
+            if off + len > b.len || len < 6u64 { return .None }
+            return .Some((off, len))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn push_printable(mut out: std.bytes.Bytes, c: u64) {
+    if c >= 32u64 && c < 127u64 && c != 92u64 && c != 123u64 && c != 125u64 && c != 44u64 {
+        out.push_byte(c.to_u8())
+    }
+}
+
+priv fn decode_name_string(b: [u8], start: u64, len: u64, utf16: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    if utf16 {
+        while i + 1u64 < len && out.len() < MAX_FONT_FAMILY_BYTES {
+            push_printable(mut out, be_u16(b, start + i))
+            i += 2u64
+        }
+    } else {
+        while i < len && out.len() < MAX_FONT_FAMILY_BYTES {
+            push_printable(mut out, b[start + i].to_u64())
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of()).trim()
+}
+
+priv fn name_record_rank(platform: u64, encoding: u64, lang: u64) -> u64 {
+    if platform == 3u64 && (encoding == 1u64 || encoding == 0u64) && lang == 0x409u64 { return 4u64 }
+    if platform == 3u64 && (encoding == 1u64 || encoding == 0u64) { return 3u64 }
+    if platform == 0u64 { return 2u64 }
+    if platform == 1u64 && encoding == 0u64 { return 1u64 }
+    0u64
+}
+
+/// Extracts the font family (`nameID` 1, preferring Windows US-English UTF-16BE, then Unicode,
+/// then Mac Roman) from raw TTF/OTF bytes. Non-printable and ASS-unsafe bytes are dropped.
+pub fn read_font_family_name(b: [u8]) -> Result<str, str> {
+    if !is_sfnt_font_header(b) { return .Err("not a TrueType/OpenType font (bad sfnt header)") }
+    let .Some((off, len)) = find_table(b, 0x6E616D65u64) else { return .Err("font has no name table") }
+    let count = be_u16(b, off + 2u64)
+    let str_base = off + be_u16(b, off + 4u64)
+    let best_rank: u64 = 0u64
+    let best = ""
+    let i: u64 = 0u64
+    while i < count {
+        let rec = off + 6u64 + i * 12u64
+        if rec + 12u64 > off + len { break }
+        let platform = be_u16(b, rec)
+        let encoding = be_u16(b, rec + 2u64)
+        let lang = be_u16(b, rec + 4u64)
+        let name_id = be_u16(b, rec + 6u64)
+        let s_len = be_u16(b, rec + 8u64)
+        let s_off = str_base + be_u16(b, rec + 10u64)
+        let rank = name_record_rank(platform, encoding, lang)
+        if name_id == 1u64 && rank > best_rank && s_off + s_len <= b.len {
+            let decoded = decode_name_string(b, s_off, s_len, platform != 1u64)
+            if !decoded.is_empty() {
+                best = decoded
+                best_rank = rank
+            }
+        }
+        i += 1u64
+    }
+    if best.is_empty() { return .Err("font name table has no usable family name") }
+    .Ok(best)
+}
+
+priv fn has_font_ext(path: str) -> bool {
+    let p = hollyblood.core.ascii_lower_trim(path)
+    p.ends_with(".ttf") || p.ends_with(".otf")
+}
+
+/// Reads a local `.ttf`/`.otf` file and returns its family name.
+pub fn read_font_file_family(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !is_safe_ffmpeg_filter_path(path) || !has_font_ext(path) {
+        return .Err("font_file must be a safe local .ttf or .otf path")
+    }
+    if !fs_path_exists(path) { return .Err("font file not found: ${path}") }
+    let size = fs_file_size(path)
+    if size == 0u64 || size > MAX_FONT_FILE_BYTES { return .Err("font file size out of range") }
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => return .Err("failed reading font file: ${path}")
+    }
+    read_font_family_name(bytes.view_of())
+}
+
+/// Directory part of a font path (`/a/b/c.ttf` -> `/a/b`), used as libass `fontsdir`.
+pub fn font_dir_of(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 47u8 {
+            return if i == 1u64 { "/" } else { path[0u64..(i - 1u64)].clone() }
+        }
+        i -= 1u64
+    }
+    "."
+}

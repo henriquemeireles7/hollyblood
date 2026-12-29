@@ -1,0 +1,212 @@
+/// Parity harness: proves a hand-written spec schema and the real std.json decoder agree.
+/// From one canonical fixture (the decoder's own encoding, so every field is present) it checks
+/// that schema properties and decoder fields match, then drops each field and swaps in
+/// wrong-typed values, asserting the schema checker and the decoder accept or reject together.
+namespace hollyblood.core
+
+@derive(Eq, Show)
+pub struct SpecParity {
+    pub failures: Vec<str> = []
+    pub cases: u64 = 0u64
+}
+
+@derive(Eq, Show)
+priv struct ParityTarget {
+    pointer: str
+    required: bool
+    wrongs: Vec<str>
+}
+
+priv struct ParityWalk {
+    targets: Vec<ParityTarget> = []
+    defs_seen: Vec<str> = []
+    failures: Vec<str> = []
+}
+
+/// Runs the parity harness; `decodes` must return true when the real decoder accepts the text.
+pub fn spec_schema_parity(schema_json: str, canonical_json: str, decodes: str -> bool) -> SpecParity {
+    let res = SpecParity {}
+    let .Ok(schema) = try std.json.Doc.parse(schema_json) else {
+        res.failures.push("schema is not JSON")
+        return res
+    }
+    let .Ok(doc) = try std.json.Doc.parse(canonical_json) else {
+        res.failures.push("fixture is not JSON")
+        return res
+    }
+    if !check_spec_json(schema_json, canonical_json).errors.is_empty() { res.failures.push("schema rejects the fixture") }
+    if !decodes(canonical_json) { res.failures.push("decoder rejects the fixture") }
+    let root = schema.root()
+    let walk = ParityWalk {}
+    collect_targets(doc.root(), root, root, "", mut walk)
+    res.failures = walk.failures
+    unexercised_defs(root, walk.defs_seen, mut res.failures)
+    for t in walk.targets {
+        let dropped = rewrite_at(doc.root(), t.pointer, "", true)
+        let agree = decodes(dropped) != t.required && check_spec_json(schema_json, dropped).errors.is_empty() != t.required
+        if !agree { res.failures.push("${t.pointer}: schema and decoder disagree when the field is absent (required=${t.required})") }
+        res.cases += 1u64
+        for w in t.wrongs {
+            let text = rewrite_at(doc.root(), t.pointer, w, false)
+            if decodes(text) { res.failures.push("${t.pointer}: decoder accepts ${w}") }
+            if check_spec_json(schema_json, text).errors.is_empty() { res.failures.push("${t.pointer}: schema accepts ${w}") }
+            res.cases += 1u64
+        }
+    }
+    res
+}
+
+priv fn unexercised_defs(root: std.json.DocNode, seen: Vec<str>, mut failures: Vec<str>) {
+    let .Some(defs) = root.get("$$defs") else { return }
+    let it = defs.fields()
+    while it.next(defs) is .Some(f) {
+        let is_struct = f.value.get("type") is .Some(t) && t.as_str() == .Some("object")
+        if is_struct && !seen.contains(f.key_str()) {
+            failures.push("def `${f.key_str()}` is not exercised by the fixture")
+        }
+    }
+}
+
+priv fn is_required(s: std.json.DocNode, key: str) -> bool {
+    let .Some(req) = s.get("required") else { return false }
+    let it = req.elems()
+    while it.next(req) is .Some(r) {
+        if (r.as_str() ?? "") == key { return true }
+    }
+    false
+}
+
+priv fn collect_targets(node: std.json.DocNode, schema: std.json.DocNode, root: std.json.DocNode, ptr: str, mut walk: ParityWalk) {
+    let ref_name = schema_ref_name(schema)
+    if !ref_name.is_empty() {
+        if !walk.defs_seen.contains(ref_name) { walk.defs_seen.push(ref_name.clone()) }
+        let .Some(defs) = root.get("$$defs") else { return }
+        let .Some(target) = defs.get(ref_name) else { return }
+        collect_targets(node, target, root, ptr, mut walk)
+        return
+    }
+    if schema.get("anyOf") is .Some(alts) {
+        if node.is_null() { return }
+        let .Some(first) = alts.at(0u64) else { return }
+        collect_targets(node, first, root, ptr, mut walk)
+        return
+    }
+    if node.is_array() {
+        let .Some(items) = schema.get("items") else { return }
+        let i: u64 = 0u64
+        let it = node.elems()
+        while it.next(node) is .Some(el) {
+            collect_targets(el, items, root, "${ptr}/${i}", mut walk)
+            i += 1u64
+        }
+        return
+    }
+    if node.is_object() { collect_object_targets(node, schema, root, ptr, mut walk) }
+}
+
+priv fn collect_object_targets(node: std.json.DocNode, s: std.json.DocNode, root: std.json.DocNode, ptr: str, mut walk: ParityWalk) {
+    let .Some(props) = s.get("properties") else { return }
+    let keys: Vec<str> = []
+    let it = node.fields()
+    while it.next(node) is .Some(f) {
+        let key = f.key_str()
+        keys.push(key.clone())
+        let child = "${ptr}/${json_pointer_token(key)}"
+        let .Some(ps) = props.get(key) else {
+            walk.failures.push("${child}: decoder emits a field the schema lacks")
+            continue
+        }
+        walk.targets.push(ParityTarget { pointer: child.clone(), required: is_required(s, key), wrongs: wrong_values(ps, root) })
+        collect_targets(f.value, ps, root, child, mut walk)
+    }
+    let pi = props.fields()
+    while pi.next(props) is .Some(p) {
+        if !keys.contains(p.key_str()) { walk.failures.push("${ptr}/${p.key_str()}: schema property the decoder never emits") }
+    }
+}
+
+/// JSON texts that the schema type of `schema` must reject (and so must the decoder).
+priv fn wrong_values(schema: std.json.DocNode, root: std.json.DocNode) -> Vec<str> {
+    let ref_name = schema_ref_name(schema)
+    if !ref_name.is_empty() {
+        let .Some(defs) = root.get("$$defs") else { return [] }
+        let .Some(target) = defs.get(ref_name) else { return [] }
+        return wrong_values(target, root)
+    }
+    if schema.get("anyOf") is .Some(alts) {
+        let .Some(first) = alts.at(0u64) else { return [] }
+        return wrong_values(first, root).filter { w => w != "null" }
+    }
+    let ty = if schema.get("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    match ty {
+        "string" => ["7", "null"]
+        "number" => ["\"7\"", "true", "null"]
+        "boolean" => ["\"true\"", "1", "null"]
+        "object" => ["[]", "7", "null"]
+        "integer" => integer_wrong_values(schema)
+        "array" => array_wrong_values(schema, root)
+        _ => []
+    }
+}
+
+priv fn integer_wrong_values(s: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = ["\"7\"", "1.5", "null"]
+    if s.get("minimum") is .Some(lo) && lo.as_u64() == .Some(0u64) { out.push("-1") }
+    if s.get("maximum") is .Some(hi) {
+        let raw = std.text.from_utf8_slice(hi.raw_bytes()) ?? ""
+        out.push("${raw}0")
+    }
+    out
+}
+
+priv fn array_wrong_values(s: std.json.DocNode, root: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = ["{}", "null"]
+    let .Some(items) = s.get("items") else { return out }
+    let elem = wrong_values(items, root)
+    if !elem.is_empty() { out.push("[${elem[0u64]}]") }
+    out
+}
+
+/// Re-encodes `node` with the value at `target` replaced by `repl` (or its key removed when `drop`).
+pub fn rewrite_at(node: std.json.DocNode, target: str, repl: str, drop: bool) -> str {
+    let out = ""
+    rewrite_node(node, "", target, repl, drop, mut out)
+    out
+}
+
+priv fn rewrite_node(node: std.json.DocNode, ptr: str, target: str, repl: str, drop: bool, mut out: str) {
+    if ptr == target {
+        out.push(repl)
+        return
+    }
+    let inside = ptr.is_empty() || target.starts_with("${ptr}/")
+    if !inside || !(node.is_object() || node.is_array()) {
+        out.push(std.text.from_utf8_slice(node.raw_bytes()) ?? "null")
+        return
+    }
+    if node.is_array() {
+        out.push("[")
+        let i: u64 = 0u64
+        let it = node.elems()
+        while it.next(node) is .Some(el) {
+            if i > 0u64 { out.push(",") }
+            rewrite_node(el, "${ptr}/${i}", target, repl, drop, mut out)
+            i += 1u64
+        }
+        out.push("]")
+        return
+    }
+    out.push("{")
+    let first = true
+    let it = node.fields()
+    while it.next(node) is .Some(f) {
+        let child = "${ptr}/${json_pointer_token(f.key_str())}"
+        if drop && child == target { continue }
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode(f.key_str()))
+        out.push(":")
+        rewrite_node(f.value, child, target, repl, drop, mut out)
+    }
+    out.push("}")
+}

@@ -1,0 +1,256 @@
+/// Pure zero-I/O unit tests for Phase 2 DAG compiler, Merkle content hashing, and `BrandKitSpec`.
+namespace hollyblood.core
+
+test "p2_dag: deterministic Kahn topological sort with lexicographical tie-breaking" {
+    let spec = RenderGraphSpec {
+        id: "demo_graph",
+        nodes: [
+            GraphNode { id: "z_final", kind: "edit", depends_on: ["b_plate", "a_audio"], params_json: "{\"v\":1}", output_ext: "mp4" },
+            GraphNode { id: "c_gen", kind: "gen", depends_on: [], params_json: "{\"p\":\"x\"}", output_ext: "json" },
+            GraphNode { id: "b_plate", kind: "plate", depends_on: ["a_audio"], params_json: "{\"t\":\"hi\"}", output_ext: "png" },
+            GraphNode { id: "a_audio", kind: "audio", depends_on: [], params_json: "{\"bpm\":120}", output_ext: "wav" },
+        ],
+    }
+    let .Ok(sorted) = topological_sort_graph(spec) else {
+        assert false
+        return
+    }
+    assert sorted.len() == 4u64
+    // Ready roots are "a_audio" and "c_gen" -> "a_audio" comes first lexicographically.
+    // After "a_audio", ready nodes are "b_plate" and "c_gen" -> "b_plate" comes next, then "c_gen", then "z_final".
+    assert sorted[0u64].id == "a_audio"
+    assert sorted[1u64].id == "b_plate"
+    assert sorted[2u64].id == "c_gen"
+    assert sorted[3u64].id == "z_final"
+}
+
+test "p2_dag: rejects cycles, self-dependencies, unknown deps, duplicate IDs, and unsafe extensions" {
+    let cyclic = RenderGraphSpec {
+        id: "cycle_graph",
+        nodes: [
+            GraphNode { id: "alpha", kind: "plate", depends_on: ["beta"], output_ext: "png" },
+            GraphNode { id: "beta", kind: "film", depends_on: ["alpha"], output_ext: "mp4" },
+        ],
+    }
+    let cyc_res = topological_sort_graph(cyclic)
+    assert cyc_res is .Err(_)
+    if cyc_res is .Err(msg) {
+        assert msg.contains("cycle")
+        assert msg.contains("alpha")
+    }
+
+    let self_dep = RenderGraphSpec {
+        id: "self_dep",
+        nodes: [GraphNode { id: "n1", kind: "plate", depends_on: ["n1"], output_ext: "png" }],
+    }
+    assert validate_render_graph(self_dep) is .Err(_)
+
+    let unknown_dep = RenderGraphSpec {
+        id: "missing_dep",
+        nodes: [GraphNode { id: "n1", kind: "plate", depends_on: ["ghost"], output_ext: "png" }],
+    }
+    assert validate_render_graph(unknown_dep) is .Err(_)
+
+    let dup_id = RenderGraphSpec {
+        id: "dup_id",
+        nodes: [
+            GraphNode { id: "same", kind: "plate", output_ext: "png" },
+            GraphNode { id: "same", kind: "audio", output_ext: "wav" },
+        ],
+    }
+    assert validate_render_graph(dup_id) is .Err(_)
+
+    let bad_ext = RenderGraphSpec {
+        id: "bad_ext",
+        nodes: [GraphNode { id: "n1", kind: "plate", output_ext: "../sh" }],
+    }
+    assert validate_render_graph(bad_ext) is .Err(_)
+
+    let bad_kind = RenderGraphSpec {
+        id: "bad_kind",
+        nodes: [GraphNode { id: "n1", kind: "shell_exec", output_ext: "mp4" }],
+    }
+    assert validate_render_graph(bad_kind) is .Err(_)
+
+    // Enforce MAX_GRAPH_NODES (128) cap
+    let too_many: Vec<GraphNode> = []
+    let i: u64 = 0u64
+    while i < 129u64 {
+        too_many.push(GraphNode { id: "node_${i}", kind: "gen", output_ext: "json" })
+        i += 1u64
+    }
+    assert validate_render_graph(RenderGraphSpec { id: "oversize", nodes: too_many }) is .Err(_)
+}
+
+test "p2_dag: Merkle dirty-node hash propagation preserves upstream and invalidates downstream" {
+    let base = RenderGraphSpec {
+        id: "merkle_test",
+        nodes: [
+            GraphNode { id: "audio_bed", kind: "audio", params_json: "{\"bpm\":120}", output_ext: "wav" },
+            GraphNode { id: "hero_plate", kind: "plate", depends_on: ["audio_bed"], params_json: "{\"title\":\"V1\"}", output_ext: "png" },
+            GraphNode { id: "final_cut", kind: "edit", depends_on: ["audio_bed", "hero_plate"], params_json: "{\"ratio\":\"9:16\"}", output_ext: "mp4" },
+        ],
+    }
+    let .Ok(c0) = compile_render_graph(base) else { assert false; return }
+    assert c0.len() == 3u64
+    assert c0[0u64].id == "audio_bed"
+    assert c0[1u64].id == "hero_plate"
+    assert c0[2u64].id == "final_cut"
+    assert c0[0u64].content_hash.len() == 64u64
+
+    // Mutate downstream node ("hero_plate") -> upstream ("audio_bed") hash MUST NOT change,
+    // while "hero_plate" AND its dependent "final_cut" MUST change!
+    let mutated_mid = RenderGraphSpec {
+        id: "merkle_test",
+        nodes: [
+            GraphNode { id: "audio_bed", kind: "audio", params_json: "{\"bpm\":120}", output_ext: "wav" },
+            GraphNode { id: "hero_plate", kind: "plate", depends_on: ["audio_bed"], params_json: "{\"title\":\"V2\"}", output_ext: "png" },
+            GraphNode { id: "final_cut", kind: "edit", depends_on: ["audio_bed", "hero_plate"], params_json: "{\"ratio\":\"9:16\"}", output_ext: "mp4" },
+        ],
+    }
+    let .Ok(c1) = compile_render_graph(mutated_mid) else { assert false; return }
+    assert c1[0u64].content_hash == c0[0u64].content_hash
+    assert c1[1u64].content_hash != c0[1u64].content_hash
+    assert c1[2u64].content_hash != c0[2u64].content_hash
+
+    // Mutate leaf ("final_cut") -> both upstream nodes ("audio_bed", "hero_plate") keep exact hashes.
+    let mutated_leaf = RenderGraphSpec {
+        id: "merkle_test",
+        nodes: [
+            GraphNode { id: "audio_bed", kind: "audio", params_json: "{\"bpm\":120}", output_ext: "wav" },
+            GraphNode { id: "hero_plate", kind: "plate", depends_on: ["audio_bed"], params_json: "{\"title\":\"V1\"}", output_ext: "png" },
+            GraphNode { id: "final_cut", kind: "edit", depends_on: ["audio_bed", "hero_plate"], params_json: "{\"ratio\":\"16:9\"}", output_ext: "mp4" },
+        ],
+    }
+    let .Ok(c2) = compile_render_graph(mutated_leaf) else { assert false; return }
+    assert c2[0u64].content_hash == c0[0u64].content_hash
+    assert c2[1u64].content_hash == c0[1u64].content_hash
+    assert c2[2u64].content_hash != c0[2u64].content_hash
+
+    // Dependency hash order independence in compute_node_content_hash
+    let node_sample = GraphNode { id: "join", kind: "edit", params_json: "{}", output_ext: "mp4" }
+    let h_ab = compute_node_content_hash(node_sample, [("a", "111"), ("b", "222")])
+    let h_ba = compute_node_content_hash(node_sample, [("b", "222"), ("a", "111")])
+    assert h_ab == h_ba
+}
+
+test "p2_dag: rejects duplicate dependency and compiles dense 128-node DAG matching compute_node_content_hash" {
+    let dup_dep = RenderGraphSpec {
+        id: "dup_dep_graph",
+        nodes: [
+            GraphNode { id: "root", kind: "audio", output_ext: "wav" },
+            GraphNode { id: "leaf", kind: "edit", depends_on: ["root", "root"], output_ext: "mp4" },
+        ],
+    }
+    let dup_res = validate_render_graph(dup_dep)
+    assert dup_res is .Err(_)
+    if dup_res is .Err(msg) {
+        assert msg.contains("duplicate dependency")
+    }
+
+    // Dense 128-node layered DAG (4 layers x 32 nodes, deg up to 64)
+    let nodes: Vec<GraphNode> = Vec.with_capacity(128u64)
+    let layer: u64 = 0u64
+    while layer < 4u64 {
+        let j: u64 = 0u64
+        while j < 32u64 {
+            let deps: Vec<str> = Vec.new()
+            if layer > 0u64 {
+                let start_l = if layer >= 2u64 { layer - 2u64 } else { 0u64 }
+                let pl = start_l
+                while pl < layer {
+                    let k: u64 = 0u64
+                    while k < 32u64 {
+                        deps.push("l${pl}_n${31u64 - k}")
+                        k += 1u64
+                    }
+                    pl += 1u64
+                }
+            }
+            nodes.push(GraphNode {
+                id: "l${layer}_n${j}",
+                kind: "edit",
+                depends_on: move deps,
+                params_json: "{\"l\":${layer},\"j\":${j}}",
+                output_ext: "mp4",
+            })
+            j += 1u64
+        }
+        layer += 1u64
+    }
+    let spec = RenderGraphSpec { id: "dense_128", nodes: move nodes }
+    let .Ok(compiled) = compile_render_graph(spec) else { assert false; return }
+    assert compiled.len() == 128u64
+
+    // Verify lexicographical tie-breaking within layer 0 ("l0_n0", "l0_n1", "l0_n10", ...)
+    assert compiled[0u64].id == "l0_n0"
+    assert compiled[1u64].id == "l0_n1"
+    assert compiled[2u64].id == "l0_n10"
+
+    // Verify leaf node content_hash matches direct compute_node_content_hash exactly
+    let hash_by_id: Map<str, str> = Map.new()
+    for c in compiled {
+        hash_by_id.insert(c.id.clone(), c.content_hash.clone())
+    }
+    let last = compiled[127u64]
+    let dep_pairs: Vec<(str, str)> = Vec.with_capacity(last.depends_on.len())
+    for d in last.depends_on {
+        let .Some(h) = hash_by_id.lookup(d) else { assert false; return }
+        dep_pairs.push((d.clone(), h.clone()))
+    }
+    let leaf_node = GraphNode {
+        id: last.id.clone(),
+        kind: last.kind.clone(),
+        depends_on: last.depends_on.clone(),
+        params_json: last.params_json.clone(),
+        output_ext: last.output_ext.clone(),
+    }
+    assert last.content_hash == compute_node_content_hash(leaf_node, dep_pairs.view_of())
+}
+
+test "p2_brand_kit: validates valid kits and rejects unsafe colors, traversal logos, and out-of-range opacity" {
+    let ok_kit = BrandKitSpec {
+        id: "acme_studio",
+        name: "Acme Studio",
+        primary_hex: "#FF3B5C",
+        accent_hex: "#38BDF8AA",
+        bg_hex: "#0B0F1A",
+        fg_hex: "#F5F7FF",
+        font_display: "Space Grotesk",
+        font_body: "Inter",
+        theme_preset: "obsidian",
+        theme_mode: "dark",
+        caption_preset: "HormoziBold",
+        logo_path: "/assets/acme_logo.png",
+        watermark_opacity: 0.35,
+    }
+    assert validate_brand_kit(ok_kit) is .Ok(true)
+
+    let bad_hex = ok_kit.clone()
+    bad_hex.primary_hex = "#ZZZZZZ"
+    assert validate_brand_kit(bad_hex) is .Err(_)
+
+    let bad_slug = ok_kit.clone()
+    bad_slug.id = "../escape"
+    assert validate_brand_kit(bad_slug) is .Err(_)
+
+    let bad_logo = ok_kit.clone()
+    bad_logo.logo_path = "../../etc/passwd"
+    assert validate_brand_kit(bad_logo) is .Err(_)
+
+    let bad_proto = ok_kit.clone()
+    bad_proto.logo_path = "http://169.254.169.254/logo.png"
+    assert validate_brand_kit(bad_proto) is .Err(_)
+
+    let bad_mode = ok_kit.clone()
+    bad_mode.theme_mode = "neon"
+    assert validate_brand_kit(bad_mode) is .Err(_)
+
+    let bad_opacity = ok_kit.clone()
+    bad_opacity.watermark_opacity = 1.5
+    assert validate_brand_kit(bad_opacity) is .Err(_)
+
+    let nan_opacity = ok_kit.clone()
+    nan_opacity.watermark_opacity = 0.0 / 0.0
+    assert validate_brand_kit(nan_opacity) is .Err(_)
+}

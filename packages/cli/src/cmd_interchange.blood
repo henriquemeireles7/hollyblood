@@ -1,0 +1,67 @@
+namespace hollyblood.cli
+
+/// OTIO v1 interchange writes the document itself to stdout.
+priv fn cmd_otio(args: [str], importing: bool) -> (u8, str) needs { std.sys.Fs } {
+    if importing {
+        let path = flag_str(args, "--in", "")
+        return match hollyblood.edit.read_otio_file(path, "export.mp4") {
+            .Ok(spec) => (0u8, std.json.encode(spec))
+            .Err(e) => err_json("otio_import", e)
+        }
+    }
+    let raw = match read_safe_text_file(flag_str(args, "--spec", ""), "timeline") {
+        .Ok(v) => v
+        .Err(reason) => return err_json("missing_timeline", reason)
+    }
+    let .Ok(spec) = hollyblood.edit.parse_timeline_json(raw) else { return err_json("invalid_timeline", "expected TimelineSpec JSON") }
+    match hollyblood.edit.timeline_to_otio(spec) {
+        .Ok(doc) => (0u8, doc)
+        .Err(e) => err_json("otio_export", e)
+    }
+}
+
+priv fn cli_grade(req: hollyblood.edit.GradeExportRequest) -> Result<hollyblood.edit.GradeExportResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let output = req.output_path.clone()
+    if !hollyblood.edit.is_safe_media_path(output) || hollyblood.edit.fs_path_exists(output) { return .Err("choose a new local video path") }
+    let ext = if output.ends_with(".mp4") { "mp4" } else if output.ends_with(".mov") { "mov" } else if output.ends_with(".webm") { "webm" } else { return .Err("expected .mp4, .mov or .webm") }
+    let pending = "${output}.${hollyblood.edit.random_hex(12u64)}.part.${ext}"
+    defer { hollyblood.edit.cleanup_temp_file(pending) }
+    let job = req.clone()
+    job.output_path = pending.clone()
+    let result = hollyblood.edit.export_graded(job)
+    if !result.ok { return .Err(result.error.clone()) }
+    let info = hollyblood.edit.probe_media_info(pending)?
+    if !info.has_video { return .Err("grade produced no video") }
+    let _ = publish_video(pending, output)?
+    result.output_path = output.clone()
+    .Ok(result)
+}
+
+priv fn cmd_grade(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Ok(raw) = read_safe_text_file(flag_str(args, "--spec", ""), "grade") else { return err_json("missing_grade", "edit grade --spec job.json") }
+    let parsed: Option<hollyblood.edit.GradeExportRequest> = try std.json.decode<hollyblood.edit.GradeExportRequest>(raw)
+    let .Some(job) = parsed else { return err_json("invalid_grade", "expected GradeExportRequest JSON") }
+    match cli_grade(job) {
+        .Ok(report) => (0u8, std.json.encode(report))
+        .Err(reason) => err_json("grade_failed", reason)
+    }
+}
+
+@derive(std.Json, Eq, Show)
+priv struct ComponentSample {
+    pub component: hollyblood.motion.MotionComponentSpec
+    pub bindings: Vec<hollyblood.motion.ComponentBinding> = []
+    pub state: str = "enter"
+    pub frame: u64 = 0u64
+    pub fps: u32 = 30u32
+}
+
+priv fn cmd_component(args: [str]) -> (u8, str) needs { std.sys.Fs } {
+    let .Ok(raw) = read_safe_text_file(flag_str(args, "--spec", ""), "component") else { return err_json("missing_component", "motion component --spec sample.json") }
+    let decoded: Option<ComponentSample> = try std.json.decode<ComponentSample>(raw)
+    let .Some(s) = decoded else { return err_json("invalid_component", "expected component and optional bindings, state, frame, fps") }
+    match hollyblood.motion.evaluate_component_state(s.component, s.bindings.view_of(), s.state, s.frame, s.fps) {
+        .Ok(value) => (0u8, std.json.encode(value))
+        .Err(reason) => err_json("component_failed", reason)
+    }
+}

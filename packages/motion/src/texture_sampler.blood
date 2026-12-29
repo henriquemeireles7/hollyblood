@@ -1,0 +1,98 @@
+/// Bounded, local-only texture decode. Screen pixels are already display-referred,
+/// so sample them directly, without applying a second AgX transform.
+namespace hollyblood.motion
+
+priv struct SceneTexture {
+    width: u64 = 0u64
+    height: u64 = 0u64
+    frames: u64 = 0u64
+    rgb: Vec<u8> = []
+}
+
+priv fn scene_decode_texture(
+    tex: TextureBinding, fps: u32, frames: u64, dir: str, idx: u64,
+) -> Result<SceneTexture, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if tex.path.is_empty() { return .Ok(SceneTexture {}) }
+    let out = "${dir}/screen-${idx}.rgb"
+    let count = if tex.video { frames } else { 1u64 }
+    let size = tex.width.to_u64() * tex.height.to_u64() * 3u64
+    let filter = "scale=${tex.width}:${tex.height}:flags=bicubic"
+    let vf = if tex.video { "fps=${fps},${filter}" } else { filter }
+    let ff = resolve_ffmpeg_bin()?
+    let args: Vec<str> = [
+        "-y", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file",
+        "-format_whitelist", "mov,matroska,webm,png_pipe,jpeg_pipe,image2,avi",
+        "-i", tex.path.clone(), "-an", "-sn", "-dn", "-vf", vf, "-frames:v", "${count}",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", out.clone(),
+    ]
+    let _ = bs_run_proc_checked(ff, args.view_of(), FFMPEG_TIMEOUT_MS, "decode scene texture")?
+    defer { let _ = try std.sys.Fs.remove(out) }
+    let buf = try { std.sys.Fs.read_regular_bounded_nofollow(out, size * count)? } catch {
+        std.sys.IoError { .. } => return .Err("cannot read scene texture")
+    }
+    let n = buf.len() / size
+    if n == 0u64 || buf.len() != n * size { return .Err("incomplete texture frame") }
+    .Ok(SceneTexture {
+        width: tex.width.to_u64(), height: tex.height.to_u64(), frames: n,
+        rgb: std.bytes.Bytes.into_vec(move buf),
+    })
+}
+
+@inline
+priv fn scene_sample(tex: SceneTexture, base: u64, u: f64, v: f64) -> Rgba8 {
+    let x = (agx_clamp01_f64(u) * (tex.width - 1u64).to_f64() + 0.5).to_u64()
+    let y = (agx_clamp01_f64(v) * (tex.height - 1u64).to_f64() + 0.5).to_u64()
+    let p = base + (x + y * tex.width) * 3u64
+    Rgba8.new(tex.rgb[p], tex.rgb[p + 1u64], tex.rgb[p + 2u64], 255u8)
+}
+
+priv fn scene_panel() -> SceneGeometry {
+    SceneGeometry {
+        vertices: [
+            SceneVertex { point: Vec3.new(-1.0, 0.5625, 0.0), u: 0.0, v: 0.0 },
+            SceneVertex { point: Vec3.new(1.0, 0.5625, 0.0), u: 1.0, v: 0.0 },
+            SceneVertex { point: Vec3.new(1.0, -0.5625, 0.0), u: 1.0, v: 1.0 },
+            SceneVertex { point: Vec3.new(-1.0, -0.5625, 0.0), u: 0.0, v: 1.0 },
+        ],
+        indices: [0u64, 1u64, 2u64, 0u64, 2u64, 3u64],
+        has_uv: true,
+    }
+}
+
+priv struct SceneMesh {
+    geometry: SceneGeometry
+    material: CinemaPbrMat
+    texture: SceneTexture
+}
+
+priv fn scene_transform(mut geom: SceneGeometry, m: MeshAssetRef) {
+    let rot = Quat.euler_deg(scene_vec(m.rotation_deg)).matrix()
+    let shift = scene_vec(m.translation)
+    let scale = m.scale
+    for i in 0..geom.vertices.len() {
+        let v = geom.vertices[i].point
+        let p = Vec3.new(v.x * scale.x, v.y * scale.y, v.z * scale.z)
+        geom.vertices[i].point = rot.vector(p).add(shift)
+    }
+}
+
+priv fn scene_load_meshes(
+    spec: Scene3DSpec, frames: u64, dir: str,
+) -> Result<Vec<SceneMesh>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let meshes: Vec<SceneMesh> = Vec.with_capacity(spec.meshes.len())
+    let triangles: u64 = 0u64
+    for i in 0..spec.meshes.len() {
+        let m = spec.meshes[i]
+        let geom = if m.path.is_empty() { scene_panel() } else { load_scene_mesh(m.path, m.mesh, m.primitive)? }
+        if !geom.has_uv && !m.texture.path.is_empty() { return .Err("texture requires mesh UVs: ${m.name}") }
+        triangles += geom.indices.len() / 3u64
+        if triangles > 262_144u64 { return .Err("scene exceeds triangle budget") }
+        scene_transform(mut geom, m)
+        let material = CinemaPbrMat {
+            albedo: c3d_hex_to_linear(m.color), metallic: m.metallic, roughness: m.roughness, glaze: 0.12, emissive: 0.0,
+        }
+        let tex = scene_decode_texture(m.texture, spec.fps, frames, dir, i)?
+        meshes.push(SceneMesh { geometry: move geom, material, texture: move tex })
+    }
+    .Ok(move meshes)
+}

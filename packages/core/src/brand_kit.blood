@@ -1,0 +1,134 @@
+/// Shared `BrandKitSpec` schema and pure validator used across motion plates,
+/// captions, websites/brand packs, and DAG execution graphs (`caps: []`).
+namespace hollyblood.core
+
+pub const MAX_BRAND_NAME_BYTES: u64 = 128u64
+pub const MAX_FONT_NAME_BYTES: u64 = 128u64
+pub const MAX_LOGO_PATH_BYTES: u64 = 512u64
+
+@derive(std.Json, Eq, Show)
+pub struct BrandKitSpec {
+    pub id: str = "default"
+    pub name: str = "Default Brand"
+    pub primary_hex: str = "#FF3B5C"
+    pub accent_hex: str = "#38BDF8"
+    pub bg_hex: str = "#0B0F1A"
+    pub fg_hex: str = "#F5F7FF"
+    pub font_display: str = "Inter"
+    pub font_body: str = "Inter"
+    pub theme_preset: str = "obsidian"
+    pub theme_mode: str = "dark"
+    pub caption_preset: str = "HormoziBold"
+    pub logo_path: str = ""
+    pub watermark_opacity: f64 = 0.0
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Returns true when `raw` is a strict `#RRGGBB` or `#RRGGBBAA` sRGB hex color.
+pub fn is_valid_hex_color(raw: str) -> bool {
+    let n = raw.len()
+    if n != 7u64 && n != 9u64 { return false }
+    if raw.byte(0u64) != '#' { return false }
+    let i: u64 = 1u64
+    while i < n {
+        if !is_hex_digit(raw.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn has_dotdot_segment(path: str) -> bool {
+    let bs: [u8] = path
+    let n = bs.len
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if bs[i] == '.' && bs[i + 1u64] == '.' {
+            let before_sep = i == 0u64 || bs[i - 1u64] == '/' || bs[i - 1u64] == '\\'
+            let after_sep = i + 2u64 == n || bs[i + 2u64] == '/' || bs[i + 2u64] == '\\'
+            if before_sep && after_sep { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_control_byte(text: str) -> bool {
+    let bs: [u8] = text
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn validate_brand_colors(kit: BrandKitSpec) -> Result<bool, str> {
+    if !is_valid_hex_color(kit.primary_hex) {
+        return .Err("invalid primary_hex color: '${kit.primary_hex}'")
+    }
+    if !is_valid_hex_color(kit.accent_hex) {
+        return .Err("invalid accent_hex color: '${kit.accent_hex}'")
+    }
+    if !is_valid_hex_color(kit.bg_hex) {
+        return .Err("invalid bg_hex color: '${kit.bg_hex}'")
+    }
+    if !is_valid_hex_color(kit.fg_hex) {
+        return .Err("invalid fg_hex color: '${kit.fg_hex}'")
+    }
+    .Ok(true)
+}
+
+priv fn validate_brand_typography(kit: BrandKitSpec) -> Result<bool, str> {
+    if kit.font_display.trim().is_empty() || kit.font_display.len() > MAX_FONT_NAME_BYTES || has_control_byte(kit.font_display) {
+        return .Err("invalid font_display")
+    }
+    if kit.font_body.trim().is_empty() || kit.font_body.len() > MAX_FONT_NAME_BYTES || has_control_byte(kit.font_body) {
+        return .Err("invalid font_body")
+    }
+    if !is_safe_ascii_slug(kit.theme_preset, 32u64) {
+        return .Err("invalid theme_preset slug: '${kit.theme_preset}'")
+    }
+    let mode = ascii_lower_trim(kit.theme_mode)
+    if mode != "dark" && mode != "light" {
+        return .Err("theme_mode must be 'dark' or 'light'")
+    }
+    if kit.caption_preset.trim().is_empty() || kit.caption_preset.len() > 64u64 || has_control_byte(kit.caption_preset) {
+        return .Err("invalid caption_preset")
+    }
+    .Ok(true)
+}
+
+priv fn validate_brand_logo(logo_path: str) -> Result<bool, str> {
+    if logo_path.is_empty() { return .Ok(true) }
+    if logo_path.len() > MAX_LOGO_PATH_BYTES || has_control_byte(logo_path) {
+        return .Err("invalid logo_path length or control byte")
+    }
+    if logo_path.byte(0u64) == '-' {
+        return .Err("logo_path must not start with '-'")
+    }
+    if has_dotdot_segment(logo_path) || logo_path.contains("://") {
+        return .Err("unsafe logo_path traversal or protocol")
+    }
+    .Ok(true)
+}
+
+/// Validates a `BrandKitSpec` for safe slugs, hex colors, typography, logo path, and watermark bounds.
+pub fn validate_brand_kit(kit: BrandKitSpec) -> Result<bool, str> {
+    if !is_safe_ascii_slug(kit.id, 64u64) {
+        return .Err("invalid brand kit id slug: '${kit.id}'")
+    }
+    if kit.name.trim().is_empty() || kit.name.len() > MAX_BRAND_NAME_BYTES || has_control_byte(kit.name) {
+        return .Err("invalid brand kit name")
+    }
+    let _ = validate_brand_colors(kit)?
+    let _ = validate_brand_typography(kit)?
+    let _ = validate_brand_logo(kit.logo_path)?
+    if !std.f64.is_finite(kit.watermark_opacity) || kit.watermark_opacity < 0.0 || kit.watermark_opacity > 1.0 {
+        return .Err("watermark_opacity must be finite and in [0.0, 1.0]")
+    }
+    .Ok(true)
+}

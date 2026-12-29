@@ -1,0 +1,45 @@
+namespace hollyblood.motion
+
+test "named events shift layers and nested steps at exactly 25 fps" {
+    let c = CompositionSpec { fps: 25u32, events: [TimeEvent { name: "feature_reveal", ms: 400u64 }],
+        sequences: [SequenceSpec { id: "feature", at: "@feature_reveal", kind: "code_diff",
+            steps: [CodeDiffStep { at: "@feature_reveal", offset_ms: 80i64, lines: ["hello"] }] },
+            SequenceSpec { at: "@feature_reveal", offset_ms: -40i64 }] }
+    let .Ok(a) = compile_composition(c.clone()) else { assert false; return }
+    c.events[0u64].ms += 400u64
+    let .Ok(b) = compile_composition(move c) else { assert false; return }
+    assert a.sequences[0u64].from_frame == 10u64
+    assert b.sequences[0u64].from_frame == 20u64
+    assert b.sequences[1u64].from_frame == 19u64
+    assert a.sequences[0u64].steps[0u64].frame == 2u64
+    assert b.sequences[0u64].steps[0u64].frame == 2u64
+}
+
+test "beat, word and layout bindings are bounded and non-recursive" {
+    let spec = CompositionSpec { words_ms: [100u64], beats_ms: [10u64, 500u64],
+        sequences: [SequenceSpec { id: "box", at: "@beat_1", x_pct: 0.25, width_px: 296.0 },
+            SequenceSpec { id: "label", at: "@word:0", x_signal: "box.x + box.width + 24" }] }
+    let .Ok(ready) = compile_composition(spec.clone()) else { assert false; return }
+    assert ready.sequences[0u64].from_frame == 15u64
+    assert ready.sequences[1u64].from_frame == 3u64
+    assert ready.sequences[1u64].x_pct == 0.5
+    assert time_event_frame(spec, "@word:1", 0i64) is .Err(_)
+    assert time_event_frame(spec, "@beat_0", -11i64) is .Err(_)
+    spec.sequences[0u64].x_signal = "label.x"
+    assert compile_composition(move spec) is .Err(_)
+}
+
+test "code rows escape markup, transition, scroll, and react to RMS" {
+    let c = CompositionSpec { rms: [0.0,0.5], sequences: [SequenceSpec { kind: "code_diff", rms_gain: 0.5, steps: [
+        CodeDiffStep { lines: ["let a = <script>", "return a"] },
+        CodeDiffStep { frame: 10u64, lines: ["let b = 2", "return a"], highlight: 1u64, scroll: 1u64 }
+    ] }] }
+    let .Ok(a) = build_composition_frame_svg(c, 1u64) else { assert false; return }
+    assert a.contains("scale(1.25)") && !a.contains("<script>")
+    let .Ok(mid) = build_composition_frame_svg(c, 15u64) else { assert false; return }
+    assert mid.contains("b = 2") && mid.contains("&lt;script&gt;")
+    let .Ok(end) = build_composition_frame_svg(c, 24u64) else { assert false; return }
+    assert !end.contains("&lt;script&gt;") && end.contains("bold")
+    c.sequences[0u64].steps[1u64].frame = 0u64
+    assert validate_composition(c) is .Err(_)
+}

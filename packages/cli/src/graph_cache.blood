@@ -1,0 +1,509 @@
+/// Content-addressed SQLite WAL cache, LRU disk pruner, and canonical provenance
+/// metadata embedding for `hollyblood` DAG execution graphs (built on `bloodkit.sqlite`).
+namespace hollyblood.cli
+
+pub const GRAPH_CACHE_DB_FILENAME: str = "dag_cache.sqlite"
+pub const PROVENANCE_SCHEMA_VERSION: str = "hollyblood.provenance.v1"
+
+@derive(std.Json, Eq, Show)
+pub struct CacheEntry {
+    pub node_hash: str
+    pub node_id: str
+    pub kind: str
+    pub artifact_path: str
+    pub bytes: u64
+    pub provenance_json: str
+    pub created_ms: i64
+    pub last_hit_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CachePruneResult {
+    pub ok: bool = true
+    pub max_bytes: u64 = 0u64
+    pub evicted_count: u64 = 0u64
+    pub evicted_bytes: u64 = 0u64
+    pub remaining_count: u64 = 0u64
+    pub remaining_bytes: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProvenanceRecord {
+    pub schema: str = PROVENANCE_SCHEMA_VERSION
+    pub graph_id: str
+    pub node_id: str
+    pub content_hash: str
+    pub generator: str = "hollyblood"
+    pub version: str = "0.1.0"
+    pub exec_ms: u64 = 0u64
+}
+
+priv fn dag_cache_migrations() -> Vec<bloodkit.sqlite.Migration> {
+    [
+        bloodkit.sqlite.Migration {
+            version: 1i64,
+            sql: "CREATE TABLE IF NOT EXISTS dag_cache (node_hash TEXT PRIMARY KEY, node_id TEXT NOT NULL, kind TEXT NOT NULL, artifact_path TEXT NOT NULL, bytes INTEGER NOT NULL, provenance_json TEXT NOT NULL, created_ms INTEGER NOT NULL, last_hit_ms INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS idx_dag_cache_last_hit ON dag_cache(last_hit_ms ASC);",
+        },
+    ]
+}
+
+/// Returns current UTC wall-clock milliseconds.
+pub fn graph_now_ms() -> i64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    wall.ns / 1_000_000i64
+}
+
+/// Opens and migrates the content-addressed SQLite WAL cache database via `bloodkit.sqlite`.
+pub fn open_graph_cache(
+    db_path: str,
+) -> Result<bsqlite.Database, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !hollyblood.edit.is_safe_media_path(db_path) {
+        return .Err("unsafe cache db path: ${db_path}")
+    }
+    let db = match move try bloodkit.sqlite.open_wal_db(db_path) {
+        .Ok(d) => move d
+        .Err(_) => return .Err("failed opening SQLite WAL cache: ${db_path}")
+    }
+    let migs = dag_cache_migrations()
+    let mig_res = try bloodkit.sqlite.apply_migrations(mut db, migs.view_of())
+    if mig_res is .Err(_) {
+        bsqlite.Database.close(move db)
+        return .Err("failed migrating SQLite WAL cache schema")
+    }
+    .Ok(move db)
+}
+
+/// Closes a graph cache database handle cleanly.
+pub fn close_graph_cache(move db: bsqlite.Database) needs { std.sys.Fs } {
+    bsqlite.Database.close(move db)
+}
+
+priv const DAG_CACHE_LOOKUP_ROWID_SQL: str = "SELECT rowid FROM dag_cache WHERE node_hash = ?1 LIMIT 1"
+priv const DAG_CACHE_DELETE_ROWID_SQL: str = "DELETE FROM dag_cache WHERE rowid = ?1"
+priv const DAG_CACHE_DELETE_ROWID_HASH_SQL: str = "DELETE FROM dag_cache WHERE rowid = ?1 AND node_hash = ?2"
+priv const DAG_CACHE_PRUNE_STATS_SQL: str = "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM dag_cache"
+priv const DAG_CACHE_PRUNE_ORDER_SQL: str = "SELECT rowid, artifact_path, bytes FROM dag_cache ORDER BY last_hit_ms ASC, created_ms ASC, node_hash ASC"
+
+priv fn lookup_cache_rowid(mut db: bsqlite.Database, node_hash: str) -> Option<i64> needs { std.sys.Fs } {
+    let st = match move try db.prepare(DAG_CACHE_LOOKUP_ROWID_SQL) {
+        .Ok(s) => move s
+        .Err(_) => return .None
+    }
+    let found: Option<i64> = try {
+        st.bind(1u32, bloodkit.sqlite.sql_text(node_hash))?
+        match st.step(mut db)? {
+            .Row => .Some(bloodkit.sqlite.stmt_col_i64(st, 0u32)?)
+            .Done => .None
+        }
+    } catch {
+        _ => .None
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    found
+}
+
+priv fn delete_cache_row(mut db: bsqlite.Database, node_hash: str) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(rid) = lookup_cache_rowid(mut db, node_hash) else { return }
+    let stats = bloodkit.sqlite.BusyStats {}
+    let stmts: Vec<bloodkit.sqlite.SqlStmt> = [
+        bloodkit.sqlite.SqlStmt {
+            sql: DAG_CACHE_DELETE_ROWID_HASH_SQL,
+            params: [bloodkit.sqlite.sql_int(rid), bloodkit.sqlite.sql_text(node_hash)],
+        },
+    ]
+    let _ = try bloodkit.sqlite.run_in_tx(mut db, stmts.view_of(), mut stats)
+}
+
+priv const DAG_CACHE_SELECT_SQL: str = "SELECT node_hash, node_id, kind, artifact_path, bytes, provenance_json, created_ms, last_hit_ms FROM dag_cache WHERE node_hash = ?1"
+priv const DAG_CACHE_TOUCH_SQL: str = "UPDATE dag_cache SET last_hit_ms = ?1 WHERE node_hash = ?2"
+
+priv struct PendingCacheHit {
+    node_hash: str
+    hit_ms: i64
+}
+
+priv fn touch_cache_hits_batch(mut db: bsqlite.Database, hits: [PendingCacheHit]) needs { std.sys.Fs, std.sys.Clock } {
+    if hits.len == 0u64 { return }
+    let rows: Vec<Vec<bsqlite.OwnedVal>> = Vec.with_capacity(hits.len)
+    for h in hits {
+        rows.push([
+            bloodkit.sqlite.sql_int(h.hit_ms),
+            bloodkit.sqlite.sql_text(h.node_hash),
+        ])
+    }
+    let stats = bloodkit.sqlite.BusyStats {}
+    let _ = try bloodkit.sqlite.batch_insert_in_tx(mut db, DAG_CACHE_TOUCH_SQL, rows.view_of(), mut stats)
+}
+
+priv fn touch_cache_hit(mut db: bsqlite.Database, node_hash: str, hit_ms: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let single: Vec<PendingCacheHit> = [PendingCacheHit { node_hash: node_hash.clone(), hit_ms }]
+    touch_cache_hits_batch(mut db, single.view_of())
+}
+
+priv fn entry_from_row(row: bsqlite.OutRow) -> CacheEntry {
+    let b_i64 = bloodkit.sqlite.row_i64(row, 4u64)
+    let bytes = if b_i64 > 0i64 { b_i64.to_u64() } else { 0u64 }
+    CacheEntry {
+        node_hash: bloodkit.sqlite.row_str(row, 0u64),
+        node_id: bloodkit.sqlite.row_str(row, 1u64),
+        kind: bloodkit.sqlite.row_str(row, 2u64),
+        artifact_path: bloodkit.sqlite.row_str(row, 3u64),
+        bytes: bytes,
+        provenance_json: bloodkit.sqlite.row_str(row, 5u64),
+        created_ms: bloodkit.sqlite.row_i64(row, 6u64),
+        last_hit_ms: bloodkit.sqlite.row_i64(row, 7u64),
+    }
+}
+
+priv fn entry_from_stmt(st: bsqlite.Statement) -> CacheEntry fails { bsqlite.Error } {
+    let b_i64 = bloodkit.sqlite.stmt_col_i64(st, 4u32)?
+    let bytes = if b_i64 > 0i64 { b_i64.to_u64() } else { 0u64 }
+    CacheEntry {
+        node_hash: bloodkit.sqlite.stmt_col_str(st, 0u32)?,
+        node_id: bloodkit.sqlite.stmt_col_str(st, 1u32)?,
+        kind: bloodkit.sqlite.stmt_col_str(st, 2u32)?,
+        artifact_path: bloodkit.sqlite.stmt_col_str(st, 3u32)?,
+        bytes: bytes,
+        provenance_json: bloodkit.sqlite.stmt_col_str(st, 5u32)?,
+        created_ms: bloodkit.sqlite.stmt_col_i64(st, 6u32)?,
+        last_hit_ms: bloodkit.sqlite.stmt_col_i64(st, 7u32)?,
+    }
+}
+
+priv fn verify_or_evict_cache_entry(
+    mut db: bsqlite.Database,
+    node_hash: str,
+    move entry: CacheEntry,
+) -> Option<CacheEntry> needs { std.sys.Fs, std.sys.Clock } {
+    if !hollyblood.edit.is_safe_media_path(entry.artifact_path) {
+        delete_cache_row(mut db, node_hash)
+        return .None
+    }
+    let actual_size = hollyblood.edit.fs_file_size(entry.artifact_path)
+    if actual_size == 0u64 || actual_size != entry.bytes {
+        delete_cache_row(mut db, node_hash)
+        return .None
+    }
+    .Some(move entry)
+}
+
+priv fn cache_lookup_stmt_no_touch(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    node_hash: str,
+) -> Option<CacheEntry> needs { std.sys.Fs, std.sys.Clock } {
+    let found: Option<CacheEntry> = try {
+        st.reset(mut db)?
+        st.bind(1u32, bloodkit.sqlite.sql_text(node_hash))?
+        match st.step(mut db)? {
+            .Row => .Some(entry_from_stmt(st)?)
+            .Done => .None
+        }
+    } catch {
+        _ => .None
+    }
+    let _ = try st.reset(mut db)
+    let .Some(entry) = move found else { return .None }
+    verify_or_evict_cache_entry(mut db, node_hash, move entry)
+}
+
+priv fn cache_lookup_no_touch(
+    mut db: bsqlite.Database,
+    node_hash: str,
+) -> Option<CacheEntry> needs { std.sys.Fs, std.sys.Clock } {
+    let rs = match bloodkit.sqlite.query_readonly_safe(
+        mut db,
+        DAG_CACHE_SELECT_SQL,
+        [bloodkit.sqlite.sql_text(node_hash)],
+    ) {
+        .Ok(r) => r
+        .Err(_) => return .None
+    }
+    if rs.rows.is_empty() { return .None }
+    verify_or_evict_cache_entry(mut db, node_hash, entry_from_row(rs.rows[0u64]))
+}
+
+/// Looks up a cached artifact by `node_hash`. Verifies the artifact still exists on disk
+/// with exact non-zero byte size; automatically evicts stale/corrupted rows and returns `.None`.
+pub fn cache_lookup(
+    mut db: bsqlite.Database,
+    node_hash: str,
+) -> Option<CacheEntry> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(entry) = cache_lookup_no_touch(mut db, node_hash) else { return .None }
+    let now_ms = graph_now_ms()
+    touch_cache_hit(mut db, node_hash, now_ms)
+    entry.last_hit_ms = now_ms
+    .Some(entry)
+}
+
+/// Inserts or replaces a content-addressed cache entry in `dag_cache`.
+pub fn cache_put(
+    mut db: bsqlite.Database,
+    entry: CacheEntry,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock } {
+    if entry.node_hash.is_empty() || !hollyblood.edit.is_safe_media_path(entry.artifact_path) {
+        return .Err("invalid cache entry hash or artifact_path")
+    }
+    let stats = bloodkit.sqlite.BusyStats {}
+    let stmts: Vec<bloodkit.sqlite.SqlStmt> = [
+        bloodkit.sqlite.SqlStmt {
+            sql: "INSERT OR REPLACE INTO dag_cache (node_hash, node_id, kind, artifact_path, bytes, provenance_json, created_ms, last_hit_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params: [
+                bloodkit.sqlite.sql_text(entry.node_hash),
+                bloodkit.sqlite.sql_text(entry.node_id),
+                bloodkit.sqlite.sql_text(entry.kind),
+                bloodkit.sqlite.sql_text(entry.artifact_path),
+                bloodkit.sqlite.sql_int(entry.bytes.to_i64()),
+                bloodkit.sqlite.sql_text(entry.provenance_json),
+                bloodkit.sqlite.sql_int(entry.created_ms),
+                bloodkit.sqlite.sql_int(entry.last_hit_ms),
+            ],
+        },
+    ]
+    match try bloodkit.sqlite.run_in_tx(mut db, stmts.view_of(), mut stats) {
+        .Ok(_) => .Ok(true)
+        .Err(_) => .Err("failed writing dag_cache entry for ${entry.node_id}")
+    }
+}
+
+priv fn remove_cached_artifact_files(artifact_path: str) needs { std.sys.Fs } {
+    if !hollyblood.edit.is_safe_media_path(artifact_path) { return }
+    let _ = try std.sys.Fs.remove(artifact_path)
+    let sidecar = "${artifact_path}.prov.json"
+    let _ = try std.sys.Fs.remove(sidecar)
+}
+
+priv fn delete_cache_rowids_batch(
+    mut db: bsqlite.Database,
+    rowids: [i64],
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock } {
+    if rowids.is_empty() { return .Ok(true) }
+    let stats = bloodkit.sqlite.BusyStats {}
+    if (try bloodkit.sqlite.begin_immediate_retry(mut db, mut stats, bloodkit.sqlite.DEFAULT_BUSY_MAX_TRIES)) is .Err(_) {
+        return .Err("failed deleting evicted dag_cache rows")
+    }
+    let st = match move try db.prepare(DAG_CACHE_DELETE_ROWID_SQL) {
+        .Ok(s) => move s
+        .Err(_) => {
+            let _rb = try db.exec("ROLLBACK")
+            return .Err("failed deleting evicted dag_cache rows")
+        }
+    }
+    let del_res = try {
+        for rid in rowids {
+            st.reset(mut db)?
+            st.bind(1u32, bloodkit.sqlite.sql_int(rid))?
+            while st.step(mut db)? is .Row { () }
+        }
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    if del_res is .Err(_) {
+        let _rb = try db.exec("ROLLBACK")
+        return .Err("failed deleting evicted dag_cache rows")
+    }
+    if (try db.exec("COMMIT")) is .Err(_) {
+        let _rb = try db.exec("ROLLBACK")
+        return .Err("failed deleting evicted dag_cache rows")
+    }
+    .Ok(true)
+}
+
+/// Evicts least-recently-used rows (oldest `last_hit_ms`) and removes their managed
+/// artifact files until total tracked cache bytes `<= max_bytes`.
+pub fn cache_prune_lru(
+    mut db: bsqlite.Database,
+    max_bytes: u64,
+) -> Result<CachePruneResult, str> needs { std.sys.Fs, std.sys.Clock } {
+    let summary = bloodkit.sqlite.query_readonly_safe(mut db, DAG_CACHE_PRUNE_STATS_SQL, [])?
+    let total_count: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    if !summary.rows.is_empty() {
+        let cnt_i64 = bloodkit.sqlite.row_i64(summary.rows[0u64], 0u64)
+        let sum_i64 = bloodkit.sqlite.row_i64(summary.rows[0u64], 1u64)
+        if cnt_i64 > 0i64 { total_count = cnt_i64.to_u64() }
+        if sum_i64 > 0i64 { total_bytes = sum_i64.to_u64() }
+    }
+    if total_bytes <= max_bytes {
+        return .Ok(CachePruneResult {
+            ok: true,
+            max_bytes: max_bytes,
+            evicted_count: 0u64,
+            evicted_bytes: 0u64,
+            remaining_count: total_count,
+            remaining_bytes: total_bytes,
+        })
+    }
+    let st = match move try db.prepare(DAG_CACHE_PRUNE_ORDER_SQL) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(bsqlite.error_text(e))
+    }
+    let evict_rowids: Vec<i64> = []
+    let evicted_count: u64 = 0u64
+    let evicted_bytes: u64 = 0u64
+    let scan_res = try {
+        while total_bytes > max_bytes {
+            match st.step(mut db)? {
+                .Row => {
+                    let rid = bloodkit.sqlite.stmt_col_i64(st, 0u32)?
+                    let path = bloodkit.sqlite.stmt_col_str(st, 1u32)?
+                    let b_i64 = bloodkit.sqlite.stmt_col_i64(st, 2u32)?
+                    let sz = if b_i64 > 0i64 { b_i64.to_u64() } else { 0u64 }
+                    remove_cached_artifact_files(path)
+                    evict_rowids.push(rid)
+                    if sz >= total_bytes { total_bytes = 0u64 } else { total_bytes -= sz }
+                    evicted_count += 1u64
+                    evicted_bytes += sz
+                }
+                .Done => break
+            }
+        }
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    if scan_res is .Err(e) {
+        return .Err(bsqlite.error_text(e))
+    }
+    let _ = delete_cache_rowids_batch(mut db, evict_rowids.view_of())?
+    let rem_count = if total_count >= evicted_count { total_count - evicted_count } else { 0u64 }
+    .Ok(CachePruneResult {
+        ok: true,
+        max_bytes: max_bytes,
+        evicted_count: evicted_count,
+        evicted_bytes: evicted_bytes,
+        remaining_count: rem_count,
+        remaining_bytes: total_bytes,
+    })
+}
+
+/// Builds a compact canonical provenance JSON string embeddable in MP4 `-metadata comment=...`
+/// or PNG `tEXt` chunks.
+pub fn build_provenance_comment(graph_id: str, node_id: str, content_hash: str) -> str {
+    std.json.encode(ProvenanceRecord {
+        schema: PROVENANCE_SCHEMA_VERSION,
+        graph_id: graph_id.clone(),
+        node_id: node_id.clone(),
+        content_hash: content_hash.clone(),
+        generator: "hollyblood",
+        version: hollyblood.core.version(),
+        exec_ms: 0u64,
+    })
+}
+
+/// Builds provenance JSON including original node render duration for cache `ms_saved` reporting.
+pub fn build_provenance_with_exec_ms(
+    graph_id: str,
+    node_id: str,
+    content_hash: str,
+    exec_ms: u64,
+) -> str {
+    std.json.encode(ProvenanceRecord {
+        schema: PROVENANCE_SCHEMA_VERSION,
+        graph_id: graph_id.clone(),
+        node_id: node_id.clone(),
+        content_hash: content_hash.clone(),
+        generator: "hollyblood",
+        version: hollyblood.core.version(),
+        exec_ms: exec_ms,
+    })
+}
+
+/// Extracts recorded `exec_ms` from stored `provenance_json` (returns 0 if absent/unparseable).
+pub fn provenance_exec_ms(provenance_json: str) -> u64 {
+    match try std.json.decode<ProvenanceRecord>(provenance_json) {
+        .Ok(rec) => rec.exec_ms
+        .Err(_) => 0u64
+    }
+}
+
+priv fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    let i: u64 = 0u64
+    while i < data.len {
+        crc = crc ^ data[i].to_u32()
+        let bit: u32 = 0u32
+        while bit < 8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+            bit += 1u32
+        }
+        i += 1u64
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+priv fn push_u32_be(mut buf: std.bytes.Bytes, v: u32) {
+    buf.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn is_png_header(bs: [u8]) -> bool {
+    bs.len >= 20u64
+        && bs[0u64] == 137u8 && bs[1u64] == 80u8 && bs[2u64] == 78u8 && bs[3u64] == 71u8
+        && bs[4u64] == 13u8 && bs[5u64] == 10u8 && bs[6u64] == 26u8 && bs[7u64] == 10u8
+}
+
+priv fn is_iend_trailer(bs: [u8]) -> bool {
+    let n = bs.len
+    if n < 12u64 { return false }
+    let off = n - 12u64
+    bs[off] == 0u8 && bs[off + 1u64] == 0u8 && bs[off + 2u64] == 0u8 && bs[off + 3u64] == 0u8
+        && bs[off + 4u64] == 'I' && bs[off + 5u64] == 'E' && bs[off + 6u64] == 'N' && bs[off + 7u64] == 'D'
+}
+
+/// Inserts a valid PNG `tEXt` chunk (`hollyblood_provenance\0<json>`) immediately before `IEND`.
+pub fn embed_png_provenance_text(
+    png_path: str,
+    provenance_json: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if !hollyblood.edit.is_safe_media_path(png_path) {
+        return .Err("unsafe png path for provenance embedding")
+    }
+    let raw = match try std.sys.Fs.read(png_path) {
+        .Ok(b) => b
+        .Err(_) => return .Err("failed reading png for provenance: ${png_path}")
+    }
+    let rv = raw.view_of()
+    if !is_png_header(rv) || !is_iend_trailer(rv) {
+        return .Err("not a standard PNG with IEND trailer: ${png_path}")
+    }
+    let keyword = "hollyblood_provenance"
+    let chunk_body = std.bytes.Bytes.with_capacity(4u64 + keyword.len() + 1u64 + provenance_json.len())
+    chunk_body.push_str("tEXt")
+    chunk_body.push_str(keyword)
+    chunk_body.push_byte(0u8)
+    chunk_body.push_str(provenance_json)
+    let payload_len = (keyword.len() + 1u64 + provenance_json.len()).to_u32()
+    let crc = crc32_ieee(chunk_body.view_of())
+
+    let iend_off = rv.len - 12u64
+    let out = std.bytes.Bytes.with_capacity(rv.len + 12u64 + payload_len.to_u64())
+    out.push_bytes(rv[0u64..iend_off])
+    push_u32_be(mut out, payload_len)
+    out.push_bytes(chunk_body.view_of())
+    push_u32_be(mut out, crc)
+    out.push_bytes(rv[iend_off..rv.len])
+
+    match try std.sys.Fs.write_atomic(png_path, out.view_of()) {
+        .Ok(_) => .Ok(true)
+        .Err(_) => .Err("failed writing PNG with provenance chunk: ${png_path}")
+    }
+}
+
+/// Writes a `.prov.json` provenance sidecar alongside `artifact_path`.
+pub fn write_provenance_sidecar(
+    artifact_path: str,
+    provenance_json: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !hollyblood.edit.is_safe_media_path(artifact_path) {
+        return .Err("unsafe artifact_path for provenance sidecar")
+    }
+    let sidecar = "${artifact_path}.prov.json"
+    match try std.sys.Fs.write_atomic(sidecar, std.bytes.of_str(provenance_json).view_of()) {
+        .Ok(_) => .Ok(sidecar)
+        .Err(_) => .Err("failed writing provenance sidecar: ${sidecar}")
+    }
+}

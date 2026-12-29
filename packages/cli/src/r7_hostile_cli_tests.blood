@@ -1,0 +1,80 @@
+/// Hostile argv and spec-file inputs against the strict command table and `validate`.
+namespace hollyblood.cli
+
+priv fn precheck_error(args: [str]) -> str {
+    match precheck_cli_args(args) {
+        .Ok(_) => ""
+        .Err((_, body)) => body
+    }
+}
+
+test "a flag name in value position is a missing value, never an armed spend switch" {
+    let live = precheck_error(["gen", "run", "--prompt", "--no-dry-run", "--negative-prompt", "--allow-live-spend", "--provider", "openai"])
+    assert live.contains("\"error_code\":\"missing_value\"") && live.contains("missing value for --prompt (got the flag --no-dry-run)")
+    assert live.contains("\"did_you_mean\":\"\"") && !live.contains("\"did_you_mean\":\"--prompt\"")
+    let eq = precheck_error(["gen", "run", "--prompt=--no-dry-run", "--negative-prompt=--allow-live-spend"])
+    assert eq.contains("\"error_code\":\"missing_value\"") && eq.contains("\"did_you_mean\":\"\"")
+    let draft = precheck_error(["motion", "render", "--template", "t", "--out", "--draft"])
+    assert draft.contains("missing value for --out (got the flag --draft)")
+    let tail = precheck_error(["gen", "estimate", "--prompt", "hi", "--model"])
+    assert tail.contains("\"error_code\":\"missing_value\"") && tail.contains("missing value for --model")
+    let help_wins = match precheck_cli_args(["gen", "run", "--prompt", "--no-dry-run", "--help"]) { .Err((c, _)) => c == 0u8, .Ok(_) => false }
+    assert help_wins
+    assert precheck_cli_args(["gen", "estimate", "--prompt", "--ar 16:9 fox"]).is_ok()
+    assert precheck_cli_args(["gen", "estimate", "--prompt", "--allow-live-spend=1"]).is_ok()
+}
+
+test "a repeated value flag is rejected unless the table marks it repeatable" {
+    let out = precheck_error(["motion", "render", "--template", "t", "--out", "a.mp4", "--out", "b.mp4"])
+    assert out.contains("\"error_code\":\"duplicate_flag\"") && out.contains("--out given more than once for motion render")
+    assert out.contains("\"did_you_mean\":\"\"") && !out.contains("\"did_you_mean\":\"--out\"")
+    let eq = precheck_error(["gen", "estimate", "--prompt=a", "--prompt=b"])
+    assert eq.contains("\"error_code\":\"duplicate_flag\"")
+    assert precheck_cli_args(["film", "shards", "stitch", "--in", "a.mp4", "--in", "b.mp4", "--out", "f.mp4"]).is_ok()
+    assert precheck_cli_args(["film", "render", "--set", "a=1", "--set", "b=2", "--out", "f.mp4"]).is_ok()
+    assert precheck_cli_args(["film", "render", "--draft", "--draft", "--out", "f.mp4"]).is_ok()
+    let stitch = precheck_error(["film", "shards", "stitch", "--out", "f.mp4"])
+    assert stitch.contains("--in is required for film shards stitch")
+}
+
+test "help JSON names each flag's kind once instead of two booleans" {
+    provide { std.sys.Host } {
+        let (c, out) = run_cli(["film", "shards", "stitch", "--help"])
+        assert c == 0u8
+        assert out.contains("{\"name\":\"--in\",\"kind\":\"RequiredRepeated\"") && out.contains("{\"name\":\"--out\",\"kind\":\"Required\"")
+        assert !out.contains("takes_value")
+    }
+}
+
+test "validate refuses device files and never reads procfs streams unbounded" {
+    provide { std.sys.Host } {
+        let (c_zero, out_zero) = run_cli(["validate", "timeline", "--spec", "/dev/zero"])
+        assert c_zero == 1u8 && out_zero.contains("\"error_code\":\"bad_spec_path\"") && out_zero.contains("spec is not a regular file")
+        let (c_dir, out_dir) = run_cli(["validate", "timeline", "--spec", "/tmp"])
+        assert c_dir == 1u8 && out_dir.contains("spec is not a regular file")
+        if std.sys.Fs.exists("/proc/self/pagemap") ?? false {
+            let (c_pm, out_pm) = run_cli(["validate", "timeline", "--spec", "/proc/self/pagemap"])
+            assert c_pm == 1u8 && out_pm.contains("\"stage\":\"syntax\"")
+        }
+        let .Ok(mcp) = mcp_tool_argv("hollyblood_validate_spec", r#"{"kind":"timeline","spec":"/dev/zero"}"#) else { assert false; return }
+        let (c_mcp, out_mcp) = run_cli(mcp.view_of())
+        assert c_mcp == c_zero && out_mcp == out_zero
+    }
+}
+
+test "validate stays linear on a 20K-field object and did-you-mean on huge typos" {
+    provide { std.sys.Host } {
+        let fields: Vec<str> = Vec.with_capacity(20001u64)
+        for i in 0u64..20000u64 { fields.push("\"k${i}\":0") }
+        let raw = "{${std.text.join(fields, ",")}}"
+        let t0 = std.sys.Clock.now()
+        let (c, out) = validate_spec_text("timeline", raw)
+        let huge = std.text.join(Vec.filled(200000u64, "x"), "")
+        let hint = suggest(huge, ["--prompt", "--provider", "--out"])
+        let (c_kind, _) = unknown_kind(huge)
+        let ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert c == 1u8 && out.contains("\"truncated\":false") && out.contains("/k99")
+        assert hint == "" && c_kind == 1u8
+        assert ms < 1500u64
+    }
+}

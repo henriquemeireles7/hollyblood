@@ -1,0 +1,439 @@
+/// Armed live BYO-key HTTP/HTTPS transport over `bloodkit.http` with SSRF enforcement,
+/// async submit/poll execution, 429/5xx fallback routing, secret redaction, and SHA-256 archival.
+namespace hollyblood.gen
+
+const MAX_LIVE_JSON_BYTES: u64 = 16_777_216u64
+const MAX_ERR_SNIPPET_BYTES: u64 = 200u64
+
+@derive(Eq, Show)
+pub struct LiveTransportOptions {
+    pub timeout_ms: i64 = 30_000i64
+    pub max_poll_attempts: u32 = 30u32
+    pub poll_base_ms: u64 = 500u64
+    pub poll_max_ms: u64 = 5_000u64
+    pub archive_dir: str = ""
+    pub allow_loopback_for_tests: bool = false
+    pub endpoint_override_for_tests: str = ""
+}
+
+@derive(Eq, Show)
+pub struct FallbackRoutePolicy {
+    pub enabled: bool = true
+    pub max_fallbacks: u32 = 2u32
+    pub retry_on_429: bool = true
+    pub retry_on_5xx: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LiveTransportOutcome {
+    pub provider_used: str
+    pub model_used: str
+    pub endpoint_used: str
+    pub http_status: u16
+    pub job_id: str = ""
+    pub poll_attempts: u32 = 0u32
+    pub fallback_attempts: u32 = 0u32
+    pub asset_url: str = ""
+    pub archived_asset: Option<ArchivedAsset> = .None
+    pub alignment_json: str = ""
+}
+
+priv enum AttemptResult {
+    Succeeded(LiveTransportOutcome),
+    RetriableHttp(u16, str),
+    HardError(str),
+}
+
+/// Returns `true` when an HTTP status code is eligible for fallback routing under `policy`.
+pub fn is_retriable_status(status: u16, policy: FallbackRoutePolicy) -> bool {
+    if status == 429u16 { return policy.retry_on_429 }
+    if status >= 500u16 && status <= 599u16 { return policy.retry_on_5xx }
+    false
+}
+
+/// Formats the provider authentication header value (`Key <k>` for `fal`, `Bearer <k>` for `Authorization`, raw key otherwise).
+pub fn build_auth_header_value(adapter: ProviderAdapterSpec, secret_key: str) -> str {
+    let p = hollyblood.core.ascii_lower_trim(adapter.provider)
+    let hdr = hollyblood.core.ascii_lower_trim(adapter.auth_header)
+    if p == "fal" {
+        return "Key ${secret_key}"
+    }
+    if hdr == "authorization" {
+        return "Bearer ${secret_key}"
+    }
+    secret_key.clone()
+}
+
+/// Scrubs both known secret patterns and any literal occurrence of `secret_key` from text.
+pub fn redact_secret_text(text: str, secret_key: str) -> str {
+    let first = sanitize_output(text)
+    let needle = secret_key.trim()
+    if needle.len() < 4u64 || !first.contains(needle) {
+        return first
+    }
+    let bs: [u8] = first
+    let nb: [u8] = needle
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    while i < bs.len {
+        if i + nb.len <= bs.len && std.bytes.eq(bs[i..(i + nb.len)], nb) {
+            out.push_str("[REDACTED]")
+            i += nb.len
+        } else {
+            out.push_byte(bs[i])
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn is_strict_test_loopback_url(url: str) -> bool {
+    if !url.starts_with("http://127.0.0.1:") && !url.starts_with("http://127.0.0.1/") {
+        return false
+    }
+    let bs: [u8] = url
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b <= 32u8 || b == 127u8 || b == '@' || b == '\\' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Enforces strict HTTPS SSRF validation, permitting strictly `http://127.0.0.1` ONLY when `allow_loopback_for_tests` is true.
+pub fn validate_live_url(url: str, allow_loopback_for_tests: bool) -> Result<bool, str> {
+    if validate_provider_endpoint_url(url) is .Ok(_) {
+        return .Ok(true)
+    }
+    if allow_loopback_for_tests && is_strict_test_loopback_url(url) {
+        return .Ok(true)
+    }
+    .Err(sanitize_output("blocked SSRF or non-HTTPS live endpoint URL: ${url}"))
+}
+
+priv fn extract_url_origin(url: str) -> str {
+    let bs: [u8] = url
+    let start: u64 = if url.starts_with("https://") { 8u64 } else if url.starts_with("http://") { 7u64 } else { return "" }
+    let i = start
+    while i < bs.len {
+        if bs[i] == '/' || bs[i] == '?' || bs[i] == '#' {
+            return url[0u64..i].clone()
+        }
+        i += 1u64
+    }
+    url.clone()
+}
+
+priv fn resolve_attempt_endpoint(
+    adapter: ProviderAdapterSpec,
+    opts: LiveTransportOptions,
+    fallback_idx: u32,
+) -> Result<str, str> {
+    let ov = opts.endpoint_override_for_tests.trim()
+    if ov.is_empty() {
+        let _ = validate_live_url(adapter.endpoint_url, false)?
+        return .Ok(adapter.endpoint_url.clone())
+    }
+    if !opts.allow_loopback_for_tests {
+        return .Err("endpoint_override_for_tests requires allow_loopback_for_tests = true")
+    }
+    let target = if fallback_idx == 0u32 {
+        ov.clone()
+    } else {
+        let origin = extract_url_origin(ov)
+        if origin.is_empty() {
+            return .Err("invalid test endpoint override origin")
+        }
+        "${origin}/fallback/${adapter.provider}"
+    }
+    let _ = validate_live_url(target, true)?
+    .Ok(target)
+}
+
+priv fn build_auth_client_opts(
+    adapter: ProviderAdapterSpec,
+    secret_key: str,
+    idempotency_key: str,
+    opts: LiveTransportOptions,
+    is_post: bool,
+) -> bloodkit.http.ClientOptions {
+    let hdrs: Vec<bloodkit.http.HttpHeader> = [
+        bloodkit.http.HttpHeader { name: "Accept", value: "application/json" },
+        bloodkit.http.HttpHeader {
+            name: adapter.auth_header.clone(),
+            value: build_auth_header_value(adapter, secret_key),
+        },
+    ]
+    if is_post {
+        hdrs.push(bloodkit.http.HttpHeader { name: "Content-Type", value: "application/json" })
+        let ik = idempotency_key.trim()
+        if !ik.is_empty() {
+            hdrs.push(bloodkit.http.HttpHeader { name: "Idempotency-Key", value: ik.clone() })
+        }
+    }
+    bloodkit.http.ClientOptions {
+        allow_loopback: opts.allow_loopback_for_tests,
+        timeout_ms: if opts.timeout_ms > 0i64 { opts.timeout_ms } else { 30_000i64 },
+        max_response_bytes: MAX_LIVE_JSON_BYTES,
+        max_redirects: 3u64,
+        headers: hdrs,
+    }
+}
+
+priv fn snippet_err(raw: str, secret_key: str) -> str {
+    let clean = redact_secret_text(raw.trim(), secret_key)
+    if clean.len() <= MAX_ERR_SNIPPET_BYTES { return clean }
+    clean[0u64..MAX_ERR_SNIPPET_BYTES].clone()
+}
+
+priv fn is_direct_binary_mime(mime_raw: str) -> bool {
+    let low = hollyblood.core.ascii_lower_trim(mime_raw)
+    low.starts_with("image/")
+        || low.starts_with("video/")
+        || low.starts_with("audio/")
+        || low.starts_with("application/octet-stream")
+}
+
+priv fn maybe_archive_from_url_or_b64(
+    asset_url: str,
+    b64_payload: str,
+    modality: MediaModality,
+    spent_cents: i64,
+    opts: LiveTransportOptions,
+) -> Result<Option<ArchivedAsset>, str> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if opts.archive_dir.trim().is_empty() {
+        return .Ok(.None)
+    }
+    let ext = ext_for_mime_and_modality("", modality)
+    if !b64_payload.is_empty() {
+        let bs: [u8] = b64_payload
+        let dec = try std.enc.base64_decode_vec(bs, .Standard)
+        let .Ok(raw) = dec else {
+            return .Err("failed decoding base64 generated asset")
+        }
+        let arch = archive_bytes_verified(opts.archive_dir, ext, raw.view_of(), "application/octet-stream", spent_cents, "inline:base64")?
+        return .Ok(.Some(arch))
+    }
+    if asset_url.trim().is_empty() {
+        return .Ok(.None)
+    }
+    let arch = download_and_archive_asset(asset_url, opts.archive_dir, ext, spent_cents, opts)?
+    .Ok(.Some(arch))
+}
+
+priv fn fetch_async_final_response(
+    handle: LiveJobHandle,
+    adapter: ProviderAdapterSpec,
+    secret_key: str,
+    opts: LiveTransportOptions,
+) -> Result<(str, str), str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let resp_url = handle.response_url.trim()
+    if resp_url.is_empty() {
+        return .Ok((handle.asset_url.clone(), ""))
+    }
+    let _ = validate_live_url(resp_url, opts.allow_loopback_for_tests)?
+    let client_opts = build_auth_client_opts(adapter, secret_key, "", opts, false)
+    let resp = match bloodkit.http.http_request_safe("GET", resp_url, "", client_opts) {
+        .Ok(r) => r
+        .Err(e) => return .Err(redact_secret_text("failed fetching async response_url: ${e}", secret_key))
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err("async response_url returned HTTP ${resp.status}: ${snippet_err(resp.body, secret_key)}")
+    }
+    let parsed = try std.json.Value.parse(resp.body)
+    let .Ok(val) = parsed else {
+        return .Err("invalid JSON from async response_url")
+    }
+    .Ok((extract_asset_url_from_json(val), extract_b64_from_json(val)))
+}
+
+priv fn poll_async_job_to_completion(
+    handle: LiveJobHandle,
+    target_url: str,
+    adapter: ProviderAdapterSpec,
+    secret_key: str,
+    spent_cents: i64,
+    opts: LiveTransportOptions,
+    fallback_idx: u32,
+) -> Result<LiveTransportOutcome, str> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let poll_url = if !handle.status_url.trim().is_empty() {
+        handle.status_url.trim().clone()
+    } else {
+        "${target_url}/requests/${handle.job_id}/status"
+    }
+    let _ = validate_live_url(poll_url, opts.allow_loopback_for_tests)?
+    let max_tries = if opts.max_poll_attempts == 0u32 { 1u32 } else { opts.max_poll_attempts }
+    let attempt: u32 = 0u32
+    while attempt < max_tries {
+        if attempt > 0u32 {
+            let wait_ms = compute_poll_backoff_ms(attempt - 1u32, opts.poll_base_ms, opts.poll_max_ms)
+            if wait_ms > 0u64 {
+                std.time.sleep(std.time.nanos(wait_ms * 1_000_000u64))
+            }
+        }
+        let client_opts = build_auth_client_opts(adapter, secret_key, "", opts, false)
+        let resp = match bloodkit.http.http_request_safe("GET", poll_url, "", client_opts) {
+            .Ok(r) => r
+            .Err(e) => return .Err(redact_secret_text("async poll HTTP error: ${e}", secret_key))
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            return .Err("async poll returned HTTP ${resp.status}: ${snippet_err(resp.body, secret_key)}")
+        }
+        let (st, poll_asset_url, err_msg) = parse_async_poll_response(adapter.provider, resp.body)
+        if st == .Completed {
+            let final_url = poll_asset_url
+            let final_b64 = ""
+            if final_url.is_empty() && !handle.response_url.trim().is_empty() {
+                let (u2, b2) = fetch_async_final_response(handle, adapter, secret_key, opts)?
+                final_url = u2
+                final_b64 = b2
+            }
+            let archived = maybe_archive_from_url_or_b64(final_url, final_b64, adapter.modality, spent_cents, opts)?
+            return .Ok(LiveTransportOutcome {
+                provider_used: adapter.provider.clone(),
+                model_used: adapter.model.clone(),
+                endpoint_used: target_url.clone(),
+                http_status: resp.status,
+                job_id: handle.job_id.clone(),
+                poll_attempts: attempt + 1u32,
+                fallback_attempts: fallback_idx,
+                asset_url: sanitize_output(final_url),
+                archived_asset: archived,
+            })
+        }
+        if st == .Failed || st == .TimedOut {
+            return .Err(redact_secret_text("async job ${handle.job_id} failed: ${err_msg}", secret_key))
+        }
+        attempt += 1u32
+    }
+    .Err("async job ${handle.job_id} timed out after ${max_tries} poll attempts")
+}
+
+priv fn handle_live_2xx_response(
+    resp: bloodkit.http.ClientResponse,
+    target_url: str,
+    adapter: ProviderAdapterSpec,
+    secret_key: str,
+    spent_cents: i64,
+    opts: LiveTransportOptions,
+    fallback_idx: u32,
+) -> Result<LiveTransportOutcome, str> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let ct = bloodkit.http.response_header(resp, "content-type")
+    if is_direct_binary_mime(ct) {
+        let bs: [u8] = resp.body
+        let archived: Option<ArchivedAsset> = if opts.archive_dir.trim().is_empty() {
+            .None
+        } else {
+            let ext = ext_for_mime_and_modality(ct, adapter.modality)
+            .Some(archive_bytes_verified(opts.archive_dir, ext, bs, ct, spent_cents, target_url)?)
+        }
+        return .Ok(LiveTransportOutcome {
+            provider_used: adapter.provider.clone(),
+            model_used: adapter.model.clone(),
+            endpoint_used: target_url.clone(),
+            http_status: resp.status,
+            fallback_attempts: fallback_idx,
+            archived_asset: archived,
+        })
+    }
+    let parsed = try std.json.Value.parse(resp.body)
+    let .Ok(val) = parsed else {
+        return .Err("provider ${adapter.provider} returned non-JSON 2xx body")
+    }
+    let direct_url = extract_asset_url_from_json(val)
+    let direct_b64 = extract_b64_from_json(val)
+    if !direct_url.is_empty() || !direct_b64.is_empty() {
+        let archived = maybe_archive_from_url_or_b64(direct_url, direct_b64, adapter.modality, spent_cents, opts)?
+        return .Ok(LiveTransportOutcome {
+            provider_used: adapter.provider.clone(),
+            model_used: adapter.model.clone(),
+            endpoint_used: target_url.clone(),
+            http_status: resp.status,
+            fallback_attempts: fallback_idx,
+            asset_url: sanitize_output(direct_url),
+            archived_asset: archived,
+            alignment_json: extract_alignment_json(val),
+        })
+    }
+    let handle = parse_async_submit_response(adapter.provider, resp.body)?
+    poll_async_job_to_completion(handle, target_url, adapter, secret_key, spent_cents, opts, fallback_idx)
+}
+
+priv fn execute_single_provider_attempt(
+    adapter: ProviderAdapterSpec,
+    req: GenRequest,
+    payload_json: str,
+    secret_key: str,
+    spent_cents: i64,
+    opts: LiveTransportOptions,
+    fallback: FallbackRoutePolicy,
+    fallback_idx: u32,
+) -> AttemptResult needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let target_url = match resolve_attempt_endpoint(adapter, opts, fallback_idx) {
+        .Ok(u) => u
+        .Err(e) => return .HardError(redact_secret_text(e, secret_key))
+    }
+    let client_opts = build_auth_client_opts(adapter, secret_key, req.idempotency_key, opts, true)
+    let resp = match bloodkit.http.http_request_safe("POST", target_url, payload_json, client_opts) {
+        .Ok(r) => r
+        .Err(e) => return .HardError(redact_secret_text("live HTTP request failed for ${adapter.provider}: ${e}", secret_key))
+    }
+    if is_retriable_status(resp.status, fallback) {
+        return .RetriableHttp(resp.status, "provider ${adapter.provider} returned HTTP ${resp.status}: ${snippet_err(resp.body, secret_key)}")
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .HardError("provider ${adapter.provider} returned HTTP ${resp.status}: ${snippet_err(resp.body, secret_key)}")
+    }
+    match handle_live_2xx_response(resp, target_url, adapter, secret_key, spent_cents, opts, fallback_idx) {
+        .Ok(out) => .Succeeded(out)
+        .Err(e) => .HardError(redact_secret_text(e, secret_key))
+    }
+}
+
+/// Executes an armed live BYO-key generation over `bloodkit.http` with SSRF checks,
+/// async submit/poll, 429/5xx fallback routing, secret redaction, and SHA-256 archival.
+pub fn execute_live_http_generation(
+    adapter: ProviderAdapterSpec,
+    req: GenRequest,
+    payload_json: str,
+    secret_key: str,
+    spent_cents: i64,
+    opts: LiveTransportOptions,
+    fallback: FallbackRoutePolicy,
+    vault_passphrase: str,
+) -> Result<LiveTransportOutcome, str> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let first = execute_single_provider_attempt(
+        adapter, req, payload_json, secret_key, spent_cents, opts, fallback, 0u32,
+    )
+    let last_err = match first {
+        .Succeeded(out) => return .Ok(out)
+        .HardError(e) => return .Err(e)
+        .RetriableHttp(_, e) => e
+    }
+    if !fallback.enabled || fallback.max_fallbacks == 0u32 {
+        return .Err(last_err)
+    }
+    let candidates = default_fallback_adapters(adapter.modality, adapter.provider)
+    let tried: u32 = 0u32
+    for fb in candidates {
+        if tried >= fallback.max_fallbacks { break }
+        let fb_key = match resolve_byo_key(fb, req.vault_path, vault_passphrase) {
+            .Ok((k, _)) => k
+            .Err(_) => continue
+        }
+        let fb_payload = match build_provider_payload_json(fb, req) {
+            .Ok(p) => p
+            .Err(_) => continue
+        }
+        tried += 1u32
+        match execute_single_provider_attempt(fb, req, fb_payload, fb_key, spent_cents, opts, fallback, tried) {
+            .Succeeded(out) => return .Ok(out)
+            .HardError(e) => return .Err(e)
+            .RetriableHttp(_, e) => { last_err = e }
+        }
+    }
+    .Err(last_err)
+}

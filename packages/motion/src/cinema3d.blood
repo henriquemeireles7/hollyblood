@@ -1,0 +1,778 @@
+/// Headless Cinema 3D renderer: OpenPBR-inspired studio shading, smooth 16.16 fixed-point
+/// barycentric Z-buffered rasterization, indexed lazy vertex shading, epoch-offset Z-buffer
+/// with solid-coverage post-pass silhouette restore, and branchless floor/pool fast path.
+namespace hollyblood.motion
+
+@derive(Copy)
+pub struct CinemaPbrMat {
+    pub albedo: Rgb
+    pub metallic: f64
+    pub roughness: f64
+    pub glaze: f64
+    pub emissive: f64
+}
+
+priv struct C3dCamBasis {
+    eye: Vec3
+    axes: Mat4
+    focal_px: f64
+    cx: f64
+    cy: f64
+    near_z: f64
+}
+
+@derive(Copy)
+priv struct C3dProj {
+    x: f64
+    y: f64
+    z: f64
+    ok: bool
+}
+
+@derive(Copy)
+priv struct C3dStudioRig {
+    key_dir: Vec3
+    key_col: Rgb
+    fill_dir: Vec3
+    fill_col: Rgb
+    rim_dir: Vec3
+    rim_col: Rgb
+    ambient: Rgb
+    grade: CinemaGrade
+    exp_gain: f64
+}
+
+@derive(Copy)
+priv struct C3dTriSetup {
+    dx0: f64
+    dx1: f64
+    dx2: f64
+    dy0: f64
+    dy1: f64
+    dy2: f64
+    dz_dx: f32
+    dr_fx: i32
+    dg_fx: i32
+    db_fx: i32
+    s0z: f64
+    s1z: f64
+    s2z: f64
+    c0r: f64
+    c0g: f64
+    c0b: f64
+    c1r: f64
+    c1g: f64
+    c1b: f64
+    c2r: f64
+    c2g: f64
+    c2b: f64
+    span_max: f64
+}
+
+@derive(Copy)
+priv struct C3dSpanStep {
+    ok: bool
+    t_lo: i32
+    t_hi: i32
+    z: f32
+    r_fx: i32
+    g_fx: i32
+    b_fx: i32
+}
+
+@inline
+priv fn c3d_project(cb: C3dCamBasis, p: Vec3) -> C3dProj {
+    let rel = cb.axes.transpose_vector(p.sub(cb.eye))
+    if rel.z <= cb.near_z {
+        return C3dProj { x: 0.0, y: 0.0, z: rel.z, ok: false }
+    }
+    let inv = cb.focal_px / rel.z
+    C3dProj { x: cb.cx + rel.x * inv, y: cb.cy + rel.y * inv, z: rel.z, ok: true }
+}
+
+@inline
+priv fn c3d_schlick(cos_t: f64, f0: f64) -> f64 {
+    let u = 1.0 - agx_clamp01_f64(cos_t)
+    let u2 = u * u
+    f0 + (1.0 - f0) * u2 * u2 * u
+}
+
+@inline
+priv fn c3d_pow_pos(ndh: f64, shininess: f64) -> f64 {
+    if ndh <= 1.0e-6 { 0.0 } else { std.f64.pow(ndh, shininess) }
+}
+
+@inline
+priv fn c3d_clamp_safe_rgb(v: f64) -> f64 {
+    if !(v > 0.05) { 0.05 } else if v >= 254.95 { 254.95 } else { v }
+}
+
+/// Evaluates OpenPBR-inspired metallic/roughness + Fresnel clearcoat glaze + 3-point studio lighting
+/// followed by analytical AgX grading, returning display sRGB floats in `[0.05, 254.95]`.
+priv fn c3d_shade_vertex(pos: Vec3, normal_in: Vec3, mat: CinemaPbrMat, eye: Vec3, rig: C3dStudioRig) -> (f64, f64, f64) {
+    let vdir = eye.sub(pos).unit()
+    let raw_n = normal_in.unit()
+    let n = if raw_n.dot(vdir) < 0.0 { raw_n.scaled(-1.0) } else { raw_n }
+    let ndv = std.f64.max(0.0, n.dot(vdir))
+    let ndl_key = std.f64.max(0.0, n.dot(rig.key_dir))
+    let ndl_fill = std.f64.max(0.0, n.dot(rig.fill_dir))
+    let ndl_rim = std.f64.max(0.0, n.dot(rig.rim_dir))
+
+    let rough = std.num.clamp<f64>(mat.roughness, 0.04, 0.96)
+    let shiny = 2.0 / (rough * rough) - 1.5
+    let ndh_key = n.dot(rig.key_dir.add(vdir).unit())
+    let ndh_rim = n.dot(rig.rim_dir.add(vdir).unit())
+    let s_key = c3d_pow_pos(ndh_key, shiny)
+    let s_rim = c3d_pow_pos(ndh_rim, shiny * 0.75)
+    let coat_shiny = 140.0 + mat.glaze * 220.0
+    let coat_key = if mat.glaze > 0.0 { c3d_pow_pos(ndh_key, coat_shiny) * mat.glaze * 1.45 } else { 0.0 }
+    let coat_rim = if mat.glaze > 0.0 { c3d_pow_pos(ndh_rim, coat_shiny * 0.65) * mat.glaze * 0.95 } else { 0.0 }
+    let fres = c3d_schlick(ndv, 0.04 + 0.62 * mat.metallic)
+    let coat_fres = c3d_schlick(ndv, 0.04) * mat.glaze
+
+    let diff_w = (1.0 - mat.metallic) * (1.0 - 0.35 * coat_fres)
+    let f0_r = 0.04 + (mat.albedo.r.to_f64() - 0.04) * mat.metallic
+    let f0_g = 0.04 + (mat.albedo.g.to_f64() - 0.04) * mat.metallic
+    let f0_b = 0.04 + (mat.albedo.b.to_f64() - 0.04) * mat.metallic
+
+    let env_b = 0.14 + 0.18 * agx_clamp01_f64(n.y * 0.5 + 0.5)
+    let kr = rig.key_col.r.to_f64()
+    let kg = rig.key_col.g.to_f64()
+    let kb = rig.key_col.b.to_f64()
+    let rr = rig.rim_col.r.to_f64()
+    let rg = rig.rim_col.g.to_f64()
+    let rb = rig.rim_col.b.to_f64()
+    let lr = mat.albedo.r.to_f64() * (diff_w * (rig.ambient.r.to_f64() + env_b + kr * ndl_key + rig.fill_col.r.to_f64() * ndl_fill * 0.55 + rr * ndl_rim * 0.45) + mat.emissive)
+        + f0_r * (1.2 + fres) * (kr * s_key + rr * s_rim * 0.65) + kr * coat_key + rr * (coat_rim + coat_fres * 0.75)
+    let lg = mat.albedo.g.to_f64() * (diff_w * (rig.ambient.g.to_f64() + env_b + kg * ndl_key + rig.fill_col.g.to_f64() * ndl_fill * 0.55 + rg * ndl_rim * 0.45) + mat.emissive)
+        + f0_g * (1.2 + fres) * (kg * s_key + rg * s_rim * 0.65) + kg * coat_key + rg * (coat_rim + coat_fres * 0.75)
+    let lb = mat.albedo.b.to_f64() * (diff_w * (rig.ambient.b.to_f64() + env_b + kb * ndl_key + rig.fill_col.b.to_f64() * ndl_fill * 0.55 + rb * ndl_rim * 0.45) + mat.emissive)
+        + f0_b * (1.2 + fres) * (kb * s_key + rb * s_rim * 0.65) + kb * coat_key + rb * (coat_rim + coat_fres * 0.75)
+
+    let (sr, sg, sb) = grade_cinema_srgb01_gain(lr, lg, lb, rig.grade, rig.exp_gain)
+    (c3d_clamp_safe_rgb(sr * 255.0), c3d_clamp_safe_rgb(sg * 255.0), c3d_clamp_safe_rgb(sb * 255.0))
+}
+
+@inline
+priv fn c3d_ensure_shaded(mut m: C3dMeshScratch, idx: u64, eye: Vec3, rig: C3dStudioRig) -> (f64, f64, f64) {
+    if m.shaded[idx] == 0u8 {
+        let mat = m.mats[m.mat_id[idx].to_u64()]
+        let (r, g, b) = c3d_shade_vertex(m.pos[idx], m.nor[idx], mat, eye, rig)
+        m.col_r[idx] = r
+        m.col_g[idx] = g
+        m.col_b[idx] = b
+        m.shaded[idx] = 1u8
+    }
+    (m.col_r[idx], m.col_g[idx], m.col_b[idx])
+}
+
+priv fn c3d_project_mesh_verts(mut m: C3dMeshScratch, cb: C3dCamBasis) -> f64 {
+    let n = m.pos.len()
+    let max_z: f64 = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        let pr = c3d_project(cb, m.pos[i])
+        if pr.ok && pr.z > max_z { max_z = pr.z }
+        m.proj.push(pr)
+        m.col_r.push(0.0)
+        m.col_g.push(0.0)
+        m.col_b.push(0.0)
+        m.shaded.push(0u8)
+        i += 1u64
+    }
+    max_z
+}
+
+@inline
+priv fn c3d_edge(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+@inline
+priv fn c3d_axis_span(a: f64, b: f64, c: f64, limit: i32) -> (i32, i32) {
+    let lo = std.num.clamp<i32>(std.f64.floor(std.f64.min(a, std.f64.min(b, c))).to_i32(), 0i32, limit)
+    let hi = std.num.clamp<i32>(std.f64.ceil(std.f64.max(a, std.f64.max(b, c))).to_i32(), 0i32, limit)
+    (lo, hi)
+}
+
+@inline
+priv fn c3d_clamp_u8(v: f64) -> u8 {
+    if !(v > 0.0) { 0u8 } else if v >= 255.0 { 255u8 } else { (v + 0.5).to_u8() }
+}
+
+@inline
+priv fn c3d_to_fx16(v: f64) -> i32 {
+    if !(v > 0.05) {
+        36044i32
+    } else if v >= 254.95 {
+        16741171i32
+    } else {
+        (v * 65536.0 + 32768.0).to_i32()
+    }
+}
+
+@inline
+priv fn c3d_slope_fx16(d: f64) -> i32 {
+    let c = std.num.clamp<f64>(d, -255.0, 255.0)
+    if c >= 0.0 { (c * 65536.0 + 0.5).to_i32() } else { (c * 65536.0 - 0.5).to_i32() }
+}
+
+@inline
+priv fn c3d_clip_edge(w: f64, dx: f64, lo: f64, hi: f64) -> (f64, f64, bool) {
+    if dx > 1.0e-18 {
+        let t = -w / dx
+        (if t > lo { t } else { lo }, hi, true)
+    } else if dx < -1.0e-18 {
+        let t = -w / dx
+        (lo, if t < hi { t } else { hi }, true)
+    } else {
+        (lo, hi, w >= 0.0)
+    }
+}
+
+@inline
+priv fn c3d_make_tri_setup(
+    s0: C3dProj, s1: C3dProj, s2: C3dProj, inv: f64, x0: i32, x1: i32,
+    c0: (f64, f64, f64), c1: (f64, f64, f64), c2: (f64, f64, f64),
+) -> C3dTriSetup {
+    let dx0 = (s2.y - s1.y) * inv
+    let dx1 = (s0.y - s2.y) * inv
+    let dx2 = (s1.y - s0.y) * inv
+    C3dTriSetup {
+        dx0, dx1, dx2,
+        dy0: (s1.x - s2.x) * inv,
+        dy1: (s2.x - s0.x) * inv,
+        dy2: (s0.x - s1.x) * inv,
+        dz_dx: (dx0 * s0.z + dx1 * s1.z + dx2 * s2.z).to_f32(),
+        dr_fx: c3d_slope_fx16(dx0 * c0.0 + dx1 * c1.0 + dx2 * c2.0),
+        dg_fx: c3d_slope_fx16(dx0 * c0.1 + dx1 * c1.1 + dx2 * c2.1),
+        db_fx: c3d_slope_fx16(dx0 * c0.2 + dx1 * c1.2 + dx2 * c2.2),
+        s0z: s0.z, s1z: s1.z, s2z: s2.z,
+        c0r: c0.0, c0g: c0.1, c0b: c0.2,
+        c1r: c1.0, c1g: c1.1, c1b: c1.2,
+        c2r: c2.0, c2g: c2.1, c2b: c2.2,
+        span_max: (x1 - x0).to_f64(),
+    }
+}
+
+@inline
+priv fn c3d_compute_span(ts: C3dTriSetup, w0_r: f64, w1_r: f64, w2_r: f64, z_bias: f32) -> C3dSpanStep {
+    let (lo0, hi0, ok0) = c3d_clip_edge(w0_r, ts.dx0, 0.0, ts.span_max)
+    let (lo1, hi1, ok1) = c3d_clip_edge(w1_r, ts.dx1, lo0, hi0)
+    let (lo2, hi2, ok2) = c3d_clip_edge(w2_r, ts.dx2, lo1, hi1)
+    if !(ok0 && ok1 && ok2 && lo2 <= hi2) {
+        return C3dSpanStep { ok: false, t_lo: 0i32, t_hi: -1i32, z: 0.0f32, r_fx: 0i32, g_fx: 0i32, b_fx: 0i32 }
+    }
+    let t_lo = std.f64.ceil(lo2).to_i32()
+    let t_hi = std.f64.floor(hi2).to_i32()
+    if t_lo > t_hi {
+        return C3dSpanStep { ok: false, t_lo, t_hi, z: 0.0f32, r_fx: 0i32, g_fx: 0i32, b_fx: 0i32 }
+    }
+    let dt = t_lo.to_f64()
+    let b0 = w0_r + dt * ts.dx0
+    let b1 = w1_r + dt * ts.dx1
+    let b2 = w2_r + dt * ts.dx2
+    C3dSpanStep {
+        ok: true, t_lo, t_hi,
+        z: (b0 * ts.s0z + b1 * ts.s1z + b2 * ts.s2z).to_f32() + z_bias,
+        r_fx: c3d_to_fx16(b0 * ts.c0r + b1 * ts.c1r + b2 * ts.c2r),
+        g_fx: c3d_to_fx16(b0 * ts.c0g + b1 * ts.c1g + b2 * ts.c2g),
+        b_fx: c3d_to_fx16(b0 * ts.c0b + b1 * ts.c1b + b2 * ts.c2b),
+    }
+}
+
+/// Branchless 4-pixel unrolled RGB24 span writer for non-overlapping floor/pool passes (zero Z reads).
+@inline
+priv fn c3d_write_span_rgb24_uncond(mut rgb: Vec<u8>, mut zbuf: Vec<f32>, pidx_start: u64, pidx_end: u64, sp: C3dSpanStep, ts: C3dTriSetup) {
+    if pidx_end >= zbuf.len() || pidx_end * 3u64 + 2u64 >= rgb.len() { return }
+    let pidx = pidx_start
+    let off = pidx * 3u64
+    let z = sp.z
+    let dz_dx = ts.dz_dx
+    let r_fx = sp.r_fx; let g_fx = sp.g_fx; let b_fx = sp.b_fx
+    let dr_fx = ts.dr_fx; let dg_fx = ts.dg_fx; let db_fx = ts.db_fx
+    while pidx + 3u64 <= pidx_end {
+        zbuf[pidx] = z; z += dz_dx
+        zbuf[pidx + 1u64] = z; z += dz_dx
+        zbuf[pidx + 2u64] = z; z += dz_dx
+        zbuf[pidx + 3u64] = z; z += dz_dx
+        rgb[off] = (r_fx >> 16i32).to_u8(); rgb[off + 1u64] = (g_fx >> 16i32).to_u8(); rgb[off + 2u64] = (b_fx >> 16i32).to_u8()
+        r_fx += dr_fx; g_fx += dg_fx; b_fx += db_fx
+        rgb[off + 3u64] = (r_fx >> 16i32).to_u8(); rgb[off + 4u64] = (g_fx >> 16i32).to_u8(); rgb[off + 5u64] = (b_fx >> 16i32).to_u8()
+        r_fx += dr_fx; g_fx += dg_fx; b_fx += db_fx
+        rgb[off + 6u64] = (r_fx >> 16i32).to_u8(); rgb[off + 7u64] = (g_fx >> 16i32).to_u8(); rgb[off + 8u64] = (b_fx >> 16i32).to_u8()
+        r_fx += dr_fx; g_fx += dg_fx; b_fx += db_fx
+        rgb[off + 9u64] = (r_fx >> 16i32).to_u8(); rgb[off + 10u64] = (g_fx >> 16i32).to_u8(); rgb[off + 11u64] = (b_fx >> 16i32).to_u8()
+        r_fx += dr_fx; g_fx += dg_fx; b_fx += db_fx
+        pidx += 4u64; off += 12u64
+    }
+    while pidx <= pidx_end {
+        zbuf[pidx] = z
+        rgb[off] = (r_fx >> 16i32).to_u8(); rgb[off + 1u64] = (g_fx >> 16i32).to_u8(); rgb[off + 2u64] = (b_fx >> 16i32).to_u8()
+        z += dz_dx; r_fx += dr_fx; g_fx += dg_fx; b_fx += db_fx
+        pidx += 1u64; off += 3u64
+    }
+}
+
+/// Z-tested 4-pixel unrolled RGB24 span writer (zero helper calls, zero clamps, zero f2i per pixel).
+@inline
+priv fn c3d_write_span_rgb24_ztest(mut rgb: Vec<u8>, mut zbuf: Vec<f32>, pidx_start: u64, pidx_end: u64, sp: C3dSpanStep, ts: C3dTriSetup) {
+    if pidx_end >= zbuf.len() || pidx_end * 3u64 + 2u64 >= rgb.len() { return }
+    let pidx = pidx_start
+    let off = pidx * 3u64
+    let (z, dz_dx) = (sp.z, ts.dz_dx)
+    let (r_fx, g_fx, b_fx) = (sp.r_fx, sp.g_fx, sp.b_fx)
+    let (dr_fx, dg_fx, db_fx) = (ts.dr_fx, ts.dg_fx, ts.db_fx)
+    while pidx + 3u64 <= pidx_end {
+        if z < zbuf[pidx] {
+            zbuf[pidx] = z; rgb[off] = (r_fx >> 16i32).to_u8(); rgb[off + 1u64] = (g_fx >> 16i32).to_u8(); rgb[off + 2u64] = (b_fx >> 16i32).to_u8()
+        }
+        z += dz_dx; r_fx += dr_fx; g_fx += dg_fx; b_fx += db_fx
+        if z < zbuf[pidx + 1u64] {
+            zbuf[pidx + 1u64] = z; rgb[off + 3u64] = (r_fx >> 16i32).to_u8(); rgb[off + 4u64] = (g_fx >> 16i32).to_u8(); rgb[off + 5u64] = (b_fx >> 16i32).to_u8()
+        }
+        z += dz_dx; r_fx += dr_fx; g_fx += dg_fx; b_fx += db_fx
+        if z < zbuf[pidx + 2u64] {
+            zbuf[pidx + 2u64] = z; rgb[off + 6u64] = (r_fx >> 16i32).to_u8(); rgb[off + 7u64] = (g_fx >> 16i32).to_u8(); rgb[off + 8u64] = (b_fx >> 16i32).to_u8()
+        }
+        z += dz_dx; r_fx += dr_fx; g_fx += dg_fx; b_fx += db_fx
+        if z < zbuf[pidx + 3u64] {
+            zbuf[pidx + 3u64] = z; rgb[off + 9u64] = (r_fx >> 16i32).to_u8(); rgb[off + 10u64] = (g_fx >> 16i32).to_u8(); rgb[off + 11u64] = (b_fx >> 16i32).to_u8()
+        }
+        z += dz_dx; r_fx += dr_fx; g_fx += dg_fx; b_fx += db_fx
+        pidx += 4u64; off += 12u64
+    }
+    while pidx <= pidx_end {
+        if z < zbuf[pidx] {
+            zbuf[pidx] = z; rgb[off] = (r_fx >> 16i32).to_u8(); rgb[off + 1u64] = (g_fx >> 16i32).to_u8(); rgb[off + 2u64] = (b_fx >> 16i32).to_u8()
+        }
+        z += dz_dx; r_fx += dr_fx; g_fx += dg_fx; b_fx += db_fx
+        pidx += 1u64; off += 3u64
+    }
+}
+
+@inline
+priv fn c3d_write_span_rgba(
+    mut rgba: Vec<u8>, mut zbuf: Vec<f32>,
+    pidx_start: u64, pidx_end: u64,
+    z_in: f32, dz_dx: f32,
+    r_in: i32, g_in: i32, b_in: i32,
+    dr_fx: i32, dg_fx: i32, db_fx: i32,
+) {
+    if pidx_end >= zbuf.len() || pidx_end * 4u64 + 2u64 >= rgba.len() { return }
+    let pidx = pidx_start
+    let off = pidx * 4u64
+    let z = z_in
+    let r_fx = r_in; let g_fx = g_in; let b_fx = b_in
+    while pidx <= pidx_end {
+        if z < zbuf[pidx] {
+            zbuf[pidx] = z
+            rgba[off] = (r_fx >> 16i32).to_u8(); rgba[off + 1u64] = (g_fx >> 16i32).to_u8(); rgba[off + 2u64] = (b_fx >> 16i32).to_u8()
+        }
+        z += dz_dx; r_fx += dr_fx; g_fx += dg_fx; b_fx += db_fx
+        pidx += 1u64; off += 4u64
+    }
+}
+
+@inline
+priv fn c3d_update_row_coverage(
+    mut dirty_min: Vec<i32>, mut dirty_max: Vec<i32>,
+    mut solid_min: Vec<i32>, mut solid_max: Vec<i32>,
+    py_u: u64, xl: i32, xr: i32, track_solid: bool,
+) {
+    if xl < dirty_min[py_u] { dirty_min[py_u] = xl }
+    if xr > dirty_max[py_u] { dirty_max[py_u] = xr }
+    if track_solid {
+        let smn = solid_min[py_u]
+        let smx = solid_max[py_u]
+        if smn > smx {
+            solid_min[py_u] = xl
+            solid_max[py_u] = xr
+        } else if xl <= smx + 1i32 && xr >= smn - 1i32 {
+            if xl < smn { solid_min[py_u] = xl }
+            if xr > smx { solid_max[py_u] = xr }
+        }
+    }
+}
+
+priv fn c3d_rasterize_smooth(
+    mut dst: Vec<u8>, mut zbuf: Vec<f32>,
+    mut dirty_min: Vec<i32>, mut dirty_max: Vec<i32>,
+    mut solid_min: Vec<i32>, mut solid_max: Vec<i32>,
+    fw: u64, fmt: C3dPixelFmt, mode: C3dTriMode, z_bias: f32, track_solid: bool,
+    s0: C3dProj, s1: C3dProj, s2: C3dProj, inv: f64,
+    x0: i32, x1: i32, y0: i32, y1: i32,
+    c0: (f64, f64, f64), c1: (f64, f64, f64), c2: (f64, f64, f64),
+) {
+    let ts = c3d_make_tri_setup(s0, s1, s2, inv, x0, x1, c0, c1, c2)
+    let sx = x0.to_f64() + 0.5
+    let sy = y0.to_f64() + 0.5
+    let w0_r = c3d_edge(s1.x, s1.y, s2.x, s2.y, sx, sy) * inv
+    let w1_r = c3d_edge(s2.x, s2.y, s0.x, s0.y, sx, sy) * inv
+    let w2_r = c3d_edge(s0.x, s0.y, s1.x, s1.y, sx, sy) * inv
+    let py = y0
+    while py <= y1 {
+        let sp = c3d_compute_span(ts, w0_r, w1_r, w2_r, z_bias)
+        if sp.ok {
+            let py_u = py.to_u64()
+            let xl = x0 + sp.t_lo
+            let xr = x0 + sp.t_hi
+            c3d_update_row_coverage(mut dirty_min, mut dirty_max, mut solid_min, mut solid_max, py_u, xl, xr, track_solid)
+            let row_base = py_u * fw
+            if fmt == C3dPixelFmt.Rgb24 {
+                if mode == C3dTriMode.BackCullNoZTest {
+                    c3d_write_span_rgb24_uncond(
+                        mut dst, mut zbuf, row_base + xl.to_u64(), row_base + xr.to_u64(),
+                        sp, ts,
+                    )
+                } else {
+                    c3d_write_span_rgb24_ztest(
+                        mut dst, mut zbuf, row_base + xl.to_u64(), row_base + xr.to_u64(),
+                        sp, ts,
+                    )
+                }
+            } else {
+                c3d_write_span_rgba(
+                    mut dst, mut zbuf, row_base + xl.to_u64(), row_base + xr.to_u64(),
+                    sp.z, ts.dz_dx, sp.r_fx, sp.g_fx, sp.b_fx, ts.dr_fx, ts.dg_fx, ts.db_fx,
+                )
+            }
+        }
+        w0_r += ts.dy0; w1_r += ts.dy1; w2_r += ts.dy2
+        py += 1i32
+    }
+}
+
+@inline
+priv fn c3d_tri_visible_area(area: f64, mode: C3dTriMode) -> bool {
+    match mode {
+        C3dTriMode.DoubleSided => area.abs() >= 1.0e-5
+        C3dTriMode.BackCullZTest | C3dTriMode.BackCullNoZTest => area >= 1.0e-5
+    }
+}
+
+priv fn c3d_render_mesh_projected(
+    mut dst: Vec<u8>, mut zbuf: Vec<f32>,
+    mut dirty_min: Vec<i32>, mut dirty_max: Vec<i32>,
+    mut solid_min: Vec<i32>, mut solid_max: Vec<i32>,
+    w: u32, h: u32, fmt: C3dPixelFmt, z_bias: f32, track_solid: bool,
+    mut m: C3dMeshScratch, eye: Vec3, rig: C3dStudioRig,
+) {
+    let lim_x = w.to_i32() - 1i32
+    let lim_y = h.to_i32() - 1i32
+    let fw = w.to_u64()
+    let tn = m.ti0.len()
+    let i: u64 = 0u64
+    while i < tn {
+        let i0 = m.ti0[i].to_u64()
+        let i1 = m.ti1[i].to_u64()
+        let i2 = m.ti2[i].to_u64()
+        let s0 = m.proj[i0]
+        let s1 = m.proj[i1]
+        let s2 = m.proj[i2]
+        if s0.ok && s1.ok && s2.ok {
+            let mode = m.tmode[i]
+            let area = c3d_edge(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y)
+            if c3d_tri_visible_area(area, mode) {
+                let (x0, x1) = c3d_axis_span(s0.x, s1.x, s2.x, lim_x)
+                let (y0, y1) = c3d_axis_span(s0.y, s1.y, s2.y, lim_y)
+                if x0 <= x1 && y0 <= y1 {
+                    let c0 = c3d_ensure_shaded(mut m, i0, eye, rig)
+                    let c1 = c3d_ensure_shaded(mut m, i1, eye, rig)
+                    let c2 = c3d_ensure_shaded(mut m, i2, eye, rig)
+                    c3d_rasterize_smooth(
+                        mut dst, mut zbuf, mut dirty_min, mut dirty_max,
+                        mut solid_min, mut solid_max, fw, fmt, mode, z_bias, track_solid,
+                        s0, s1, s2, 1.0 / area, x0, x1, y0, y1, c0, c1, c2,
+                    )
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+@inline
+priv fn c3d_restore_span_rgb24(
+    mut rgb: Vec<u8>, backdrop: [u8], zbuf: [f32],
+    row_base: u64, x_lo: i32, x_hi: i32, z_thresh: f32,
+) {
+    if x_lo > x_hi { return }
+    let pidx = row_base + x_lo.to_u64()
+    let pidx_end = row_base + x_hi.to_u64()
+    if pidx_end >= zbuf.len || pidx_end * 3u64 + 2u64 >= rgb.len() || pidx_end * 3u64 + 2u64 >= backdrop.len { return }
+    let off = pidx * 3u64
+    while pidx <= pidx_end {
+        if zbuf[pidx] >= z_thresh {
+            rgb[off] = backdrop[off]; rgb[off + 1u64] = backdrop[off + 1u64]; rgb[off + 2u64] = backdrop[off + 2u64]
+        }
+        pidx += 1u64; off += 3u64
+    }
+}
+
+/// Restores ONLY silhouette/uncovered pixels from `prev_dirty \ solid_coverage` using the
+/// epoch Z-threshold, skipping fully covered floor rows in O(1).
+priv fn c3d_restore_uncovered_rgb24(
+    mut rgb: Vec<u8>, backdrop: [u8], zbuf: [f32],
+    prev_min: [i32], prev_max: [i32],
+    solid_min: [i32], solid_max: [i32],
+    w: u32, h: u32, z_thresh: f32,
+) {
+    let fw = w.to_u64()
+    let hu = h.to_u64()
+    let py: u64 = 0u64
+    while py < hu {
+        let px0 = prev_min[py]
+        let px1 = prev_max[py]
+        if px0 <= px1 {
+            let smn = solid_min[py]
+            let smx = solid_max[py]
+            if !(smn <= px0 && smx >= px1) {
+                let row_base = py * fw
+                if smn > smx {
+                    c3d_restore_span_rgb24(mut rgb, backdrop, zbuf, row_base, px0, px1, z_thresh)
+                } else {
+                    if px0 < smn {
+                        c3d_restore_span_rgb24(mut rgb, backdrop, zbuf, row_base, px0, std.num.min<i32>(px1, smn - 1i32), z_thresh)
+                    }
+                    if px1 > smx {
+                        c3d_restore_span_rgb24(mut rgb, backdrop, zbuf, row_base, std.num.max<i32>(px0, smx + 1i32), px1, z_thresh)
+                    }
+                }
+            }
+        }
+        py += 1u64
+    }
+}
+
+priv fn c3d_reset_dirty_rgba(
+    mut rgba: Vec<u8>, backdrop: [u8], mut zbuf: Vec<f32>,
+    mut dirty_min: Vec<i32>, mut dirty_max: Vec<i32>, w: u32, h: u32,
+) {
+    let fw = w.to_u64()
+    let wi = w.to_i32()
+    let hu = h.to_u64()
+    let py: u64 = 0u64
+    while py < hu {
+        let x0 = dirty_min[py]
+        let x1 = dirty_max[py]
+        if x0 <= x1 {
+            dirty_min[py] = wi
+            dirty_max[py] = -1i32
+            let pidx = py * fw + x0.to_u64()
+            let pidx_end = py * fw + x1.to_u64()
+            let off = pidx * 4u64
+            while pidx <= pidx_end {
+                zbuf[pidx] = 1.0e30f32
+                rgba[off] = backdrop[off]; rgba[off + 1u64] = backdrop[off + 1u64]; rgba[off + 2u64] = backdrop[off + 2u64]
+                pidx += 1u64; off += 4u64
+            }
+        }
+        py += 1u64
+    }
+}
+
+/// Reusable multi-frame Cinema 3D RGB24 session: renders directly into a 3-byte-per-pixel
+/// RGB24 buffer using precomputed trig tables, reusable indexed mesh scratch, an epoch-offset
+/// Z-buffer (zero per-frame Z clears), branchless floor/pool rasterization, and solid-coverage
+/// silhouette backdrop restore (zero per-frame heap allocations, zero RGBA->RGB24 packing).
+pub struct C3dRgb24Session {
+    norm_tmpl: str
+    accent_lin: Rgb
+    bg_lin: Rgb
+    base_lin: Rgb
+    exp_gain: f64
+    rig: C3dStudioRig
+    trig: C3dTrigTables
+    mesh: C3dMeshScratch
+    backdrop_rgb24: Vec<u8>
+    pub width: u32
+    pub height: u32
+    pub rgb24: Vec<u8>
+    zbuf: Vec<f32>
+    dirty_min_x: Vec<i32>
+    dirty_max_x: Vec<i32>
+    prev_min_x: Vec<i32>
+    prev_max_x: Vec<i32>
+    solid_min_x: Vec<i32>
+    solid_max_x: Vec<i32>
+    epoch: i32
+}
+
+pub fn c3d_rgb24_session_new(spec: FilmSpec, p: ResolvedFilmParams) -> C3dRgb24Session {
+    let accent_lin = c3d_hex_to_linear(p.accent_hex)
+    let bg_lin = c3d_hex_to_linear(p.bg_hex)
+    let base_lin = c3d_hex_to_linear(p.base_hex)
+    let exp_gain = agx_exposure_gain(p.exposure)
+    let rig = c3d_make_rig(accent_lin, p.grade, exp_gain)
+    let backdrop = c3d_studio_backdrop_bytes(spec.width, spec.height, bg_lin, accent_lin, p.grade, p.exposure, C3dPixelFmt.Rgb24)
+    let rgb24 = c3d_clone_bytes(backdrop.view_of())
+    let zbuf = c3d_new_zbuf(spec.width, spec.height)
+    let (dirty_min_x, dirty_max_x) = c3d_new_dirty_bounds(spec.width, spec.height)
+    let (prev_min_x, prev_max_x) = c3d_new_dirty_bounds(spec.width, spec.height)
+    let (solid_min_x, solid_max_x) = c3d_new_dirty_bounds(spec.width, spec.height)
+    C3dRgb24Session {
+        norm_tmpl: hollyblood.core.ascii_lower_trim(spec.template),
+        accent_lin, bg_lin, base_lin, exp_gain, rig,
+        trig: c3d_trig_tables_new(),
+        mesh: c3d_mesh_new(),
+        backdrop_rgb24: move backdrop,
+        width: spec.width, height: spec.height,
+        rgb24: move rgb24,
+        zbuf: move zbuf,
+        dirty_min_x: move dirty_min_x,
+        dirty_max_x: move dirty_max_x,
+        prev_min_x: move prev_min_x,
+        prev_max_x: move prev_max_x,
+        solid_min_x: move solid_min_x,
+        solid_max_x: move solid_max_x,
+        epoch: 0i32,
+    }
+}
+
+pub fn c3d_rgb24_session_render_frame(
+    mut sess: C3dRgb24Session, p: ResolvedFilmParams, frame_idx: u64, total_frames: u64, reset_bg: bool,
+) {
+    let denom = if total_frames <= 1u64 { 1.0f32 } else { (total_frames - 1u64).to_f32() }
+    let t01 = clamp01(frame_idx.to_f32() / denom)
+    let cam = c3d_frame_cam(t01, p.camera_orbit_deg)
+    c3d_build_scene_mesh(mut sess.mesh, sess.trig, sess.norm_tmpl, t01, p, sess.accent_lin, sess.bg_lin, sess.base_lin)
+    let cb = c3d_cam_basis(cam, sess.width, sess.height)
+    let max_z = c3d_project_mesh_verts(mut sess.mesh, cb)
+
+    let z_bias = 0.0f32
+    let z_thresh = 1.0e29f32
+    if reset_bg {
+        c3d_rotate_dirty_bounds(
+            mut sess.dirty_min_x, mut sess.dirty_max_x,
+            mut sess.prev_min_x, mut sess.prev_max_x,
+            mut sess.solid_min_x, mut sess.solid_max_x,
+            sess.width, sess.height,
+        )
+        let next_epoch = sess.epoch + 1i32
+        if next_epoch >= 64i32 || max_z >= 29.0 {
+            c3d_clear_zbuf_all(mut sess.zbuf)
+            sess.epoch = 0i32
+        } else {
+            sess.epoch = next_epoch
+            z_bias = -(next_epoch.to_f32() * 32.0f32)
+            z_thresh = z_bias + 30.0f32
+        }
+    }
+
+    c3d_render_mesh_projected(
+        mut sess.rgb24, mut sess.zbuf, mut sess.dirty_min_x, mut sess.dirty_max_x,
+        mut sess.solid_min_x, mut sess.solid_max_x,
+        sess.width, sess.height, C3dPixelFmt.Rgb24, z_bias, reset_bg, mut sess.mesh, cam.eye, sess.rig,
+    )
+    if reset_bg {
+        c3d_restore_uncovered_rgb24(
+            mut sess.rgb24, sess.backdrop_rgb24.view_of(), sess.zbuf.view_of(),
+            sess.prev_min_x.view_of(), sess.prev_max_x.view_of(),
+            sess.solid_min_x.view_of(), sess.solid_max_x.view_of(),
+            sess.width, sess.height, z_thresh,
+        )
+    }
+    c3d_draw_cinema_accents_rgb24(
+        mut sess.rgb24, mut sess.dirty_min_x, mut sess.dirty_max_x,
+        sess.width, sess.height, t01, sess.accent_lin, p.grade, sess.exp_gain,
+    )
+}
+
+/// Reusable multi-frame Cinema 3D RGBA scratch state: caches the static cyclorama backdrop,
+/// framebuffer, Z-buffer, trig tables, and indexed mesh scratch across frames.
+pub struct C3dRenderSession {
+    norm_tmpl: str
+    accent_lin: Rgb
+    bg_lin: Rgb
+    base_lin: Rgb
+    exp_gain: f64
+    rig: C3dStudioRig
+    trig: C3dTrigTables
+    mesh: C3dMeshScratch
+    backdrop_rgba: Vec<u8>
+    pub fb: FrameBuffer
+    zbuf: Vec<f32>
+    dirty_min_x: Vec<i32>
+    dirty_max_x: Vec<i32>
+    solid_min_x: Vec<i32>
+    solid_max_x: Vec<i32>
+}
+
+pub fn c3d_session_new(spec: FilmSpec, p: ResolvedFilmParams) -> C3dRenderSession {
+    let accent_lin = c3d_hex_to_linear(p.accent_hex)
+    let bg_lin = c3d_hex_to_linear(p.bg_hex)
+    let base_lin = c3d_hex_to_linear(p.base_hex)
+    let exp_gain = agx_exposure_gain(p.exposure)
+    let rig = c3d_make_rig(accent_lin, p.grade, exp_gain)
+    let backdrop = c3d_studio_backdrop_bytes(spec.width, spec.height, bg_lin, accent_lin, p.grade, p.exposure, C3dPixelFmt.Rgba32)
+    let fb_rgba = c3d_clone_bytes(backdrop.view_of())
+    let zbuf = c3d_new_zbuf(spec.width, spec.height)
+    let (dirty_min_x, dirty_max_x) = c3d_new_dirty_bounds(spec.width, spec.height)
+    C3dRenderSession {
+        norm_tmpl: hollyblood.core.ascii_lower_trim(spec.template),
+        accent_lin, bg_lin, base_lin, exp_gain, rig,
+        trig: c3d_trig_tables_new(),
+        mesh: c3d_mesh_new(),
+        backdrop_rgba: move backdrop,
+        fb: FrameBuffer { width: spec.width, height: spec.height, rgba: move fb_rgba },
+        zbuf: move zbuf,
+        dirty_min_x: move dirty_min_x,
+        dirty_max_x: move dirty_max_x,
+        solid_min_x: [],
+        solid_max_x: [],
+    }
+}
+
+pub fn c3d_session_render_frame(mut sess: C3dRenderSession, p: ResolvedFilmParams, frame_idx: u64, total_frames: u64, reset_bg: bool) {
+    if reset_bg {
+        c3d_reset_dirty_rgba(
+            mut sess.fb.rgba, sess.backdrop_rgba.view_of(), mut sess.zbuf,
+            mut sess.dirty_min_x, mut sess.dirty_max_x, sess.fb.width, sess.fb.height,
+        )
+    }
+    let denom = if total_frames <= 1u64 { 1.0f32 } else { (total_frames - 1u64).to_f32() }
+    let t01 = clamp01(frame_idx.to_f32() / denom)
+    let cam = c3d_frame_cam(t01, p.camera_orbit_deg)
+    c3d_build_scene_mesh(mut sess.mesh, sess.trig, sess.norm_tmpl, t01, p, sess.accent_lin, sess.bg_lin, sess.base_lin)
+    let cb = c3d_cam_basis(cam, sess.fb.width, sess.fb.height)
+    let _ = c3d_project_mesh_verts(mut sess.mesh, cb)
+    c3d_render_mesh_projected(
+        mut sess.fb.rgba, mut sess.zbuf, mut sess.dirty_min_x, mut sess.dirty_max_x,
+        mut sess.solid_min_x, mut sess.solid_max_x,
+        sess.fb.width, sess.fb.height, C3dPixelFmt.Rgba32, 0.0f32, false, mut sess.mesh, cam.eye, sess.rig,
+    )
+    c3d_draw_cinema_accents(mut sess.fb, mut sess.dirty_min_x, mut sess.dirty_max_x, t01, sess.accent_lin, p.grade, sess.exp_gain)
+}
+
+/// Renders a single Cinema 3D frame for a validated `FilmSpec` and `ResolvedFilmParams`.
+pub fn render_cinema3d_frame_resolved(
+    spec: FilmSpec, p: ResolvedFilmParams, frame_idx: u64, total_frames: u64,
+) -> FrameBuffer {
+    let denom = if total_frames <= 1u64 { 1.0f32 } else { (total_frames - 1u64).to_f32() }
+    let t01 = clamp01(frame_idx.to_f32() / denom)
+    let accent_lin = c3d_hex_to_linear(p.accent_hex)
+    let bg_lin = c3d_hex_to_linear(p.bg_hex)
+    let base_lin = c3d_hex_to_linear(p.base_hex)
+    let exp_gain = agx_exposure_gain(p.exposure)
+    let rgba = c3d_studio_backdrop_bytes(spec.width, spec.height, bg_lin, accent_lin, p.grade, p.exposure, C3dPixelFmt.Rgba32)
+    let fb = FrameBuffer { width: spec.width, height: spec.height, rgba: move rgba }
+    let zbuf = c3d_new_zbuf(spec.width, spec.height)
+    let (dirty_min_x, dirty_max_x) = c3d_new_dirty_bounds(spec.width, spec.height)
+    let solid_min_x: Vec<i32> = []
+    let solid_max_x: Vec<i32> = []
+    let cam = c3d_frame_cam(t01, p.camera_orbit_deg)
+    let rig = c3d_make_rig(accent_lin, p.grade, exp_gain)
+    let trig = c3d_trig_tables_new()
+    let mesh = c3d_mesh_new()
+    c3d_build_scene_mesh(mut mesh, trig, hollyblood.core.ascii_lower_trim(spec.template), t01, p, accent_lin, bg_lin, base_lin)
+    let cb = c3d_cam_basis(cam, fb.width, fb.height)
+    let _ = c3d_project_mesh_verts(mut mesh, cb)
+    c3d_render_mesh_projected(
+        mut fb.rgba, mut zbuf, mut dirty_min_x, mut dirty_max_x,
+        mut solid_min_x, mut solid_max_x,
+        fb.width, fb.height, C3dPixelFmt.Rgba32, 0.0f32, false, mut mesh, cam.eye, rig,
+    )
+    c3d_draw_cinema_accents(mut fb, mut dirty_min_x, mut dirty_max_x, t01, accent_lin, p.grade, exp_gain)
+    fb
+}

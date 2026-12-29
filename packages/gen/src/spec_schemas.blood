@@ -1,0 +1,54 @@
+/// Hand-written JSON Schema (draft 2020-12) for the `storyboard` spec kind consumed by
+/// `storyboard --spec`, plus a decode-and-plan check that renders and fetches nothing.
+/// Parity tests in `spec_schema_tests.blood` prove schema and decoder agree.
+namespace hollyblood.gen
+
+priv const STORYBOARD_SPEC_SCHEMA_DEF: str = r##""StoryboardSpec": {"type": "object", "required": ["shots"], "properties": {
+      "references": {"$ref": "#/$defs/ReferenceSheet"},
+      "shots": {"type": "array", "items": {"$ref": "#/$defs/StoryboardShotSpec"}},
+      "dialogue_path": {"type": "string"},
+      "quality": {"type": "string"},
+      "draft_provider": {"type": "string"},
+      "final_provider": {"type": "string"},
+      "aspect_ratio": {"type": "string"}
+    }}"##
+
+priv const STORYBOARD_SHOT_SCHEMA_DEF: str = r##""StoryboardShotSpec": {"type": "object", "required": ["kind", "duration_ms"], "properties": {
+      "kind": {"type": "string"},
+      "duration_ms": {"$ref": "#/$defs/u64"},
+      "prompt": {"type": "string"},
+      "media": {"type": "string"},
+      "template": {"type": "string"},
+      "camera": {"$ref": "#/$defs/CameraMotionSpec"},
+      "keyframes": {"$ref": "#/$defs/StartEndKeyframes"}
+    }}"##
+
+priv const REFERENCE_SHEET_SCHEMA_DEF: str = r##""ReferenceSheet": {"type": "object", "properties": {
+      "character": {"type": "string"},
+      "product": {"type": "string"},
+      "style": {"type": "string"},
+      "seed": {"$ref": "#/$defs/i64"}
+    }}"##
+
+priv const CAMERA_MOTION_SCHEMA_DEF: str = r##""CameraMotionSpec": {"type": "object", "properties": {
+      "kind": {"type": "string"},
+      "amount": {"type": "number"}
+    }}"##
+
+priv const KEYFRAMES_SCHEMA_DEF: str = r##""StartEndKeyframes": {"type": "object", "properties": {
+      "start": {"type": "string"},
+      "end": {"type": "string"}
+    }}"##
+
+/// JSON Schema for a `StoryboardSpec` (`storyboard --spec`).
+pub fn storyboard_json_schema() -> str {
+    let defs = [STORYBOARD_SPEC_SCHEMA_DEF, STORYBOARD_SHOT_SCHEMA_DEF, REFERENCE_SHEET_SCHEMA_DEF, CAMERA_MOTION_SCHEMA_DEF, KEYFRAMES_SCHEMA_DEF]
+    hollyblood.core.spec_schema_doc("storyboard", "storyboard (storyboard --spec)", "StoryboardSpec", defs)
+}
+
+/// Decodes and plans a storyboard as `storyboard --spec --dry-run` does, without rendering.
+pub fn check_storyboard_spec(raw: str) -> Result<bool, str> {
+    let spec = hollyblood.core.decode_spec<StoryboardSpec>(raw)?
+    let _ = plan_storyboard(spec)?
+    .Ok(true)
+}

@@ -1,0 +1,356 @@
+/// Dedicated `ten-rounds` security, injection, DoS, explicit-state, and edge-case attack tests
+/// covering `typography`, `plates`, `composition`, `film_types`, `film_qa`, `beat_audio`,
+/// `captions`, `ad_kit`, `hybrid`, and CLI dispatchers.
+namespace hollyblood.cli
+
+priv fn make_repeated_a(n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte('a')
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_ctrl_string(prefix: str, ctrl: u8, suffix: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(prefix.len() + 1u64 + suffix.len())
+    b.push_str(prefix)
+    b.push_byte(ctrl)
+    b.push_str(suffix)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+test "hardening_guard_1: SVG/XML/HTML injection, control bytes, non-finite floats, and plate bounds" {
+    let nan32 = 0.0f32 / 0.0f32
+    let inf32 = 1.0f32 / 0.0f32
+    let ctrl_payload = make_ctrl_string("</text><script>alert(1)</script>]]>", 1u8, "tail")
+
+    let hostile_style = hollyblood.motion.TextStyle {
+        role: .CondensedDisplay,
+        font_size_px: nan32,
+        letter_spacing_px: inf32,
+        fill_hex: "\" onload=\"alert(1)",
+        opacity: nan32,
+        stroke_hex: "#000\" onmouseover=\"x",
+        stroke_width_px: inf32,
+        shadow_dx: nan32,
+        shadow_dy: inf32,
+        shadow_blur: 999999.0f32,
+        shadow_hex: "javascript:alert(1)",
+        shadow_opacity: 0.8f32,
+    }
+    let item = hollyblood.motion.PositionedText {
+        text: ctrl_payload.clone(),
+        x: nan32,
+        y: inf32,
+        style: hostile_style,
+    }
+    let svg = hollyblood.motion.build_typography_svg(
+        640u32,
+        360u32,
+        "\" onload=\"pwn()",
+        false,
+        [item],
+    )
+    assert !svg.contains("<script>")
+    assert !svg.contains("onload=")
+    assert !svg.contains("onmouseover=")
+    assert !svg.contains("javascript:")
+    assert !svg.contains("NaN")
+    assert !svg.contains("inf")
+    assert !svg.contains("999999")
+    assert !hollyblood.motion.has_xml_ctrl_byte(svg)
+    assert svg.contains("&lt;script&gt;")
+
+    // PlateSpec rejects oversized kicker/metric_value/metric_label and XML control bytes
+    let big_kicker = hollyblood.motion.PlateSpec {
+        kicker: make_repeated_a(161u64),
+    }
+    assert hollyblood.motion.validate_plate_spec(big_kicker).is_err()
+
+    let big_metric = hollyblood.motion.PlateSpec {
+        metric_value: make_repeated_a(65u64),
+    }
+    assert hollyblood.motion.validate_plate_spec(big_metric).is_err()
+
+    let ctrl_plate = hollyblood.motion.PlateSpec {
+        metric_label: make_ctrl_string("FPS", 7u8, "OK"),
+    }
+    assert hollyblood.motion.validate_plate_spec(ctrl_plate).is_err()
+
+    // XSS payloads in all plate fields are escaped in both HTML and SVG
+    let xss_plate = hollyblood.motion.PlateSpec {
+        template: "metric_callout",
+        title: "<script>alert(1)</script>",
+        subtitle: "\" onload=\"evil()",
+        badge: "<img src=x>",
+        kicker: "]]><b>x</b>",
+        metric_value: "<svg/onload=1>",
+        metric_label: "' onclick='pwn()",
+        width: 320u32,
+        height: 180u32,
+    }
+    let .Ok(html) = hollyblood.motion.build_bloodui_plate_html(xss_plate.clone()) else { assert false; return }
+    assert !html.contains("<script>")
+    assert !html.contains("<img src=x>")
+    assert !html.contains("<svg/onload=1>")
+    let .Ok(psvg) = hollyblood.motion.build_bloodui_plate_svg(xss_plate) else { assert false; return }
+    assert !psvg.contains("<script>")
+    assert !psvg.contains("<svg/onload=1>")
+    assert !hollyblood.motion.has_xml_ctrl_byte(psvg)
+
+    // Overlay input-clobber & extreme coordinate/time bounds rejected
+    provide { std.sys.Host } {
+        assert hollyblood.motion.composite_plate_over_video("/tmp/a.mp4", "/tmp/p.png", "/tmp/a.mp4", 0i32, 0i32, 0.0, 1.0).is_err()
+        assert hollyblood.motion.composite_plate_over_video("/tmp/a.mp4", "/tmp/p.png", "/tmp/p.png", 0i32, 0i32, 0.0, 1.0).is_err()
+        assert hollyblood.motion.composite_plate_over_video("/tmp/a.mp4", "/tmp/p.png", "/tmp/o.mp4", 999999i32, 0i32, 0.0, 1.0).is_err()
+        assert hollyblood.motion.composite_plate_over_video("/tmp/a.mp4", "/tmp/p.png", "/tmp/o.mp4", 0i32, 0i32, 0.0 / 0.0, 1.0).is_err()
+        assert hollyblood.motion.composite_plate_over_video("/tmp/a.mp4", "/tmp/p.png", "/tmp/o.mp4", 0i32, 0i32, 0.0, 999999.0).is_err()
+
+        let too_many: Vec<hollyblood.motion.PositionedText> = []
+        let k: u64 = 0u64
+        while k <= hollyblood.motion.MAX_TYPOGRAPHY_ITEMS {
+            too_many.push(hollyblood.motion.PositionedText { text: "A" })
+            k += 1u64
+        }
+        assert hollyblood.motion.render_typography_plate_png(320u32, 180u32, "#0B0F1A", true, too_many.view_of(), "/tmp/never.png").is_err()
+    }
+}
+
+test "hardening_guard_2: CompositionSpec & SequenceSpec float, coord, plate_items, and theme guards" {
+    let nan64 = 0.0 / 0.0
+    let inf64 = 1.0 / 0.0
+
+    let bad_stroke = hollyblood.motion.default_editorial_composition("A", "B", "C", 320u32, 180u32, 30u32, 30u64)
+    bad_stroke.sequences[1u64].stroke_width_px = nan64
+    assert hollyblood.motion.validate_composition(bad_stroke).is_err()
+
+    let inf_stroke = hollyblood.motion.default_editorial_composition("A", "B", "C", 320u32, 180u32, 30u32, 30u64)
+    inf_stroke.sequences[1u64].stroke_width_px = inf64
+    assert hollyblood.motion.validate_composition(inf_stroke).is_err()
+
+    let neg_stroke = hollyblood.motion.default_editorial_composition("A", "B", "C", 320u32, 180u32, 30u32, 30u64)
+    neg_stroke.sequences[1u64].stroke_width_px = -3.0
+    assert hollyblood.motion.validate_composition(neg_stroke).is_err()
+
+    let huge_x = hollyblood.motion.default_editorial_composition("A", "B", "C", 320u32, 180u32, 30u32, 30u64)
+    huge_x.sequences[1u64].x_pct = 1.0e308
+    assert hollyblood.motion.validate_composition(huge_x).is_err()
+
+    let bad_theme = hollyblood.motion.default_editorial_composition("A", "B", "C", 320u32, 180u32, 30u32, 30u64)
+    bad_theme.theme_preset = "<script>evil</script>"
+    assert hollyblood.motion.validate_composition(bad_theme).is_err()
+
+    let ctrl_items = hollyblood.motion.default_editorial_composition("A", "B", "C", 320u32, 180u32, 30u32, 30u64)
+    ctrl_items.sequences[0u64].plate_items = [make_ctrl_string("bad", 2u8, "item")]
+    assert hollyblood.motion.validate_composition(ctrl_items).is_err()
+
+    let many_items = hollyblood.motion.default_editorial_composition("A", "B", "C", 320u32, 180u32, 30u32, 30u64)
+    many_items.sequences[0u64].plate_items = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    assert hollyblood.motion.validate_composition(many_items).is_err()
+
+    // Minimum 64x64 default_editorial_composition stays valid (font_size_px clamped >= 6.0)
+    let tiny = hollyblood.motion.default_editorial_composition("HI", "SUB", "OK", 64u32, 64u32, 10u32, 10u64)
+    assert hollyblood.motion.validate_composition(tiny).is_ok()
+}
+
+test "hardening_guard_3: beat_audio filtergraph injection, AudioLayer bounds, and input clobber guard" {
+    let evil_ln = "loudnorm=I=-14.0;movie=/etc/passwd[p];[p]anull"
+    assert !hollyblood.edit.is_safe_loudnorm_expr(evil_ln)
+    assert hollyblood.edit.is_safe_loudnorm_expr("loudnorm=I=-14.0:TP=-1.5:LRA=11.0:linear=true")
+
+    let nan64 = 0.0 / 0.0
+    let inf64 = 1.0 / 0.0
+    let hostile_req = hollyblood.edit.DuckedMixRequest {
+        video_or_dialogue_path: "/tmp/in.mp4",
+        music_bed_path: "/tmp/bed.wav",
+        output_path: "/tmp/out.mp4",
+        music_gain_db: nan64,
+        duck_threshold: inf64,
+        duck_ratio: -5.0,
+        attack_ms: nan64,
+        release_ms: inf64,
+    }
+    let filtered = hollyblood.edit.build_sidechain_duck_filter(hostile_req, evil_ln)
+    assert !filtered.contains("movie=")
+    assert !filtered.contains("/etc/passwd")
+    assert !filtered.contains("NaN")
+    assert !filtered.contains("inf")
+    assert filtered.ends_with("[mixed]anull[aout]")
+
+    let hostile_layer = hollyblood.edit.AudioLayer {
+        id: "l1",
+        source_path: "/tmp/bed.wav",
+        offset_ms: 99_999_999u64,
+        gain_db: nan64,
+        duck_under_speech: true,
+    }
+    let lfilt = hollyblood.edit.build_audio_layer_filter(hostile_layer, true)
+    assert !lfilt.contains("NaN")
+    assert !lfilt.contains("99999999")
+    assert lfilt.contains("adelay=3600000:all=1,")
+
+    provide { std.sys.Host } {
+        assert hollyblood.edit.apply_audio_layer_to_media("/tmp/base.mp4", hostile_layer, "/tmp/out.mp4").is_err()
+        let ok_layer = hollyblood.edit.AudioLayer { id: "l2", source_path: "/tmp/bed.wav", offset_ms: 0u64, gain_db: -6.0 }
+        assert hollyblood.edit.apply_audio_layer_to_media("/tmp/base.mp4", ok_layer, "/tmp/base.mp4").is_err()
+        assert hollyblood.edit.apply_audio_layer_to_media("/tmp/base.mp4", ok_layer, "/tmp/bed.wav").is_err()
+    }
+}
+
+test "hardening_guard_4: caption DoS/control-byte sanitization and AdKit leading-dash base_name guard" {
+    let ctrl_word = make_ctrl_string("hi{\\b1}", 7u8, "world\r\n")
+    let sanitized = hollyblood.edit.sanitize_ass_text(ctrl_word, true)
+    assert !sanitized.contains("{")
+    assert !sanitized.contains("}")
+    assert !sanitized.contains("\\")
+    assert !sanitized.contains("\n")
+    assert !hollyblood.motion.has_xml_ctrl_byte(sanitized)
+
+    // Oversized single word rejected
+    let huge_word = hollyblood.edit.WordToken {
+        text: make_repeated_a(257u64),
+        start_ms: 0u64,
+        end_ms: 500u64,
+        confidence: 1.0,
+        is_filler: false,
+    }
+    assert hollyblood.edit.validate_caption_words([huge_word.clone()]).is_err()
+
+    // Word count > MAX_CAPTION_WORDS (20_000) rejected
+    let too_many_words: Vec<hollyblood.edit.WordToken> = Vec.with_capacity(20_001u64)
+    let w_idx: u64 = 0u64
+    while w_idx <= hollyblood.edit.MAX_CAPTION_WORDS {
+        too_many_words.push(hollyblood.edit.WordToken {
+            text: "a",
+            start_ms: w_idx,
+            end_ms: w_idx + 1u64,
+            confidence: 1.0,
+            is_filler: false,
+        })
+        w_idx += 1u64
+    }
+    assert hollyblood.edit.validate_caption_words(too_many_words.view_of()).is_err()
+
+    provide { std.sys.Host } {
+        assert hollyblood.edit.write_ass_subtitles([huge_word.clone()], .HormoziBold, 1080u32, 1920u32, "/tmp/never.ass").is_err()
+        assert hollyblood.edit.write_ass_subtitles([], .HormoziBold, 1080u32, 1920u32, "/tmp/bad,drawtext=1.ass").is_err()
+        assert hollyblood.edit.write_ass_subtitles([], .HormoziBold, 9000u32, 1920u32, "/tmp/never8k.ass").is_err()
+        assert hollyblood.edit.burn_ass_captions("/tmp/a.mp4", "/tmp/c.ass", "/tmp/c.ass").is_err()
+    }
+
+    // AdKit leading-dash base_name and oversized caption word rejected
+    assert hollyblood.edit.validate_ad_kit_spec(hollyblood.edit.AdKitSpec {
+        input_path: "/tmp/in.mp4",
+        output_dir: "/tmp/out_dir",
+        base_name: "-y",
+    }).is_err()
+    assert hollyblood.edit.validate_ad_kit_spec(hollyblood.edit.AdKitSpec {
+        input_path: "/tmp/in.mp4",
+        output_dir: "/tmp/out_dir",
+        base_name: "--evil",
+    }).is_err()
+    assert hollyblood.edit.validate_ad_kit_spec(hollyblood.edit.AdKitSpec {
+        input_path: "/tmp/in.mp4",
+        output_dir: "/tmp/out_dir",
+        base_name: "ok_ad",
+        words: [huge_word],
+    }).is_err()
+}
+
+test "hardening_guard_5: hybrid explicit spend state, pixel/frame DoS cap, and secret redaction" {
+    // Explicit 2-state classifier covers all 4 boolean combinations
+    let base = HybridPipelineSpec {
+        id: "h1",
+        width: 320u32,
+        height: 180u32,
+        fps: 10u32,
+        duration_ms: 500u64,
+        dry_run: true,
+        allow_live_spend: false,
+        broll: HybridBrollSlot { id: "b1", prompt: "Studio splash" },
+        output_path: "/tmp/h_out.mp4",
+    }
+    assert classify_hybrid_spend(base.clone()) == .DryRunSafe
+    let s_live = base.clone()
+    s_live.allow_live_spend = true
+    assert classify_hybrid_spend(s_live) == .BlockedLiveSpend
+    let s_nodry = base.clone()
+    s_nodry.dry_run = false
+    assert classify_hybrid_spend(s_nodry) == .BlockedLiveSpend
+    let s_both = base.clone()
+    s_both.dry_run = false
+    s_both.allow_live_spend = true
+    assert classify_hybrid_spend(s_both) == .LiveApproved
+
+    // 4K 60fps 120s DoS pixel/frame budget bomb rejected
+    let dos_spec = base.clone()
+    dos_spec.width = 3840u32
+    dos_spec.height = 2160u32
+    dos_spec.fps = 60u32
+    dos_spec.duration_ms = 120_000u64
+    assert validate_hybrid_spec(dos_spec).is_err()
+
+    // Output path clobbering fixture rejected
+    let clobber = base.clone()
+    clobber.broll.fixture_media_path = "/tmp/h_out.mp4"
+    assert validate_hybrid_spec(clobber).is_err()
+
+    // Leading-dash broll.id and CRLF header injection rejected
+    let bad_bid = base.clone()
+    bad_bid.broll.id = "-evil"
+    assert validate_hybrid_spec(bad_bid).is_err()
+
+    let crlf_prov = base.clone()
+    crlf_prov.broll.provider = "google\r\nX-Injected: 1"
+    assert validate_hybrid_spec(crlf_prov).is_err()
+
+    // Voice script NUL byte rejected
+    let nul_voice = base.clone()
+    nul_voice.voice.enabled = true
+    nul_voice.voice.script_text = make_ctrl_string("hello", 0u8, "world")
+    assert validate_hybrid_spec(nul_voice).is_err()
+
+    // Secret redaction in both direct validation error and CLI JSON error envelope
+    let secret_tok = "sk-live1234567890abcdef"
+    let leak_spec = base.clone()
+    leak_spec.output_path = "http://evil.local/${secret_tok}"
+    let res = validate_hybrid_spec(leak_spec)
+    assert res is .Err(msg) && !msg.contains(secret_tok) && msg.contains("[REDACTED]")
+
+    provide { std.sys.Host } {
+        let (code, body) = cmd_hybrid([
+            "plan",
+            "--prompt", "test",
+            "--out", "http://evil.local/${secret_tok}",
+        ])
+        assert code == 1u8
+        assert !body.contains(secret_tok)
+        assert body.contains("[REDACTED]")
+    }
+}
+
+test "hardening_guard_6: film CLI --set cap and film_qa truncated-buffer / div-by-zero safety" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["verify"]
+        let i: u64 = 0u64
+        while i <= hollyblood.motion.FILM_MAX_PARAMS {
+            args.push("--set")
+            args.push("glaze=0.5")
+            i += 1u64
+        }
+        let (code, body) = dispatch_film(args.view_of())
+        assert code == 1u8
+        assert body.contains("too many --set params")
+    }
+
+    // Truncated FrameBuffer must return Err in diff and never panic or emit NaN in luma/QA
+    let trunc_a = hollyblood.motion.FrameBuffer { width: 64u32, height: 64u32, rgba: [10u8, 20u8] }
+    let trunc_b = hollyblood.motion.FrameBuffer { width: 64u32, height: 64u32, rgba: [30u8, 40u8] }
+    assert hollyblood.motion.film_measure_diff_buffers(trunc_a.clone(), trunc_b.clone()).is_err()
+    let (ml, pk, lo) = hollyblood.motion.film_buffer_luma_stats(trunc_a.clone())
+    assert std.f64.is_finite(ml) && std.f64.is_finite(pk) && std.f64.is_finite(lo)
+    let qa = hollyblood.motion.film_qa_buffers([trunc_a, trunc_b], 64u32, 64u32, 30u32, 1u64)
+    assert std.f64.is_finite(qa.mean_luma) && std.f64.is_finite(qa.contrast_ratio)
+}

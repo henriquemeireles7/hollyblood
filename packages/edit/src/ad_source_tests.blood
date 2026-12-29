@@ -1,0 +1,62 @@
+namespace hollyblood.edit
+
+priv fn run_fixture_kit(td: str, fx: CapsFixture, streams: str) -> Result<AdKitResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let path = std.path.join(td, "input.mp4")
+    assert write_cache_text(path, "fixture")
+    assert install_probe_fixture(fx, streams)
+    // The encoder records the actual command line. Supply a fixture for each
+    // output so the independent post-encode probes must run as well.
+    for slug in ["9x16", "1x1", "4x5", "16x9"] {
+        assert write_cache_text(std.path.join(td, "ad_${slug}.mp4"), "out")
+    }
+    let spec = AdKitSpec { input_path: path, output_dir: td.clone() }
+    provide { CapsCacheEnv(fx.home, fx.xdg, "") } {
+        export_ad_kit(spec)
+    }
+}
+
+test "ad kit measures the untrimmed source once and verifies all four outputs" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-ad-probes-")?
+        defer { let _ = try td.close() }
+        let .Some(fx) = make_caps_fixture(td.path()) else { assert false; return }
+        let .Ok(result) = run_fixture_kit(td.path(), fx, r#"{"streams":[{"codec_type":"video","width":160,"height":90},{"codec_type":"audio"}]}"#) else { assert false; return }
+        assert result.deliverables.len() == 4u64
+        for item in result.deliverables { assert item.loudness_normalized }
+        let log = read_log(fx)
+        assert log.split("probe\n").len() == 6u64
+        assert log.split("-nostats").len() == 2u64
+        assert log.split("libx264").len() == 5u64
+    }
+}
+
+test "ad kit with no audio never reports normalization or launches a loudness pass" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-ad-silent-")?
+        defer { let _ = try td.close() }
+        let .Some(fx) = make_caps_fixture(td.path()) else { assert false; return }
+        let .Ok(result) = run_fixture_kit(td.path(), fx, r#"{"streams":[{"codec_type":"video","width":160,"height":90}]}"#) else { assert false; return }
+        assert result.deliverables.len() == 4u64
+        for item in result.deliverables { assert !item.loudness_normalized }
+        assert !read_log(fx).contains("-nostats")
+    }
+}
+
+test "ad kit preflights later ratio and caption aliases before writing the first deliverable" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-ad-alias-")?
+        defer { let _ = try td.close() }
+        let src = std.path.join(td.path(), "a.mp4")
+        assert write_cache_text(src, "keep")
+        let spec = AdKitSpec {
+            input_path: src.clone(), output_dir: td.path(),
+            words: [WordToken { text: "Hello", start_ms: 0u64, end_ms: 100u64, confidence: 1.0, is_filler: false }],
+        }
+        assert check_ad_destinations(spec).is_ok()
+        assert symlink_path(src, std.path.join(td.path(), "ad_16x9.ass"))
+        assert check_ad_destinations(spec).is_err()
+        assert export_ad_kit(spec).is_err()
+        assert std.sys.Fs.read_text(src)? == "keep"
+        assert !fs_path_exists(std.path.join(td.path(), "ad_9x16.ass"))
+    }
+}

@@ -1,0 +1,447 @@
+/// One command table drives `--help`, strict flag checks, did-you-mean and required flags.
+/// Entries live in `cmd_table_entries.blood` / `cmd_table_edit.blood` (one `CmdSpec` per subcommand).
+///
+/// Add a subcommand: push a `CmdSpec { path: "<group> <name>", summary, flags: [fv/fr/fb ...],
+/// examples: ["<group> <name> ..."] }` into that group's rows function, then add the dispatch arm.
+/// Add a flag: append `fv` (value), `fr` (required value) or `fb` (switch) to the row that reads it.
+/// Add a top-level command: name it in `top_level_names`, give it rows in `table_rows_for`
+/// (or `single_row`), then add the `run_cli` arm. `cli_table_tests.blood` fails on any drift.
+namespace hollyblood.cli
+
+/// How a `--flag` is used. Every kind but `Switch` consumes the next token as its value (even one
+/// that starts with `--`, unless it is a flag name of the same command group). `Required*` kinds
+/// must be present and non-blank; `*Repeated` kinds may be given more than once (read with
+/// `flag_all_str`), every other value flag at most once.
+@derive(std.Json, Copy, Eq, Show)
+pub enum FlagKind {
+    Switch
+    Value
+    Required
+    Repeated
+    RequiredRepeated
+}
+
+/// True for every kind that consumes the next token as its value.
+pub fn kind_takes_value(k: FlagKind) -> bool {
+    k != FlagKind.Switch
+}
+
+priv fn kind_required(k: FlagKind) -> bool {
+    k == FlagKind.Required || k == FlagKind.RequiredRepeated
+}
+
+priv fn kind_repeatable(k: FlagKind) -> bool {
+    k == FlagKind.Repeated || k == FlagKind.RequiredRepeated
+}
+
+/// One `--flag` of a command.
+@derive(std.Json, Eq, Show)
+pub struct FlagSpec {
+    pub name: str = ""
+    pub kind: FlagKind = FlagKind.Switch
+    pub help: str = ""
+}
+
+/// One table row. `path` is the space-separated command (`"gen run"`, `"film shards stitch"`);
+/// a row whose path prefixes other rows is a group. `operands` documents positional input.
+@derive(std.Json, Eq, Show)
+pub struct CmdSpec {
+    pub path: str = ""
+    pub summary: str = ""
+    pub operands: str = ""
+    pub flags: Vec<FlagSpec> = []
+    pub examples: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CmdSummary {
+    pub name: str = ""
+    pub summary: str = ""
+}
+
+/// JSON printed by `--help` and embedded as `usage` in every usage error.
+@derive(std.Json, Eq, Show)
+pub struct UsagePayload {
+    pub ok: bool = true
+    pub command: str = ""
+    pub summary: str = ""
+    pub usage: str = ""
+    pub subcommands: Vec<CmdSummary> = []
+    pub flags: Vec<FlagSpec> = []
+    pub examples: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UsageErrorPayload {
+    pub ok: bool = false
+    pub error_code: str = ""
+    pub error: str = ""
+    pub did_you_mean: str = ""
+    pub usage: UsagePayload = UsagePayload {}
+}
+
+/// Value flag (`--name <value>`).
+pub fn fv(name: str, help: str) -> FlagSpec {
+    FlagSpec { name: name.clone(), kind: FlagKind.Value, help: help.clone() }
+}
+
+/// Required value flag; the CLI answers `missing_flag` when it is absent or empty.
+pub fn fr(name: str, help: str) -> FlagSpec {
+    FlagSpec { name: name.clone(), kind: FlagKind.Required, help: help.clone() }
+}
+
+/// Repeatable value flag (`--set a=1 --set b=2`).
+pub fn fm(name: str, help: str) -> FlagSpec {
+    FlagSpec { name: name.clone(), kind: FlagKind.Repeated, help: help.clone() }
+}
+
+/// Required repeatable value flag (`--in a.mp4 --in b.mp4`).
+pub fn frm(name: str, help: str) -> FlagSpec {
+    FlagSpec { name: name.clone(), kind: FlagKind.RequiredRepeated, help: help.clone() }
+}
+
+/// Boolean switch (`--name`, no value).
+pub fn fb(name: str, help: str) -> FlagSpec {
+    FlagSpec { name: name.clone(), kind: FlagKind.Switch, help: help.clone() }
+}
+
+/// Help text of the `--draft` switch shared by every render command that supports it.
+pub const DRAFT_FLAG_HELP: str = "Fast half-scale preview written to <out>.draft.<ext>"
+
+/// `base` followed by `extra`, for subcommands that share a flag block.
+pub fn plus_flags(base: [FlagSpec], extra: [FlagSpec]) -> Vec<FlagSpec> {
+    let out: Vec<FlagSpec> = Vec.with_capacity(base.len + extra.len)
+    for f in base { out.push(f.clone()) }
+    for f in extra { out.push(f.clone()) }
+    out
+}
+
+priv fn last_word(path: str) -> str {
+    let words = path.split(" ")
+    words[words.len() - 1u64].clone()
+}
+
+/// True when `row` is a direct child of `prefix` (`"<path> "`): exactly one word deeper.
+priv fn is_child(row: CmdSpec, prefix: str) -> bool {
+    row.path.starts_with(prefix) && !row.path[prefix.len()..row.path.len()].contains(" ")
+}
+
+/// Direct children of `path` in `rows` (one word deeper).
+pub fn child_rows(rows: [CmdSpec], path: str) -> Vec<CmdSpec> {
+    let prefix = "${path} "
+    let out: Vec<CmdSpec> = []
+    for r in rows {
+        if is_child(r, prefix) { out.push(r.clone()) }
+    }
+    out
+}
+
+/// Subcommand words under `path`, without copying whole rows (the dispatch hot path).
+priv fn child_names(rows: [CmdSpec], path: str) -> Vec<str> {
+    let prefix = "${path} "
+    let out: Vec<str> = []
+    for r in rows {
+        if is_child(r, prefix) { out.push(r.path[prefix.len()..r.path.len()].clone()) }
+    }
+    out
+}
+
+priv fn find_row(rows: [CmdSpec], path: str) -> Option<CmdSpec> {
+    for r in rows {
+        if r.path == path { return .Some(r.clone()) }
+    }
+    .None
+}
+
+/// `.Some(kind)` when `row` declares `name`; `.None` for an unknown flag.
+priv fn flag_kind(row: CmdSpec, name: str) -> Option<FlagKind> {
+    for f in row.flags {
+        if f.name == name { return .Some(f.kind) }
+    }
+    .None
+}
+
+/// True when any row of the command group declares `name` (handlers share flag readers).
+priv fn is_group_flag(rows: [CmdSpec], name: str) -> bool {
+    for r in rows {
+        if flag_kind(r, name) is .Some(_) { return true }
+    }
+    false
+}
+
+/// Closest candidate within edit distance 2, else the first candidate `typed` is a prefix of; "" if none.
+pub fn suggest(typed: str, candidates: [str]) -> str {
+    let best = ""
+    let best_score: u64 = 4u64
+    for c in candidates {
+        let d = hollyblood.core.edit_distance_within(typed, c, 2u64)
+        let score = if d <= 2u64 { d } else if typed.len() >= 3u64 && c.starts_with(typed) { 3u64 } else { 4u64 }
+        if score < best_score {
+            best = c.clone()
+            best_score = score
+        }
+    }
+    best
+}
+
+priv fn usage_line(row: CmdSpec, has_children: bool) -> str {
+    let line = "hollyblood ${row.path}"
+    if has_children { line.push(" <subcommand>") }
+    if !row.operands.is_empty() { line.push(" ${row.operands}") }
+    let optional = false
+    for f in row.flags {
+        if kind_required(f.kind) { line.push(" ${f.name} <value>") } else { optional = true }
+    }
+    if optional { line.push(" [flags]") }
+    line
+}
+
+/// `--help` payload for one row; groups list their subcommands.
+pub fn usage_for(rows: [CmdSpec], row: CmdSpec) -> UsagePayload {
+    let subs: Vec<CmdSummary> = []
+    for c in child_rows(rows, row.path) {
+        subs.push(CmdSummary { name: last_word(c.path), summary: c.summary.clone() })
+    }
+    let examples: Vec<str> = []
+    for e in row.examples { examples.push("hollyblood ${e}") }
+    UsagePayload {
+        ok: true,
+        command: row.path.clone(),
+        summary: row.summary.clone(),
+        usage: usage_line(row, !subs.is_empty()),
+        subcommands: subs,
+        flags: row.flags.clone(),
+        examples: examples,
+    }
+}
+
+/// `hollyblood` / `hollyblood help`: every top-level command with its summary.
+pub fn top_usage() -> UsagePayload {
+    let subs: Vec<CmdSummary> = []
+    for r in top_level_rows() { subs.push(CmdSummary { name: r.path.clone(), summary: r.summary.clone() }) }
+    UsagePayload {
+        ok: true,
+        command: "hollyblood",
+        summary: "100% headless media CLI: every command prints one JSON line; add --help to any command or subcommand",
+        usage: "hollyblood <command> [<subcommand>] [flags]",
+        subcommands: subs,
+        flags: [],
+        examples: [
+            "hollyblood gen run --help",
+            "hollyblood qa video.mp4 --aspect 16:9",
+            "hollyblood storyboard --spec story.json --dry-run",
+            "hollyblood motion demo --plan --spec events.json --duration-ms 3000",
+            "hollyblood edit export-v2 --spec timeline.json",
+        ],
+    }
+}
+
+priv fn usage_error(code: str, msg: str, hint: str, usage: UsagePayload) -> (u8, str) {
+    let body = std.json.encode(UsageErrorPayload {
+        ok: false,
+        error_code: code.clone(),
+        error: hollyblood.gen.sanitize_output(msg),
+        did_you_mean: hint.clone(),
+        usage: usage.clone(),
+    })
+    (1u8, body)
+}
+
+priv fn names_of(rows: [CmdSpec]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows { out.push(last_word(r.path)) }
+    out
+}
+
+/// `edit Export_V2` -> `export-v2`: subcommand words are matched case- and `_`/`-`-insensitively.
+priv fn canon_word(raw: str) -> str {
+    hollyblood.core.ascii_lower_trim(raw).replace("_", "-")
+}
+
+priv fn is_help_token(t: str) -> bool {
+    t == "--help" || t == "-h"
+}
+
+priv fn any_help(args: [str], from: u64) -> bool {
+    let i = from
+    while i < args.len {
+        if is_help_token(args[i]) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn unknown_flag_error(row: CmdSpec, usage: UsagePayload, token: str) -> (u8, str) {
+    let names: Vec<str> = []
+    for f in row.flags { names.push(f.name.clone()) }
+    let eq = token.find("=") ?? token.len()
+    let base = token[0u64..eq].clone()
+    if eq < token.len() && names.contains(base) {
+        return usage_error("unknown_flag", "${base} is a switch for ${row.path} and takes no value", base, usage)
+    }
+    let hint = suggest(base, names.view_of())
+    usage_error("unknown_flag", "unknown flag ${token} for ${row.path}", hint, usage)
+}
+
+/// The leaf's tokens with `--name=value` split into `--name value` for value flags.
+/// Tokens in value position are copied untouched, so a value may itself start with `--`.
+priv fn split_eq_flags(row: CmdSpec, args: [str], from: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(args.len - from + 2u64)
+    let i = from
+    while i < args.len {
+        let t = args[i]
+        i += 1u64
+        if !t.starts_with("--") {
+            out.push(t.clone())
+            continue
+        }
+        let eq = t.find("=") ?? t.len()
+        match flag_kind(row, t[0u64..eq]) {
+            .Some(kind) => if !kind_takes_value(kind) {
+                out.push(t.clone())
+            } else if eq < t.len() {
+                out.push(t[0u64..eq].clone())
+                out.push(t[(eq + 1u64)..t.len()].clone())
+            } else {
+                out.push(t.clone())
+                if i < args.len { out.push(args[i].clone()) }
+                i += 1u64
+            }
+            .None => out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// The first thing wrong with a leaf's flag tokens, in argv order.
+priv enum FlagIssue {
+    Unknown { token: str }
+    NoValue { flag: str, got: str }
+    Repeated { flag: str }
+}
+
+/// True when a non-repeatable value flag `args[i]` already appeared at one of the `seen` indices.
+priv fn repeats_value_flag(args: [str], i: u64, seen: [u64]) -> bool {
+    for j in seen {
+        if args[j] == args[i] { return true }
+    }
+    false
+}
+
+/// Checks the flag token `args[i]` (declared as `kind`, if at all) and records value-flag indices in `seen`.
+/// A value that is itself a flag name of the group is refused: handlers look flags up by name
+/// anywhere in argv, so `--prompt --allow-live-spend` would otherwise arm the switch it hides.
+priv fn flag_token_issue(rows: [CmdSpec], kind: Option<FlagKind>, args: [str], i: u64, mut seen: Vec<u64>) -> Option<FlagIssue> {
+    let t = args[i]
+    let .Some(k) = kind else { return .Some(FlagIssue.Unknown { token: t.clone() }) }
+    if !kind_takes_value(k) { return .None }
+    if i + 1u64 >= args.len { return .Some(FlagIssue.NoValue { flag: t.clone(), got: "" }) }
+    let got = args[i + 1u64]
+    if got.starts_with("--") && is_group_flag(rows, got) {
+        return .Some(FlagIssue.NoValue { flag: t.clone(), got: got.clone() })
+    }
+    if !kind_repeatable(k) && repeats_value_flag(args, i, seen.view_of()) {
+        return .Some(FlagIssue.Repeated { flag: t.clone() })
+    }
+    seen.push(i)
+    .None
+}
+
+/// One pass over a leaf's tokens: whether `--help`/`-h` appears in flag position, and the first issue.
+priv fn scan_leaf(rows: [CmdSpec], row: CmdSpec, args: [str]) -> (bool, Option<FlagIssue>) {
+    let help = false
+    let issue: Option<FlagIssue> = .None
+    let seen: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < args.len {
+        let t = args[i]
+        if is_help_token(t) {
+            help = true
+        } else if t.starts_with("--") {
+            let kind = flag_kind(row, t)
+            if issue is .None { issue = flag_token_issue(rows, kind, args, i, mut seen) }
+            if kind is .Some(k) && kind_takes_value(k) { i += 1u64 }
+        }
+        i += 1u64
+    }
+    (help, issue)
+}
+
+priv fn flag_issue_error(row: CmdSpec, usage: UsagePayload, issue: FlagIssue) -> (u8, str) {
+    match issue {
+        .Unknown { token } => unknown_flag_error(row, usage, token)
+        .NoValue { flag, got } => {
+            let why = if got.is_empty() { "" } else { " (got the flag ${got})" }
+            usage_error("missing_value", "missing value for ${flag}${why}", "", usage)
+        }
+        .Repeated { flag } => usage_error("duplicate_flag", "${flag} given more than once for ${row.path}", "", usage)
+    }
+}
+
+/// Checks a leaf's flags: help wins, then the first unknown, value-less or repeated flag, then required flags.
+priv fn check_leaf(rows: [CmdSpec], row: CmdSpec, args: [str]) -> Option<(u8, str)> {
+    let (help, issue) = scan_leaf(rows, row, args)
+    if help { return .Some((0u8, std.json.encode(usage_for(rows, row)))) }
+    if issue is .Some(found) { return .Some(flag_issue_error(row, usage_for(rows, row), found)) }
+    for f in row.flags {
+        if kind_required(f.kind) && flag_str(args, f.name, "").trim().is_empty() {
+            return .Some(usage_error("missing_flag", "${f.name} is required for ${row.path}", "", usage_for(rows, row)))
+        }
+    }
+    .None
+}
+
+/// Usage for a group path; built only when an answer needs it (help or an error).
+priv fn group_usage(rows: [CmdSpec], path: str) -> UsagePayload {
+    usage_for(rows, find_row(rows, path) ?? CmdSpec { path: path.clone() })
+}
+
+priv fn top_alias(cmd: str) -> str {
+    match cmd {
+        "--version" | "-v" => "version"
+        "--help" | "-h" => "help"
+        _ => cmd.clone()
+    }
+}
+
+/// Validates argv against the table before dispatch. `.Ok(argv)` has canonical command words
+/// (`export_v2` -> `export-v2`); `.Err((code, json))` is the final answer (help or usage error).
+pub fn precheck_cli_args(args: [str]) -> Result<Vec<str>, (u8, str)> {
+    if args.is_empty() { return .Err((0u8, std.json.encode(top_usage()))) }
+    let top = top_alias(canon_word(args[0u64]))
+    if top == "help" {
+        if args.len == 1u64 { return .Err((0u8, std.json.encode(top_usage()))) }
+        let again = slice_args(args, 1u64)
+        again.push("--help")
+        return precheck_cli_args(again.view_of())
+    }
+    let rows = table_rows_for(top)
+    if rows.is_empty() {
+        let names = names_of(top_level_rows().view_of())
+        return .Err(usage_error("unknown_command", "unknown command: ${args[0u64]} (expected ${std.text.join(names, "|")})", suggest(top, names.view_of()), top_usage()))
+    }
+    let argv: Vec<str> = [top.clone()]
+    let path = top.clone()
+    let idx: u64 = 1u64
+    loop {
+        let names = child_names(rows.view_of(), path)
+        if names.is_empty() { break }
+        if idx >= args.len || args[idx].starts_with("-") {
+            let usage = group_usage(rows.view_of(), path)
+            if any_help(args, idx) { return .Err((0u8, std.json.encode(usage))) }
+            return .Err(usage_error("missing_subcommand", "missing subcommand for ${path} (expected ${std.text.join(names, "|")})", "", usage))
+        }
+        let word = canon_word(args[idx])
+        if !names.contains(word) {
+            return .Err(usage_error("unknown_subcommand", "unknown ${path} subcommand: ${args[idx]} (expected ${std.text.join(names, "|")})", suggest(word, names.view_of()), group_usage(rows.view_of(), path)))
+        }
+        argv.push(word.clone())
+        path = "${path} ${word}"
+        idx += 1u64
+    }
+    let leaf = find_row(rows.view_of(), path) ?? CmdSpec { path: path.clone() }
+    let tail = split_eq_flags(leaf, args, idx)
+    if check_leaf(rows.view_of(), leaf, tail.view_of()) is .Some(done) { return .Err(done) }
+    for t in tail { argv.push(t.clone()) }
+    .Ok(argv)
+}

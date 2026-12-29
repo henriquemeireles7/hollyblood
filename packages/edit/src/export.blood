@@ -1,0 +1,757 @@
+namespace hollyblood.edit
+
+@derive(std.Json, Eq, Show)
+pub struct ShortsExportRequest {
+    pub input_path: str
+    pub output_path: str
+    pub aspect_ratio: str = "9:16"
+    pub keep_ranges: Vec<KeepRange> = []
+    pub ass_path: str = ""
+    pub normalize_loudness: bool = true
+    pub target_lufs: f64 = -14.0
+    pub true_peak_dbtp: f64 = -1.5
+    pub lra: f64 = 11.0
+    pub fps: u32 = 30u32
+    pub crf: u32 = 23u32
+    pub preset: str = "fast"
+    pub enforce_upscale_cap: bool = false
+    pub otel_log_path: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ShortsExportResult {
+    pub output_path: str
+    pub width: u32
+    pub height: u32
+    pub duration_ms: u64
+    pub file_bytes: u64
+    pub aspect_ratio: str
+    pub loudness_normalized: bool
+    pub captions_burned: bool
+    pub elapsed_ms: u64
+}
+
+/// Builds a scale+crop FFmpeg video filtergraph targeting exact canonical dimensions
+/// for `9:16`, `16:9`, `1:1`, or `4:5`.
+pub fn build_ratio_filter(ratio: str) -> Result<str, str> {
+    let (w, h) = ratio_dimensions(ratio)?
+    .Ok("scale=${w}:${h}:force_original_aspect_ratio=increase:flags=lanczos,crop=${w}:${h},setsar=1")
+}
+
+priv fn sanitize_sar_pair(sar_num: u32, sar_den: u32) -> (u32, u32) {
+    if sar_num > 0u32 && sar_den > 0u32 { (sar_num, sar_den) } else { (1u32, 1u32) }
+}
+
+/// Builds a SAR-aware crop-first scale filtergraph targeting exact canonical dimensions for
+/// `(src_width, src_height)` and pixel aspect ratio `sar_num:sar_den`, preserving true display
+/// aspect ratio `DAR = (src_width * sar_num) / (src_height * sar_den)` with even-aligned crop bounds.
+pub fn build_ratio_filter_for_source_sar(
+    ratio: str,
+    src_width: u32,
+    src_height: u32,
+    sar_num: u32,
+    sar_den: u32,
+) -> Result<str, str> {
+    let (dst_w, dst_h) = ratio_dimensions(ratio)?
+    if src_width < 2u32 || src_height < 2u32 {
+        return build_ratio_filter(ratio)
+    }
+    let (s_num, s_den) = sanitize_sar_pair(sar_num, sar_den)
+    let even_w = src_width - (src_width % 2u32)
+    let even_h = src_height - (src_height % 2u32)
+    let dar = (src_width.to_f64() * s_num.to_f64()) / (src_height.to_f64() * s_den.to_f64())
+    let dst_ratio = dst_w.to_f64() / dst_h.to_f64()
+    let crop_w = even_w
+    let crop_h = even_h
+    if dar > dst_ratio + 0.0001 {
+        let raw_w = ((even_h.to_f64() * dst_ratio * s_den.to_f64()) / s_num.to_f64()).to_u32()
+        let aligned_w = raw_w - (raw_w % 2u32)
+        crop_w = if aligned_w < even_w { aligned_w } else { even_w }
+    } else if dar + 0.0001 < dst_ratio {
+        let raw_h = ((even_w.to_f64() * s_num.to_f64()) / (s_den.to_f64() * dst_ratio)).to_u32()
+        let aligned_h = raw_h - (raw_h % 2u32)
+        crop_h = if aligned_h < even_h { aligned_h } else { even_h }
+    }
+    if crop_w < 2u32 || crop_h < 2u32 {
+        return .Err("crop dimensions collapsed below 2px")
+    }
+    let crop_x = (src_width - crop_w) / 2u32
+    let crop_y = (src_height - crop_h) / 2u32
+    .Ok("crop=${crop_w}:${crop_h}:${crop_x}:${crop_y},scale=${dst_w}:${dst_h}:flags=lanczos,setsar=1")
+}
+
+/// Builds a crop-first scale filtergraph targeting exact canonical dimensions for `(src_width, src_height)`
+/// without wasting Lanczos scaling CPU on pixels that get cropped away.
+pub fn build_ratio_filter_for_source(ratio: str, src_width: u32, src_height: u32) -> Result<str, str> {
+    build_ratio_filter_for_source_sar(ratio, src_width, src_height, 1u32, 1u32)
+}
+
+/// Builds a SAR-aware crop-first scale filtergraph after strictly enforcing the `1.00x` upscale cap.
+pub fn build_ratio_filter_checked_sar(
+    ratio: str,
+    src_width: u32,
+    src_height: u32,
+    sar_num: u32,
+    sar_den: u32,
+) -> Result<str, str> {
+    let (dst_w, dst_h) = ratio_dimensions(ratio)?
+    let _factor = check_upscale_cap(src_width, src_height, dst_w, dst_h)?
+    build_ratio_filter_for_source_sar(ratio, src_width, src_height, sar_num, sar_den)
+}
+
+/// Builds a crop-first scale filtergraph after strictly enforcing the `1.00x` upscale cap.
+pub fn build_ratio_filter_checked(ratio: str, src_width: u32, src_height: u32) -> Result<str, str> {
+    build_ratio_filter_checked_sar(ratio, src_width, src_height, 1u32, 1u32)
+}
+
+/// Builds a `-filter_complex` expression to trim and concatenate `KeepRange`s.
+pub fn build_trim_concat_filter(ranges: [KeepRange], has_audio: bool) -> Result<str, str> {
+    if ranges.is_empty() { return .Err("ranges must not be empty") }
+    let fc = ""
+    let concat_inputs = ""
+    let i: u64 = 0u64
+    for r in ranges {
+        if r.end_ms <= r.start_ms { return .Err("invalid keep range: end_ms <= start_ms") }
+        let s = format_ms_seconds(r.start_ms)
+        let e = format_ms_seconds(r.end_ms)
+        fc.push("[0:v]trim=start=${s}:end=${e},setpts=PTS-STARTPTS[v${i}];")
+        if has_audio {
+            fc.push("[0:a]atrim=start=${s}:end=${e},asetpts=PTS-STARTPTS[a${i}];")
+            concat_inputs.push("[v${i}][a${i}]")
+        } else {
+            concat_inputs.push("[v${i}]")
+        }
+        i += 1u64
+    }
+    if has_audio {
+        fc.push("${concat_inputs}concat=n=${i}:v=1:a=1[vout][aout]")
+    } else {
+        fc.push("${concat_inputs}concat=n=${i}:v=1:a=0[vout]")
+    }
+    .Ok(fc)
+}
+
+/// Builds validated FFmpeg argv for trim-and-concat (for inspection/planning; runtime execution
+/// uses `trim_and_concat_media` with `-filter_complex_script` via `bloodkit.proc`).
+pub fn build_trim_concat_args(input: str, ranges: [KeepRange], output: str) -> Result<Vec<str>, str> {
+    if !is_safe_media_path(input) { return .Err("unsafe input media path") }
+    if !is_safe_media_path(output) { return .Err("unsafe output media path") }
+    if input.trim() == output.trim() {
+        return .Err("output media path must differ from input media path")
+    }
+    let fc = build_trim_concat_filter(ranges, true)?
+    .Ok([
+        "-y", "-loglevel", "error",
+        "-i", input.clone(),
+        "-filter_complex", fc,
+        "-map", "[vout]",
+        "-map", "[aout]",
+        "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "48000",
+        "-movflags", "+faststart",
+        output.clone(),
+    ])
+}
+
+priv fn build_trim_concat_post_args(has_audio: bool, output: str) -> Vec<str> {
+    if has_audio {
+        return ["-map", "[vout]", "-map", "[aout]", "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "48000", "-movflags", "+faststart", output.clone()]
+    }
+    ["-map", "[vout]", "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart", output.clone()]
+}
+
+/// Trims and concatenates `ranges` from `input` into `output` via `bloodkit.proc` + `-filter_complex_script`,
+/// using fast per-range `-ss/-t` input seeking when range count is within `MAX_FAST_SEEK_INPUTS`.
+pub fn trim_and_concat_media(
+    input: str,
+    ranges: [KeepRange],
+    output: str,
+) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !is_safe_media_path(input) || !is_safe_media_path(output) {
+        return .Err("unsafe path in trim_and_concat_media")
+    }
+    if input.trim() == output.trim() { return .Err("output must differ from input") }
+    let info = probe_media_info(input)?
+    let post = build_trim_concat_post_args(info.has_audio, output)
+    if ranges.len <= MAX_FAST_SEEK_INPUTS {
+        let fc = build_fast_trim_concat_graph(ranges, info.has_audio)?
+        let pre: Vec<str> = ["-y", "-loglevel", "error"]
+        for r in ranges {
+            if r.start_ms > 0u64 {
+                pre.push("-ss")
+                pre.push(format_ms_seconds(r.start_ms))
+            }
+            pre.push("-t")
+            pre.push(format_ms_seconds(r.end_ms - r.start_ms))
+            pre.push("-i")
+            pre.push(input.clone())
+        }
+        let res = run_ffmpeg_with_script(pre.view_of(), "-/filter_complex", fc, post.view_of(), DEFAULT_FFMPEG_TIMEOUT_MS)
+        if !res.ok {
+            return .Err("ffmpeg trim_and_concat failed: ${res.stderr.trim()} ${res.blocked_reason}")
+        }
+        return .Ok(res)
+    }
+    let fc = build_trim_concat_filter(ranges, info.has_audio)?
+    let res = run_ffmpeg_with_script(
+        ["-y", "-loglevel", "error", "-i", input.clone()],
+        "-/filter_complex",
+        fc,
+        post.view_of(),
+        DEFAULT_FFMPEG_TIMEOUT_MS,
+    )
+    if !res.ok {
+        return .Err("ffmpeg trim_and_concat failed: ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    .Ok(res)
+}
+
+/// Compare existing destinations by file identity so a link can't turn -y
+/// into an in-place overwrite. Fall back to resolved names without inode IDs.
+priv fn distinct_media_output(input: str, output: str, dst: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let .Ok(src) = (try std.sys.Fs.stat(input)) else { return false }
+    if src.inode != 0u64 && dst.inode != 0u64 {
+        return src.dev != dst.dev || src.inode != dst.inode || src.inode_hi != dst.inode_hi
+    }
+    let .Ok(a) = (try std.sys.Fs.resolve(input)) else { return false }
+    let .Ok(b) = (try std.sys.Fs.resolve(output)) else { return false }
+    a != b
+}
+
+priv fn media_output_safe(input: str, other: str, output: str) -> bool needs { std.sys.Fs } {
+    let clean_out = output.trim()
+    if input.trim() == clean_out || other.trim() == clean_out { return false }
+    if !fs_path_exists(output) { return true }
+    let .Ok(dst) = (try std.sys.Fs.stat(output)) else { return false }
+    if dst.kind != .File || !distinct_media_output(input, output, dst) { return false }
+    other.is_empty() || distinct_media_output(other, output, dst)
+}
+
+priv fn try_concat_stream_copy(
+    hook_path: str,
+    body_path: str,
+    out_path: str,
+) -> Option<MediaCmdResult> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !hook_path.starts_with("/") || !body_path.starts_with("/") { return .None }
+    if !is_safe_ffmpeg_filter_path(hook_path) || !is_safe_ffmpeg_filter_path(body_path) { return .None }
+    let body = "file '${hook_path}'\nfile '${body_path}'\n"
+    let pid_tag = std.sys.Process.pid().to_u64()
+    let .Ok(list_path) = write_temp_text_exclusive("concat", "txt", body, pid_tag) else {
+        return .None
+    }
+    let res = run_ffmpeg_args([
+        "-y", "-loglevel", "error",
+        "-f", "concat", "-safe", "0",
+        "-i", list_path.clone(),
+        "-c", "copy",
+        "-movflags", "+faststart",
+        out_path.clone(),
+    ], DEFAULT_FFMPEG_TIMEOUT_MS)
+    cleanup_temp_file(list_path)
+    if res.ok && fs_file_size(out_path) > 0u64 { return .Some(res) }
+    .None
+}
+
+priv fn build_stitch_fallback_audio(idx: u64, info: MediaProbeInfo) -> str {
+    if info.has_audio {
+        return "[${idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a${idx}]"
+    }
+    let dur = if info.duration_ms > 0u64 { format_ms_seconds(info.duration_ms) } else { "0.100" }
+    "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=${dur},aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a${idx}]"
+}
+
+priv fn even_dim_min2(dim: u32, fallback: u32) -> u32 {
+    let base = if dim > 0u32 { dim } else { fallback }
+    let aligned = base - (base % 2u32)
+    if aligned < 2u32 { 2u32 } else { aligned }
+}
+
+priv fn display_width_even(info: MediaProbeInfo) -> u32 {
+    let raw_w = if info.width > 0u32 { info.width } else { 1280u32 }
+    let (s_num, s_den) = sanitize_sar_pair(info.sar_num, info.sar_den)
+    if s_num != s_den {
+        let disp_w = std.f64.round((raw_w.to_f64() * s_num.to_f64()) / s_den.to_f64()).to_u32()
+        return even_dim_min2(disp_w, 1280u32)
+    }
+    even_dim_min2(raw_w, 1280u32)
+}
+
+priv fn build_stitch_video_norm(info: MediaProbeInfo, w: u32, h: u32, fps: u32) -> str {
+    let (s_num, s_den) = sanitize_sar_pair(info.sar_num, info.sar_den)
+    let sar_prefix = if s_num != s_den {
+        let dw = display_width_even(info)
+        let dh = even_dim_min2(info.height, h)
+        "scale=${dw}:${dh}:flags=lanczos,setsar=1,"
+    } else {
+        ""
+    }
+    "${sar_prefix}scale=${w}:${h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p,setpts=PTS-STARTPTS"
+}
+
+priv fn build_stitch_fallback_graph(h_info: MediaProbeInfo, b_info: MediaProbeInfo) -> (str, bool) {
+    let w = display_width_even(h_info)
+    let h = even_dim_min2(h_info.height, 720u32)
+    let fps_raw = if h_info.fps > 0.0 { std.f64.round(h_info.fps).to_u32() } else { 30u32 }
+    let fps = if fps_raw == 0u32 || fps_raw > 120u32 { 30u32 } else { fps_raw }
+    let v0_norm = build_stitch_video_norm(h_info, w, h, fps)
+    let v1_norm = build_stitch_video_norm(b_info, w, h, fps)
+    let any_audio = h_info.has_audio || b_info.has_audio
+    if any_audio {
+        let a0 = build_stitch_fallback_audio(0u64, h_info)
+        let a1 = build_stitch_fallback_audio(1u64, b_info)
+        return ("[0:v]${v0_norm}[v0];${a0};[1:v]${v1_norm}[v1];${a1};[v0][a0][v1][a1]concat=n=2:v=1:a=1[vout][aout]", true)
+    }
+    ("[0:v]${v0_norm}[v0];[1:v]${v1_norm}[v1];[v0][v1]concat=n=2:v=1:a=0[vout]", false)
+}
+
+priv fn validate_stitch_paths(hook_path: str, body_path: str, out_path: str, caller: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if !is_safe_media_path(hook_path) || !is_safe_media_path(body_path) || !is_safe_media_path(out_path) {
+        return .Err("unsafe path in ${caller}")
+    }
+    if eq_trimmed_str(hook_path, out_path) || eq_trimmed_str(body_path, out_path) {
+        return .Err("out_path must differ from hook_path and body_path")
+    }
+    if !fs_path_exists(hook_path) { return .Err("hook file not found: ${hook_path}") }
+    if !fs_path_exists(body_path) { return .Err("body file not found: ${body_path}") }
+    if !media_output_safe(hook_path, body_path, out_path) {
+        return .Err("out_path must differ from hook_path and body_path")
+    }
+    .Ok(true)
+}
+
+priv fn stitch_reencode_probed(
+    hook_path: str, body_path: str, out_path: str, h_info: MediaProbeInfo, b_info: MediaProbeInfo,
+) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (fc, any_audio) = build_stitch_fallback_graph(h_info, b_info)
+    let post = build_trim_concat_post_args(any_audio, out_path)
+    let pre: [str; 7] = ["-y", "-loglevel", "error", "-i", hook_path.clone(), "-i", body_path.clone()]
+    let res = run_ffmpeg_with_script(pre, "-/filter_complex", fc, post.view_of(), DEFAULT_FFMPEG_TIMEOUT_MS)
+    if !res.ok { return .Err("ffmpeg stitch failed: ${res.stderr.trim()} ${res.blocked_reason}".trim()) }
+    .Ok(res)
+}
+
+/// Stitches hook and body clips into a unified MP4 via explicit normalized re-encode.
+pub fn stitch_hook_and_body(hook_path: str, body_path: str, out_path: str) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _ = validate_stitch_paths(hook_path, body_path, out_path, "stitch_hook_and_body")?
+    let h_info = probe_media_info(hook_path)?
+    let b_info = probe_media_info(body_path)?
+    if !h_info.has_video || !b_info.has_video { return .Err("both hook and body must contain valid video streams") }
+    stitch_reencode_probed(hook_path, body_path, out_path, h_info, b_info)
+}
+
+/// Stream-copy compatible videos, otherwise normalize and re-encode (reusing both probes).
+pub fn stitch_hook_and_body_fast(hook_path: str, body_path: str, out_path: str) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _ = validate_stitch_paths(hook_path, body_path, out_path, "stitch_hook_and_body_fast")?
+    let (h_info, h_sig) = probe_media_details(hook_path, .Stitch)?
+    let (b_info, b_sig) = probe_media_details(body_path, .Stitch)?
+    if !h_info.has_video || !b_info.has_video { return .Err("both hook and body must contain valid video streams") }
+    if h_sig == b_sig {
+        if try_concat_stream_copy(hook_path, body_path, out_path) is .Some(fast_res) { return .Ok(fast_res) }
+    }
+    stitch_reencode_probed(hook_path, body_path, out_path, h_info, b_info)
+}
+
+priv fn emit_export_otel_span(
+    otel_log_path: str,
+    name: str,
+    status: str,
+    elapsed_ms: u64,
+    attrs_json: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if otel_log_path.is_empty() || !is_safe_media_path(otel_log_path) { return }
+    let sink_res = try bloodkit.otel_sink.open_sink(otel_log_path, 10_485_760u64, 5u64)
+    let .Ok(sink) = sink_res else { return }
+    defer bloodkit.otel_sink.close_sink(move sink)
+    let ts_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+    let span = bloodkit.otel_sink.OtelSpan {
+        id: "sp_${random_hex(8u64)}",
+        project_id: "hollyblood",
+        trace_id: "tr_${random_hex(12u64)}",
+        service: "hollyblood.edit",
+        name: name.clone(),
+        status: status.clone(),
+        duration_ms: elapsed_ms.to_f64(),
+        attrs_json: attrs_json.clone(),
+        ts_ms: ts_ms,
+    }
+    let line = bloodkit.otel_sink.format_span_jsonl(span)
+    let _em = try bloodkit.otel_sink.emit_jsonl(mut sink, line)
+}
+
+priv fn validate_export_request(req: ShortsExportRequest) -> Result<bool, str> needs { std.sys.Fs } {
+    if !is_safe_media_path(req.input_path) || !is_safe_media_path(req.output_path) {
+        return .Err("unsafe input_path or output_path")
+    }
+    if req.input_path == req.output_path { return .Err("output_path must differ from input_path") }
+    if !fs_path_exists(req.input_path) { return .Err("input file not found: ${req.input_path}") }
+    let _dims = ratio_dimensions(req.aspect_ratio)?
+    if !req.ass_path.is_empty() {
+        if !is_safe_ffmpeg_filter_path(req.ass_path) { return .Err("unsafe ass_path") }
+        if !fs_path_exists(req.ass_path) { return .Err("ass file not found: ${req.ass_path}") }
+    }
+    if !req.otel_log_path.is_empty() && !is_safe_media_path(req.otel_log_path) {
+        return .Err("unsafe otel_log_path")
+    }
+    if req.fps == 0u32 || req.fps > 120u32 { return .Err("fps must be in 1..=120") }
+    if req.crf > 51u32 { return .Err("crf must be in 0..=51") }
+    .Ok(true)
+}
+
+priv fn is_missing_ass_filter_err(stderr: str) -> bool {
+    stderr.contains("No such filter: 'ass'")
+        || stderr.contains("No such filter")
+        || stderr.contains("Filter not found")
+        || stderr.contains("Error initializing filters")
+        || stderr.contains("Fontconfig error")
+}
+
+priv fn build_fused_post_args(
+    plan: FusedExportPlan,
+    v_lbl: str,
+    a_lbl: str,
+    sub_input_idx: Option<u64>,
+) -> Vec<str> {
+    let preset = if plan.preset.trim().is_empty() { "fast" } else { plan.preset.trim() }
+    let args: Vec<str> = ["-map", v_lbl.clone()]
+    if !a_lbl.is_empty() {
+        args.push("-map")
+        args.push(a_lbl.clone())
+    }
+    if sub_input_idx is .Some(s_idx) {
+        args.push("-map")
+        args.push("${s_idx}:0")
+    }
+    args.push("-c:v")
+    args.push("libx264")
+    args.push("-preset")
+    args.push(preset.clone())
+    args.push("-crf")
+    args.push("${plan.crf}")
+    args.push("-pix_fmt")
+    args.push("yuv420p")
+    if !a_lbl.is_empty() {
+        args.push("-c:a")
+        args.push("aac")
+        args.push("-ar")
+        args.push("48000")
+        args.push("-b:a")
+        args.push("192k")
+    } else {
+        args.push("-an")
+    }
+    if sub_input_idx is .Some(_) {
+        args.push("-c:s")
+        args.push("mov_text")
+    }
+    args.push("-movflags")
+    args.push("+faststart")
+    args.push(plan.output_path.clone())
+    args
+}
+
+priv fn finalize_export_result(
+    plan: FusedExportPlan,
+    cmd_res: MediaCmdResult,
+    any_audio: bool,
+    t0: u64,
+) -> Result<ShortsExportResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !cmd_res.ok {
+        let elapsed_err = (std.sys.Clock.now() - t0) / 1_000_000u64
+        emit_export_otel_span(plan.otel_log_path, "edit.export_short", "error", elapsed_err, "{\"ratio\":\"${plan.aspect_ratio}\"}")
+        return .Err("ffmpeg export_short failed: ${cmd_res.stderr.trim()} ${cmd_res.blocked_reason}")
+    }
+    let out_info = probe_media_info(plan.output_path)?
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    let attrs = "{\"ratio\":\"${plan.aspect_ratio}\",\"width\":${out_info.width},\"height\":${out_info.height},\"duration_ms\":${out_info.duration_ms}}"
+    emit_export_otel_span(plan.otel_log_path, "edit.export_short", "ok", elapsed_ms, attrs)
+    .Ok(ShortsExportResult {
+        output_path: plan.output_path.clone(),
+        width: out_info.width,
+        height: out_info.height,
+        duration_ms: out_info.duration_ms,
+        file_bytes: out_info.file_bytes,
+        aspect_ratio: plan.aspect_ratio.clone(),
+        loudness_normalized: any_audio && plan.normalize_loudness,
+        captions_burned: !plan.ass_path.is_empty(),
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+priv fn execute_fused_export(
+    segs: [FusedSegment],
+    plan: FusedExportPlan,
+    any_audio: bool,
+    t0: u64,
+) -> Result<ShortsExportResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let loudnorm_f = if any_audio && plan.normalize_loudness {
+        resolve_fused_loudnorm_filter(segs, plan)
+    } else {
+        ""
+    }
+    encode_fused_export(segs, plan, any_audio, loudnorm_f, t0)
+}
+
+priv fn encode_fused_export(
+    segs: [FusedSegment],
+    plan: FusedExportPlan,
+    any_audio: bool,
+    loudnorm_f: str,
+    t0: u64,
+) -> Result<ShortsExportResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let pre: Vec<str> = ["-y", "-loglevel", "error"]
+    for seg in segs {
+        push_segment_input_args(mut pre, seg, false)
+    }
+    let (fc, v_lbl, a_lbl) = build_fused_export_filtergraph(segs, plan, any_audio, loudnorm_f, true)?
+    let post = build_fused_post_args(plan, v_lbl, a_lbl, .None)
+    let cmd_res = run_ffmpeg_with_script(pre.view_of(), "-/filter_complex", fc, post.view_of(), DEFAULT_FFMPEG_TIMEOUT_MS)
+    if !cmd_res.ok && !plan.ass_path.is_empty() && is_missing_ass_filter_err(cmd_res.stderr) {
+        // Cross-platform fallback for FFmpeg builds without libass/fontconfig:
+        // preserve captions as an MP4 mov_text subtitle track instead of failing the export.
+        let (fb_fc, fb_v, fb_a) = build_fused_export_filtergraph(segs, plan, any_audio, loudnorm_f, false)?
+        pre.push("-i")
+        pre.push(plan.ass_path.clone())
+        let fb_post = build_fused_post_args(plan, fb_v, fb_a, .Some(segs.len))
+        cmd_res = run_ffmpeg_with_script(pre.view_of(), "-/filter_complex", fb_fc, fb_post.view_of(), DEFAULT_FFMPEG_TIMEOUT_MS)
+    }
+    finalize_export_result(plan, cmd_res, any_audio, t0)
+}
+
+priv fn execute_large_edl_export(
+    input_path: str,
+    ranges: [KeepRange],
+    info: MediaProbeInfo,
+    plan: FusedExportPlan,
+    t0: u64,
+) -> Result<ShortsExportResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let loudnorm_f = if info.has_audio && plan.normalize_loudness {
+        "loudnorm=I=${plan.target_lufs}:TP=${plan.true_peak_dbtp}:LRA=${plan.lra}"
+    } else {
+        ""
+    }
+    let pre: Vec<str> = ["-y", "-loglevel", "error", "-i", input_path.clone()]
+    let (fc, v_lbl, a_lbl) = build_single_input_ranges_export_graph(ranges, info, plan, loudnorm_f, true)?
+    let post = build_fused_post_args(plan, v_lbl, a_lbl, .None)
+    let cmd_res = run_ffmpeg_with_script(pre.view_of(), "-/filter_complex", fc, post.view_of(), DEFAULT_FFMPEG_TIMEOUT_MS)
+    if !cmd_res.ok && !plan.ass_path.is_empty() && is_missing_ass_filter_err(cmd_res.stderr) {
+        let (fb_fc, fb_v, fb_a) = build_single_input_ranges_export_graph(ranges, info, plan, loudnorm_f, false)?
+        pre.push("-i")
+        pre.push(plan.ass_path.clone())
+        let fb_post = build_fused_post_args(plan, fb_v, fb_a, .Some(1u64))
+        cmd_res = run_ffmpeg_with_script(pre.view_of(), "-/filter_complex", fb_fc, fb_post.view_of(), DEFAULT_FFMPEG_TIMEOUT_MS)
+    }
+    finalize_export_result(plan, cmd_res, info.has_audio, t0)
+}
+
+priv fn make_plan_from_request(req: ShortsExportRequest) -> FusedExportPlan {
+    FusedExportPlan {
+        output_path: req.output_path.clone(),
+        aspect_ratio: req.aspect_ratio.clone(),
+        ass_path: req.ass_path.clone(),
+        normalize_loudness: req.normalize_loudness,
+        target_lufs: req.target_lufs,
+        true_peak_dbtp: req.true_peak_dbtp,
+        lra: req.lra,
+        fps: req.fps,
+        crf: req.crf,
+        preset: req.preset.clone(),
+        enforce_upscale_cap: req.enforce_upscale_cap,
+        otel_log_path: req.otel_log_path.clone(),
+    }
+}
+
+priv fn make_plan_from_timeline(
+    spec: TimelineSpec,
+    ass_path: str,
+    output_path: str,
+    normalize_loudness: bool,
+    otel_log_path: str,
+) -> FusedExportPlan {
+    FusedExportPlan {
+        output_path: output_path.clone(),
+        aspect_ratio: spec.export.aspect_ratio.clone(),
+        ass_path: ass_path.clone(),
+        normalize_loudness: normalize_loudness,
+        target_lufs: spec.export.target_lufs,
+        true_peak_dbtp: spec.export.true_peak_dbtp,
+        lra: spec.export.lra,
+        fps: spec.export.fps,
+        crf: spec.export.crf,
+        preset: spec.export.preset.clone(),
+        enforce_upscale_cap: spec.export.enforce_upscale_cap,
+        otel_log_path: otel_log_path.clone(),
+    }
+}
+
+priv fn full_video_segment(path: str, info: MediaProbeInfo) -> FusedSegment {
+    FusedSegment {
+        source_path: path.clone(),
+        src_width: info.width,
+        src_height: info.height,
+        sar_num: info.sar_num,
+        sar_den: info.sar_den,
+        start_ms: 0u64,
+        duration_ms: info.duration_ms,
+        has_trim: false,
+        has_duration_limit: false,
+        has_audio: info.has_audio,
+        speed: 1.0,
+    }
+}
+
+/// Exports a short-form or widescreen MP4 (`9:16`, `16:9`, `1:1`, `4:5`) in a single fused
+/// FFmpeg pass with optional fast-seek EDL trimming, ASS caption burn-in, BS.1770 loudness
+/// normalization, and OTel span logging.
+pub fn export_short(
+    req: ShortsExportRequest,
+) -> Result<ShortsExportResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    let _ = validate_export_request(req)?
+    let info = probe_media_info(req.input_path)?
+    if !info.has_video || info.width == 0u32 || info.height == 0u32 {
+        return .Err("input media has no valid video stream: ${req.input_path}")
+    }
+    let plan = make_plan_from_request(req)
+    if req.keep_ranges.is_empty() {
+        let seg = full_video_segment(req.input_path, info)
+        return execute_fused_export([seg], plan, info.has_audio, t0)
+    }
+    if req.keep_ranges.len() > MAX_FAST_SEEK_INPUTS {
+        return execute_large_edl_export(req.input_path, req.keep_ranges.view_of(), info, plan, t0)
+    }
+    let segs: Vec<FusedSegment> = Vec.with_capacity(req.keep_ranges.len())
+    for r in req.keep_ranges {
+        if r.end_ms <= r.start_ms { return .Err("invalid keep range: end_ms <= start_ms") }
+        segs.push(FusedSegment {
+            source_path: req.input_path.clone(),
+            src_width: info.width,
+            src_height: info.height,
+            sar_num: info.sar_num,
+            sar_den: info.sar_den,
+            start_ms: r.start_ms,
+            duration_ms: r.end_ms - r.start_ms,
+            has_trim: r.start_ms > 0u64,
+            has_duration_limit: true,
+            has_audio: info.has_audio,
+            speed: 1.0,
+        })
+    }
+    execute_fused_export(segs.view_of(), plan, info.has_audio, t0)
+}
+
+priv fn cleanup_all_temps(temps: [str]) needs { std.sys.Fs } {
+    for p in temps { cleanup_temp_file(p) }
+}
+
+priv fn resolve_timeline_ass(
+    spec: TimelineSpec,
+    mut temps: Vec<str>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if !spec.captions.enabled { return .Ok("") }
+    if !spec.captions.ass_path.is_empty() {
+        if !fs_path_exists(spec.captions.ass_path) {
+            return .Err("ass file not found: ${spec.captions.ass_path}")
+        }
+        return .Ok(spec.captions.ass_path.clone())
+    }
+    let preset = parse_caption_preset(spec.captions.preset)?
+    let (w, h) = ratio_dimensions(spec.export.aspect_ratio)?
+    let tmp_ass = make_temp_file_path("cap", "ass")?
+    temps.push(tmp_ass.clone())
+    let _written = write_ass_subtitles(spec.captions.words.view_of(), preset, w, h, tmp_ass)?
+    .Ok(tmp_ass)
+}
+
+priv fn apply_timeline_audio_layers(
+    base_path: str,
+    layers: [AudioLayer],
+    final_output_path: str,
+    mut temps: Vec<str>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let cur = base_path.clone()
+    let i: u64 = 0u64
+    while i < layers.len {
+        let is_last = (i + 1u64) == layers.len
+        let next_out = if is_last && !final_output_path.is_empty() {
+            final_output_path.clone()
+        } else {
+            let tmp = make_temp_file_path("alayer", "mp4")?
+            temps.push(tmp.clone())
+            tmp
+        }
+        let _res = apply_audio_layer_to_media(cur, layers[i], next_out)?
+        cur = next_out
+        i += 1u64
+    }
+    .Ok(cur)
+}
+
+priv fn validate_audio_layer_files(layers: [AudioLayer], output_path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    for l in layers {
+        if l.source_path == output_path {
+            return .Err("output_path must differ from audio layer source_path")
+        }
+        if !fs_path_exists(l.source_path) {
+            return .Err("audio layer file not found: ${l.source_path}")
+        }
+    }
+    .Ok(true)
+}
+
+priv fn finish_layered_timeline(
+    spec: TimelineSpec,
+    fused_tmp: str,
+    ass_path: str,
+    t0: u64,
+    mut temps: Vec<str>,
+) -> Result<ShortsExportResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let direct_out = if spec.export.normalize_loudness { "" } else { spec.export.output_path.clone() }
+    let mixed = apply_timeline_audio_layers(fused_tmp, spec.audio_layers.view_of(), direct_out, mut temps)?
+    if spec.export.normalize_loudness {
+        let _rep = normalize_loudness(
+            mixed,
+            spec.export.output_path,
+            spec.export.target_lufs,
+            spec.export.true_peak_dbtp,
+            spec.export.lra,
+        )?
+    }
+    let out_info = probe_media_info(spec.export.output_path)?
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    let attrs = "{\"ratio\":\"${spec.export.aspect_ratio}\",\"width\":${out_info.width},\"height\":${out_info.height},\"duration_ms\":${out_info.duration_ms}}"
+    emit_export_otel_span(spec.export.otel_log_path, "edit.export_short", "ok", elapsed_ms, attrs)
+    .Ok(ShortsExportResult {
+        output_path: spec.export.output_path.clone(),
+        width: out_info.width,
+        height: out_info.height,
+        duration_ms: out_info.duration_ms,
+        file_bytes: out_info.file_bytes,
+        aspect_ratio: spec.export.aspect_ratio.clone(),
+        loudness_normalized: spec.export.normalize_loudness,
+        captions_burned: !ass_path.is_empty(),
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+/// Validates and executes a `TimelineSpec` end-to-end into a rendered MP4 deliverable
+/// in a single fused `-filter_complex` pass with fast `-ss/-t` input seeking.
+pub fn render_timeline(
+    spec: TimelineSpec,
+) -> Result<ShortsExportResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    let _ = validate_timeline(spec)?
+    let _ = validate_audio_layer_files(spec.audio_layers.view_of(), spec.export.output_path)?
+    let (segs, any_audio) = resolve_timeline_segments(spec.clips.view_of(), spec.export.output_path)?
+    let temps: Vec<str> = []
+    defer { cleanup_all_temps(temps.view_of()) }
+    let ass_path = resolve_timeline_ass(spec, mut temps)?
+    if spec.audio_layers.is_empty() {
+        let plan = make_plan_from_timeline(spec, ass_path, spec.export.output_path, spec.export.normalize_loudness, spec.export.otel_log_path)
+        return execute_fused_export(segs.view_of(), plan, any_audio, t0)
+    }
+    let fused_tmp = make_temp_file_path("fused", "mp4")?
+    temps.push(fused_tmp.clone())
+    let base_plan = make_plan_from_timeline(spec, ass_path, fused_tmp, false, "")
+    let _ = execute_fused_export(segs.view_of(), base_plan, any_audio, t0)?
+    finish_layered_timeline(spec, fused_tmp, ass_path, t0, mut temps)
+}

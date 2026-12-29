@@ -1,0 +1,144 @@
+/// Shared CLI argument parsing, safe file loading, and JSON envelope helpers.
+namespace hollyblood.cli
+
+@derive(std.Json, Eq, Show)
+pub struct CliErrorEnvelope {
+    pub ok: bool = false
+    pub error_code: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VersionPayload {
+    pub ok: bool = true
+    pub name: str = "hollyblood"
+    pub version: str = ""
+    pub toolchain: str = "0.0.23"
+    pub headless: bool = true
+    pub packages: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DoctorPayload {
+    pub ok: bool = false
+    pub name: str = "hollyblood"
+    pub version: str = ""
+    pub headless: bool = true
+    pub ffmpeg_ready: bool = false
+    pub ffmpeg_path: str = ""
+    pub ffprobe_path: str = ""
+    pub motion_templates: u64 = 0u64
+    pub gen_adapters: u64 = 0u64
+    pub bloodshot_commit: str = ""
+}
+
+pub fn err_json(code: str, msg: str) -> (u8, str) {
+    let safe_msg = hollyblood.gen.sanitize_output(msg)
+    let body = std.json.encode(CliErrorEnvelope {
+        ok: false,
+        error_code: code.clone(),
+        error: safe_msg,
+    })
+    (1u8, body)
+}
+
+pub fn flag_str(args: [str], name: str, default_val: str) -> str {
+    let i: u64 = 0u64
+    while i < args.len {
+        if args[i] == name && (i + 1u64) < args.len {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    default_val.clone()
+}
+
+pub fn flag_bool(args: [str], name: str) -> bool {
+    let i: u64 = 0u64
+    while i < args.len {
+        if args[i] == name { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn flag_u32(args: [str], name: str, default_val: u32) -> Result<u32, str> {
+    let raw = flag_str(args, name, "")
+    if raw.trim().is_empty() { return .Ok(default_val) }
+    let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+    match parsed {
+        .Some(v) => {
+            if v > 4_294_967_295u64 { return .Err("${name} out of u32 range") }
+            .Ok(v.to_u32())
+        }
+        .None => .Err("invalid unsigned integer for ${name}: ${raw}")
+    }
+}
+
+pub fn flag_u64(args: [str], name: str, default_val: u64) -> Result<u64, str> {
+    let raw = flag_str(args, name, "")
+    if raw.trim().is_empty() { return .Ok(default_val) }
+    let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+    match parsed {
+        .Some(v) => .Ok(v)
+        .None => .Err("invalid u64 for ${name}: ${raw}")
+    }
+}
+
+pub fn flag_i64(args: [str], name: str, default_val: i64) -> Result<i64, str> {
+    let raw = flag_str(args, name, "")
+    if raw.trim().is_empty() { return .Ok(default_val) }
+    let parsed: Option<i64> = try std.num.parse_i64(raw.trim())
+    match parsed {
+        .Some(v) => .Ok(v)
+        .None => .Err("invalid i64 for ${name}: ${raw}")
+    }
+}
+
+pub fn flag_f64(args: [str], name: str, default_val: f64) -> Result<f64, str> {
+    let raw = flag_str(args, name, "")
+    if raw.trim().is_empty() { return .Ok(default_val) }
+    match try std.num.parse_f64(raw.trim()) {
+        .Ok(v) => {
+            if !std.f64.is_finite(v) { return .Err("${name} must be finite") }
+            .Ok(v)
+        }
+        .Err(_) => .Err("invalid float for ${name}: ${raw}")
+    }
+}
+
+priv const MAX_SPEC_FILE_BYTES: u64 = 2_097_152u64
+
+/// Reads a spec-sized text file. Only regular files (symlinks followed) are read: a FIFO,
+/// `/dev/zero` or `/dev/stdin` would block or stream forever. A file whose size reads as 0 is
+/// treated as empty without reading, so procfs streams such as `/proc/self/pagemap` stay bounded.
+pub fn read_safe_text_file(path: str, label: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !hollyblood.edit.is_safe_media_path(path) {
+        return .Err("unsafe ${label} path")
+    }
+    let st = match try std.sys.Fs.stat(path) {
+        .Ok(s) => s
+        .Err(_) => return .Err("failed reading ${label}: ${path}")
+    }
+    if !(st.kind is .File) { return .Err("${label} is not a regular file: ${path}") }
+    if st.len == 0u64 { return .Ok("") }
+    let sz = st.len
+    if sz > MAX_SPEC_FILE_BYTES {
+        return .Err("${label} exceeds max size of ${MAX_SPEC_FILE_BYTES} bytes")
+    }
+    let read_opt: Option<str> = try std.sys.Fs.read_text(path)
+    match read_opt {
+        .Some(txt) => .Ok(txt)
+        .None => .Err("failed reading ${label}: ${path}")
+    }
+}
+
+pub fn slice_args(args: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < args.len {
+        out.push(args[i].clone())
+        i += 1u64
+    }
+    out
+}

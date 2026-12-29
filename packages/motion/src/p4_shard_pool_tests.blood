@@ -1,0 +1,204 @@
+/// Phase 4 tests: CPU-list parsing, worker sizing, self-exec argv, worker-binary guard, and a
+/// real concurrent pool run over FFmpeg jobs whose duration is fixed by `-re` input pacing.
+namespace hollyblood.motion
+
+priv fn p4_paced_ffmpeg_argv(seconds: str) -> Vec<str> {
+    [
+        "-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi",
+        "-i", "color=c=black:size=32x32:rate=10:d=${seconds}", "-f", "null", "-",
+    ]
+}
+
+test "p4_pool: cpu list parsing covers ranges, singles and junk" {
+    assert parse_cpu_list_count("0-7\n") == 8u64
+    assert parse_cpu_list_count("0") == 1u64
+    assert parse_cpu_list_count("0-3,6,8-9") == 7u64
+    assert parse_cpu_list_count("") == 0u64
+    assert parse_cpu_list_count("5-2") == 0u64
+}
+
+test "p4_pool: worker sizing honours request, cpus, job count and hard cap" {
+    assert resolve_pool_workers(0u64, 4u64, 8u64) == 4u64
+    assert resolve_pool_workers(0u64, 16u64, 8u64) == 8u64
+    assert resolve_pool_workers(2u64, 16u64, 8u64) == 2u64
+    assert resolve_pool_workers(0u64, 3u64, 0u64) == 1u64
+    assert resolve_pool_workers(500u64, 64u64, 8u64) == SHARD_POOL_MAX_WORKERS
+    assert resolve_pool_workers(4u64, 0u64, 8u64) == 0u64
+}
+
+test "p4_pool: shard worker argv targets the render-range verbs" {
+    let shard = RenderShardSpec { shard_idx: 1u64, start_frame: 10u64, end_frame: 20u64, output_path: "/tmp/s/shard_0001.mp4" }
+    let film = build_shard_worker_argv("film", "/tmp/s/shard_spec.json", shard)
+    assert film.len() == 11u64
+    assert film[0u64] == "film" && film[1u64] == "shards" && film[2u64] == "render-range"
+    assert film[3u64] == "--spec" && film[4u64] == "/tmp/s/shard_spec.json"
+    assert film[6u64] == "10" && film[8u64] == "20" && film[10u64] == "/tmp/s/shard_0001.mp4"
+    let motion = build_shard_worker_argv("motion", "/tmp/s/shard_spec.json", shard)
+    assert motion.len() == 10u64
+    assert motion[0u64] == "motion" && motion[1u64] == "render-range"
+}
+
+test "p4_pool: only a binary named hollyblood may be re-executed as a worker" {
+    assert check_worker_bin("/usr/local/bin/hollyblood") == .Ok("/usr/local/bin/hollyblood")
+    assert check_worker_bin("hollyblood") is .Ok(_)
+    assert check_worker_bin("/tmp/blood-test-runner") is .Err(_)
+    assert check_worker_bin("/tmp/hollyblood-motion-tests") is .Err(_)
+    assert check_worker_bin("  ") is .Err(_)
+}
+
+test "p4_pool: local_parallel mode parses and names round-trip" {
+    assert parse_shard_exec_mode("local_parallel") == .Ok(ShardExecMode.LocalParallel)
+    assert parse_shard_exec_mode("parallel") == .Ok(ShardExecMode.LocalParallel)
+    assert shard_exec_mode_name(ShardExecMode.LocalParallel) == "local_parallel"
+}
+
+test "p4_pool: rejects shells, metacharacters and empty job lists before spawning" {
+    provide { std.sys.Host } {
+        let .Ok(ff) = resolve_ffmpeg_bin() else { assert false; return }
+        let empty: Vec<Vec<str>> = []
+        assert execute_shard_pool(ff, empty.view_of(), ShardPoolOptions {}) is .Err(_)
+        let too_long: Vec<Vec<str>> = [["-version"]]
+        assert execute_shard_pool(ff, too_long.view_of(), ShardPoolOptions { job_timeout_ms: 86_400_001u64 }) is .Err(_)
+        let sh_jobs: Vec<Vec<str>> = [["-c", "true"]]
+        assert execute_shard_pool("/bin/sh", sh_jobs.view_of(), ShardPoolOptions {}) is .Err(_)
+        let meta_jobs: Vec<Vec<str>> = [["-i", "x; rm -rf /tmp/nothing"]]
+        assert execute_shard_pool(ff, meta_jobs.view_of(), ShardPoolOptions {}) is .Err(_)
+    }
+}
+
+test "p4_pool: four paced jobs run concurrently, two workers take two waves" {
+    provide { std.sys.Host } {
+        let .Ok(ff) = resolve_ffmpeg_bin() else { assert false; return }
+        let jobs: Vec<Vec<str>> = []
+        let k: u64 = 0u64
+        while k < 4u64 {
+            jobs.push(p4_paced_ffmpeg_argv("2"))
+            k += 1u64
+        }
+        let par = execute_shard_pool(ff, jobs.view_of(), ShardPoolOptions { max_workers: 4u64 })
+        assert par is .Ok(_)
+        if par is .Ok(rep) {
+            assert rep.workers == 4u64 && rep.waves == 1u64 && rep.peak_concurrency == 4u64
+            assert rep.outcomes.len() == 4u64
+            let i: u64 = 0u64
+            while i < 4u64 {
+                assert rep.outcomes[i].index == i
+                assert rep.outcomes[i].ok
+                assert rep.outcomes[i].exit_code == 0i32
+                // every job was started well before any single paced job could finish
+                assert rep.outcomes[i].spawn_offset_ms < 1_000u64
+                // ffmpeg -re allows a ~0.5 s initial burst, so a 2 s paced job takes >= ~1.4 s
+                assert rep.outcomes[i].elapsed_ms >= 1_000u64
+                i += 1u64
+            }
+            // A host may independently throttle FFmpeg. Assert actual overlap
+            // of worker lifetimes rather than a deadline on a shared encoder.
+            let aggregate: u64 = 0u64
+            for outcome in rep.outcomes { aggregate += outcome.elapsed_ms }
+            assert rep.wall_ms < aggregate
+        }
+        let two = execute_shard_pool(ff, jobs.view_of(), ShardPoolOptions { max_workers: 2u64 })
+        assert two is .Ok(_)
+        if two is .Ok(rep2) {
+            assert rep2.workers == 2u64 && rep2.waves == 2u64 && rep2.peak_concurrency == 2u64
+            assert rep2.wall_ms >= 2_000u64
+        }
+    }
+}
+
+test "p4_pool: a failing job is reported with its exit code and stdout" {
+    provide { std.sys.Host } {
+        let .Ok(ff) = resolve_ffmpeg_bin() else { assert false; return }
+        let jobs: Vec<Vec<str>> = [
+            p4_paced_ffmpeg_argv("0.2"),
+            ["-hide_banner", "-loglevel", "error", "-i", "/nonexistent/hb-p4-missing.mp4", "-f", "null", "-"],
+        ]
+        let res = execute_shard_pool(ff, jobs.view_of(), ShardPoolOptions { max_workers: 2u64 })
+        assert res is .Ok(_)
+        if res is .Ok(rep) {
+            assert rep.outcomes[0u64].ok
+            assert !rep.outcomes[1u64].ok
+            assert rep.outcomes[1u64].exit_code != 0i32
+            assert rep.outcomes[1u64].error.contains("shard job 1")
+        }
+    }
+}
+
+priv const POOL_LEAK_CANARY: str = "sk-hbpoolleakcanary9876543210"
+
+priv layer PoolLeakEnv: std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> std.Option<str> {
+        if name == "OPENAI_API_KEY" { return .Some(POOL_LEAK_CANARY) }
+        std.sys.Env.var(name)
+    }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
+        if name == "OPENAI_API_KEY" {
+            let b = std.bytes.of_str(POOL_LEAK_CANARY)
+            return .Some(std.bytes.Bytes.from_vec(move b))
+        }
+        std.sys.Env.var_bytes(name)
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let out = std.sys.Env.vars_bytes()
+        let k1 = std.bytes.of_str("OPENAI_API_KEY")
+        let v1 = std.bytes.of_str(POOL_LEAK_CANARY)
+        out.push(std.sys.EnvEntryBytes { key: std.bytes.Bytes.from_vec(move k1), value: std.bytes.Bytes.from_vec(move v1) })
+        let k2 = std.bytes.of_str("HB_POOL_ENV_MARK")
+        let v2 = std.bytes.of_str("pool-scrubbed-ok")
+        out.push(std.sys.EnvEntryBytes { key: std.bytes.Bytes.from_vec(move k2), value: std.bytes.Bytes.from_vec(move v2) })
+        out
+    }
+    fn arg(i: u64) -> std.Option<str> { std.sys.Env.arg(i) }
+    fn arg_bytes(i: u64) -> std.Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+test "p4_pool: workers receive scrubbed env without provider secrets" {
+    provide { std.sys.Host } {
+        let jobs: Vec<Vec<str>> = [[], []]
+        let res = provide { PoolLeakEnv } {
+            execute_shard_pool("printenv", jobs.view_of(), ShardPoolOptions { max_workers: 2u64 })
+        }
+        let .Ok(rep) = res else { assert false; return }
+        assert rep.outcomes.len() == 2u64
+        for o in rep.outcomes {
+            assert o.ok
+            assert o.stdout.contains("HB_POOL_ENV_MARK=pool-scrubbed-ok")
+            assert !o.stdout.contains(POOL_LEAK_CANARY)
+            assert !o.stdout.contains("OPENAI_API_KEY")
+        }
+    }
+}
+
+test "p4_pool: timeout aborts slow worker while siblings succeed in order" {
+    provide { std.sys.Host } {
+        let jobs: Vec<Vec<str>> = [["0.02"], ["5"], ["0.02"]]
+        let res = execute_shard_pool("sleep", jobs.view_of(), ShardPoolOptions { max_workers: 2u64, job_timeout_ms: 200u64 })
+        let .Ok(rep) = res else { assert false; return }
+        assert rep.outcomes.len() == 3u64
+        assert rep.outcomes[0u64].ok && !rep.outcomes[0u64].timed_out
+        assert !rep.outcomes[1u64].ok && rep.outcomes[1u64].timed_out && rep.outcomes[1u64].error.contains("timed out")
+        assert rep.outcomes[2u64].ok && !rep.outcomes[2u64].timed_out
+        assert rep.wall_ms < 2_500u64
+    }
+}
+
+test "p4_pool: bench asymmetric pool throughput" {
+    provide { std.sys.Host } {
+        let jobs: Vec<Vec<str>> = [["0.24"], ["0.04"], ["0.04"], ["0.04"], ["0.04"], ["0.04"]]
+        let walls: Vec<u64> = []
+        let r: u64 = 0u64
+        while r < 3u64 {
+            let .Ok(rep) = execute_shard_pool("sleep", jobs.view_of(), ShardPoolOptions { max_workers: 2u64 }) else { assert false; return }
+            assert rep.outcomes.len() == 6u64
+            let i: u64 = 0u64
+            while i < 6u64 {
+                assert rep.outcomes[i].index == i && rep.outcomes[i].ok
+                i += 1u64
+            }
+            walls.push(rep.wall_ms)
+            r += 1u64
+        }
+        std.sys.Stdio.eprintln("BENCH p4_pool asymmetric6 w2 wall_ms=${walls[0u64]},${walls[1u64]},${walls[2u64]}")
+    }
+}

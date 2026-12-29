@@ -1,0 +1,504 @@
+namespace hollyblood.edit
+
+pub const MAX_AUDIO_OFFSET_MS: u64 = 3_600_000u64
+
+@derive(Eq, Show)
+pub enum BeatAudioStyle {
+    PulseMinimal
+    CinemaRiser
+    PercussivePromo
+}
+
+/// Parses a procedural beat-grid style name (case-insensitive) into `BeatAudioStyle`.
+pub fn parse_beat_audio_style(name: str) -> Result<BeatAudioStyle, str> {
+    let key = hollyblood.core.ascii_lower_trim(name)
+    match key {
+        "pulse" | "pulseminimal" | "pulse_minimal" | "pulse-minimal" => .Ok(.PulseMinimal)
+        "cinema" | "riser" | "cinemariser" | "cinema_riser" | "cinema-riser" => .Ok(.CinemaRiser)
+        "percussive" | "promo" | "percussivepromo" | "percussive_promo" | "percussive-promo" => .Ok(.PercussivePromo)
+        _ => .Err("unsupported beat audio style: ${name}")
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BeatAudioSpec {
+    pub bpm: f64 = 120.0
+    pub beats_per_bar: u32 = 4u32
+    pub duration_ms: u64 = 4000u64
+    pub sample_rate: u32 = 48000u32
+    pub style: str = "percussive_promo"
+    pub include_foley_clicks: bool = true
+    pub target_lufs: f64 = -14.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BeatAudioResult {
+    pub output_path: str
+    pub bpm: f64
+    pub duration_ms: u64
+    pub beat_count: u32
+    pub file_bytes: u64
+    pub loudness: LoudnessReport
+    pub elapsed_ms: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DuckedMixRequest {
+    pub video_or_dialogue_path: str
+    pub music_bed_path: str
+    pub output_path: str
+    pub music_gain_db: f64 = -6.0
+    pub duck_threshold: f64 = 0.03
+    pub duck_ratio: f64 = 8.0
+    pub attack_ms: f64 = 20.0
+    pub release_ms: f64 = 250.0
+    pub normalize_loudness: bool = true
+    pub target_lufs: f64 = -14.0
+    pub true_peak_dbtp: f64 = -1.5
+    pub lra: f64 = 11.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DuckedMixResult {
+    pub output_path: str
+    pub duration_ms: u64
+    pub file_bytes: u64
+    pub ducked: bool
+    pub loudness_normalized: bool
+    pub loudness: LoudnessReport
+    pub elapsed_ms: u64
+}
+
+/// Validates procedural beat-grid synthesis parameters with strict safety bounds.
+pub fn validate_beat_audio_spec(spec: BeatAudioSpec) -> Result<bool, str> {
+    if !std.f64.is_finite(spec.bpm) || spec.bpm < 40.0 || spec.bpm > 240.0 {
+        return .Err("bpm must be in [40.0, 240.0]")
+    }
+    if spec.beats_per_bar < 1u32 || spec.beats_per_bar > 12u32 {
+        return .Err("beats_per_bar must be in 1..=12")
+    }
+    if spec.duration_ms < 250u64 || spec.duration_ms > 120_000u64 {
+        return .Err("duration_ms must be in 250..=120000")
+    }
+    if spec.sample_rate != 44100u32 && spec.sample_rate != 48000u32 {
+        return .Err("sample_rate must be 44100 or 48000")
+    }
+    let _style = parse_beat_audio_style(spec.style)?
+    if !std.f64.is_finite(spec.target_lufs) || spec.target_lufs < -36.0 || spec.target_lufs > -5.0 {
+        return .Err("target_lufs must be in [-36.0, -5.0]")
+    }
+    .Ok(true)
+}
+
+priv fn format_fixed3(val: f64) -> str {
+    let clamped = if !std.f64.is_finite(val) || val < 0.001 { 0.001 } else { val }
+    let ms = std.f64.round(clamped * 1000.0).to_u64()
+    let safe_ms = if ms == 0u64 { 1u64 } else { ms }
+    format_ms_seconds(safe_ms)
+}
+
+priv fn style_harmonic_expr(style: BeatAudioStyle, beat_s: str, dur_s: str) -> str {
+    match style {
+        .PulseMinimal => "+0.22*sin(2*PI*110*t)+0.12*sin(2*PI*220*t)"
+        .CinemaRiser => "+0.26*(t/${dur_s})*sin(2*PI*(90+240*(t/${dur_s}))*t)+0.18*sin(2*PI*55*t)"
+        .PercussivePromo => "+0.28*sin(2*PI*65*mod(t,${beat_s}))*exp(-18*mod(t,${beat_s}))+0.28*sin(2*PI*110*t)*exp(-4*mod(t,${beat_s}))+0.18*sin(2*PI*165*t)"
+    }
+}
+
+/// Builds a deterministic FFmpeg `aevalsrc` beat-grid audio filtergraph (FFmpeg 6/7/8 safe)
+/// with downbeat kick transient, optional hi-hat/foley clicks, harmonic bed, lowpass, and limiter.
+pub fn build_beat_grid_audio_filter(spec: BeatAudioSpec) -> str {
+    let bpm = if std.f64.is_finite(spec.bpm) && spec.bpm >= 40.0 && spec.bpm <= 240.0 { spec.bpm } else { 120.0 }
+    let bpb = if spec.beats_per_bar >= 1u32 && spec.beats_per_bar <= 12u32 { spec.beats_per_bar } else { 4u32 }
+    let dur_ms = if spec.duration_ms >= 250u64 && spec.duration_ms <= 120_000u64 { spec.duration_ms } else { 4000u64 }
+    let sr = if spec.sample_rate == 44100u32 || spec.sample_rate == 48000u32 { spec.sample_rate } else { 48000u32 }
+    let style: BeatAudioStyle = match parse_beat_audio_style(spec.style) {
+        .Ok(s) => s
+        .Err(_) => BeatAudioStyle.PercussivePromo
+    }
+
+    let beat_s = format_fixed3(60.0 / bpm)
+    let bar_s = format_fixed3((60.0 / bpm) * bpb.to_f64())
+    let dur_s = format_ms_seconds(dur_ms)
+
+    let expr = "0.45*sin(2*PI*(55+95*exp(-22*mod(t,${bar_s})))*mod(t,${bar_s}))*exp(-14*mod(t,${bar_s}))"
+    if spec.include_foley_clicks {
+        expr.push("+0.18*(sin(2*PI*3100*mod(t,${beat_s}))+0.7*sin(2*PI*5300*mod(t,${beat_s})))*exp(-55*mod(t,${beat_s}))")
+    }
+    expr.push(style_harmonic_expr(style, beat_s, dur_s))
+    "aevalsrc='${expr}':s=${sr}:d=${dur_s}:c=mono,aformat=channel_layouts=stereo,lowpass=f=12000,acompressor=threshold=0.18:ratio=4:attack=5:release=80:makeup=2,alimiter=limit=0.85[aout]"
+}
+
+priv fn audio_output_codec_args(out_path: str, sample_rate: u32) -> Result<Vec<str>, str> {
+    let lower = hollyblood.core.ascii_lower_trim(out_path)
+    if lower.ends_with(".wav") {
+        return .Ok(["-c:a", "pcm_s16le", "-ar", "${sample_rate}", "-ac", "2", out_path.clone()])
+    }
+    if lower.ends_with(".m4a") || lower.ends_with(".aac") {
+        return .Ok(["-c:a", "aac", "-ar", "${sample_rate}", "-ac", "2", "-b:a", "192k", "-movflags", "+faststart", out_path.clone()])
+    }
+    if lower.ends_with(".mp3") {
+        return .Ok(["-c:a", "libmp3lame", "-ar", "${sample_rate}", "-ac", "2", "-b:a", "192k", out_path.clone()])
+    }
+    .Err("unsupported output audio extension (expected .wav, .m4a, .aac, or .mp3): ${out_path}")
+}
+
+priv fn fallback_loudness_report(target_lufs: f64, true_peak_dbtp: f64, lra: f64) -> LoudnessReport {
+    LoudnessReport {
+        input_i: target_lufs,
+        input_tp: true_peak_dbtp,
+        input_lra: lra,
+        input_thresh: -70.0,
+        target_offset: 0.0,
+        in_range: is_lufs_in_range(target_lufs),
+    }
+}
+
+priv fn measure_post_loudness(
+    path: str,
+    target_lufs: f64,
+    true_peak_dbtp: f64,
+    lra: f64,
+) -> LoudnessReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    match measure_loudness(path) {
+        .Ok(rep) => rep
+        .Err(_) => fallback_loudness_report(target_lufs, true_peak_dbtp, lra)
+    }
+}
+
+/// Synthesizes a deterministic procedural beat-grid audio track offline and masters it
+/// to `spec.target_lufs` (default `-14.0 LUFS`) via 2-pass BS.1770 `loudnorm`.
+pub fn synthesize_beat_audio(
+    spec: BeatAudioSpec,
+    out_audio_path: str,
+) -> Result<BeatAudioResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    if !is_safe_media_path(out_audio_path) {
+        return .Err("unsafe out_audio_path")
+    }
+    let _ = validate_beat_audio_spec(spec)?
+    let out_codec = audio_output_codec_args(out_audio_path, spec.sample_rate)?
+
+    let tmp_raw = make_temp_file_path("beat_raw", "wav")?
+    let synth_fc = build_beat_grid_audio_filter(spec)
+    let raw_res = run_ffmpeg_with_script(
+        ["-y", "-loglevel", "error"],
+        "-/filter_complex",
+        synth_fc,
+        ["-map", "[aout]", "-c:a", "pcm_s16le", "-ar", "${spec.sample_rate}", "-ac", "2", tmp_raw.clone()],
+        DEFAULT_FFMPEG_TIMEOUT_MS,
+    )
+    if !raw_res.ok {
+        cleanup_temp_file(tmp_raw)
+        return .Err("ffmpeg beat synthesis failed: ${raw_res.stderr.trim()} ${raw_res.blocked_reason}")
+    }
+
+    let loud_af = resolve_loudnorm_filter(tmp_raw, spec.target_lufs, MAX_TRUE_PEAK_DBTP, TARGET_LRA)
+    let master_res = run_ffmpeg_with_script(
+        ["-y", "-loglevel", "error", "-i", tmp_raw.clone()],
+        "-/filter:a",
+        loud_af,
+        out_codec.view_of(),
+        DEFAULT_FFMPEG_TIMEOUT_MS,
+    )
+    cleanup_temp_file(tmp_raw)
+    if !master_res.ok {
+        return .Err("ffmpeg beat loudness master failed: ${master_res.stderr.trim()} ${master_res.blocked_reason}")
+    }
+
+    let loudness = measure_post_loudness(out_audio_path, spec.target_lufs, MAX_TRUE_PEAK_DBTP, TARGET_LRA)
+    let probed_ms = probe_duration_ms(out_audio_path).ok() ?? spec.duration_ms
+    let raw_beats = std.f64.floor((spec.duration_ms.to_f64() / 1000.0) * (spec.bpm / 60.0)).to_u32()
+    let beat_count = if raw_beats == 0u32 { 1u32 } else { raw_beats }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+
+    .Ok(BeatAudioResult {
+        output_path: out_audio_path.clone(),
+        bpm: spec.bpm,
+        duration_ms: probed_ms,
+        beat_count: beat_count,
+        file_bytes: fs_file_size(out_audio_path),
+        loudness: loudness,
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+priv fn validate_ducked_mix_params(req: DuckedMixRequest) -> Result<bool, str> {
+    if !std.f64.is_finite(req.music_gain_db) || req.music_gain_db < -60.0 || req.music_gain_db > 24.0 {
+        return .Err("music_gain_db must be in [-60.0, 24.0]")
+    }
+    if !std.f64.is_finite(req.duck_threshold) || req.duck_threshold < 0.001 || req.duck_threshold > 1.0 {
+        return .Err("duck_threshold must be in [0.001, 1.0]")
+    }
+    if !std.f64.is_finite(req.duck_ratio) || req.duck_ratio < 1.0 || req.duck_ratio > 20.0 {
+        return .Err("duck_ratio must be in [1.0, 20.0]")
+    }
+    if !std.f64.is_finite(req.attack_ms) || req.attack_ms < 0.01 || req.attack_ms > 2000.0 {
+        return .Err("attack_ms must be in [0.01, 2000.0]")
+    }
+    if !std.f64.is_finite(req.release_ms) || req.release_ms < 0.01 || req.release_ms > 9000.0 {
+        return .Err("release_ms must be in [0.01, 9000.0]")
+    }
+    if !std.f64.is_finite(req.target_lufs) || req.target_lufs < -36.0 || req.target_lufs > -5.0 {
+        return .Err("target_lufs must be in [-36.0, -5.0]")
+    }
+    if !std.f64.is_finite(req.true_peak_dbtp) || req.true_peak_dbtp < -9.0 || req.true_peak_dbtp > 0.0 {
+        return .Err("true_peak_dbtp must be in [-9.0, 0.0]")
+    }
+    if !std.f64.is_finite(req.lra) || req.lra < 1.0 || req.lra > 20.0 {
+        return .Err("lra must be in [1.0, 20.0]")
+    }
+    .Ok(true)
+}
+
+priv fn safe_f64_in(val: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if !std.f64.is_finite(val) || val < lo || val > hi { return fallback }
+    val
+}
+
+/// Returns true iff `expr` is a strictly safe `loudnorm=...` filter clause with no filtergraph chaining.
+pub fn is_safe_loudnorm_expr(expr: str) -> bool {
+    let trimmed = expr.trim()
+    if trimmed.is_empty() { return true }
+    if !trimmed.starts_with("loudnorm=") || trimmed.len() > 256u64 { return false }
+    let bs: [u8] = trimmed
+    let i: u64 = 9u64
+    while i < bs.len {
+        let b = bs[i]
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_' || b == '=' || b == '.' || b == ':' || b == '-'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Builds a sidechain auto-ducking `-filter_complex` expression that splits `[0:a]` into
+/// dialogue + sidechain key, gains `[1:a]`, ducks with `sidechaincompress`, mixes with `amix`,
+/// and chains optional `-14 LUFS` `loudnorm` onto `[aout]`.
+pub fn build_sidechain_duck_filter(req: DuckedMixRequest, loudnorm_expr: str) -> str {
+    let gain = safe_f64_in(req.music_gain_db, -60.0, 24.0, -6.0)
+    let thresh = safe_f64_in(req.duck_threshold, 0.001, 1.0, 0.03)
+    let ratio = safe_f64_in(req.duck_ratio, 1.0, 20.0, 8.0)
+    let attack = safe_f64_in(req.attack_ms, 0.01, 2000.0, 20.0)
+    let release = safe_f64_in(req.release_ms, 0.01, 9000.0, 250.0)
+    let base = "[0:a]asplit=2[dlg][sc];[1:a]volume=${gain}dB[bed];[bed][sc]sidechaincompress=threshold=${thresh}:ratio=${ratio}:attack=${attack}:release=${release}[ducked];[dlg][ducked]amix=inputs=2:duration=first:normalize=0[mixed]"
+    let ln = loudnorm_expr.trim()
+    if ln.is_empty() || !is_safe_loudnorm_expr(ln) {
+        return "${base};[mixed]anull[aout]"
+    }
+    "${base};[mixed]${ln}[aout]"
+}
+
+priv fn build_mix_output_args(output_path: str, has_video: bool, video_input_map: bool) -> Vec<str> {
+    if has_video {
+        let args: Vec<str> = []
+        if video_input_map {
+            args.push("-map")
+            args.push("0:v:0")
+        }
+        args.push("-map")
+        args.push("[aout]")
+        args.push("-c:v")
+        args.push("copy")
+        args.push("-c:a")
+        args.push("aac")
+        args.push("-ar")
+        args.push("48000")
+        args.push("-b:a")
+        args.push("192k")
+        args.push("-movflags")
+        args.push("+faststart")
+        args.push(output_path.clone())
+        return args
+    }
+    let lower = hollyblood.core.ascii_lower_trim(output_path)
+    if lower.ends_with(".wav") {
+        return ["-map", "[aout]", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", output_path.clone()]
+    }
+    if lower.ends_with(".mp3") {
+        return ["-map", "[aout]", "-c:a", "libmp3lame", "-ar", "48000", "-b:a", "192k", output_path.clone()]
+    }
+    ["-map", "[aout]", "-c:a", "aac", "-ar", "48000", "-b:a", "192k", "-movflags", "+faststart", output_path.clone()]
+}
+
+priv fn run_ducked_loudnorm_pass(
+    req: DuckedMixRequest,
+    has_video: bool,
+    tmp_mixed: str,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let loud_expr = resolve_loudnorm_filter(tmp_mixed, req.target_lufs, req.true_peak_dbtp, req.lra)
+    if has_video {
+        let fc = "[1:a]${loud_expr}[aout]"
+        let post = build_mix_output_args(req.output_path, true, true)
+        let res = run_ffmpeg_with_script(
+            ["-y", "-loglevel", "error", "-i", req.video_or_dialogue_path.clone(), "-i", tmp_mixed.clone()],
+            "-/filter_complex",
+            fc,
+            post.view_of(),
+            DEFAULT_FFMPEG_TIMEOUT_MS,
+        )
+        if !res.ok {
+            return .Err("ffmpeg ducked video loudnorm failed: ${res.stderr.trim()} ${res.blocked_reason}")
+        }
+        return .Ok(true)
+    }
+    let fc = "[0:a]${loud_expr}[aout]"
+    let post = build_mix_output_args(req.output_path, false, false)
+    let res = run_ffmpeg_with_script(
+        ["-y", "-loglevel", "error", "-i", tmp_mixed.clone()],
+        "-/filter_complex",
+        fc,
+        post.view_of(),
+        DEFAULT_FFMPEG_TIMEOUT_MS,
+    )
+    if !res.ok {
+        return .Err("ffmpeg ducked audio loudnorm failed: ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    .Ok(true)
+}
+
+/// Mixes a dialogue/video track with a music bed using sidechain auto-ducking (`sidechaincompress`)
+/// and optional 2-pass `-14 LUFS` loudness mastering, preserving video via stream copy when present.
+pub fn mix_ducked_master(
+    req: DuckedMixRequest,
+) -> Result<DuckedMixResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    if !is_safe_media_path(req.video_or_dialogue_path)
+        || !is_safe_media_path(req.music_bed_path)
+        || !is_safe_media_path(req.output_path)
+    {
+        return .Err("unsafe path in mix_ducked_master")
+    }
+    if req.output_path == req.video_or_dialogue_path || req.output_path == req.music_bed_path {
+        return .Err("output_path must differ from input paths")
+    }
+    let _ = validate_ducked_mix_params(req)?
+
+    let dlg_info = probe_media_info(req.video_or_dialogue_path)?
+    if !dlg_info.has_audio {
+        return .Err("video_or_dialogue_path has no audio stream for sidechain ducking")
+    }
+    let bed_info = probe_media_info(req.music_bed_path)?
+    if !bed_info.has_audio {
+        return .Err("music_bed_path has no audio stream")
+    }
+
+    let duck_fc = build_sidechain_duck_filter(req, "")
+    let pre_inputs: [str; 9] = [
+        "-y", "-loglevel", "error",
+        "-i", req.video_or_dialogue_path.clone(),
+        "-stream_loop", "-1",
+        "-i", req.music_bed_path.clone(),
+    ]
+
+    if req.normalize_loudness {
+        let tmp_mixed = make_temp_file_path("duck_pre", "wav")?
+        let p1 = run_ffmpeg_with_script(
+            pre_inputs,
+            "-/filter_complex",
+            duck_fc,
+            ["-map", "[aout]", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", tmp_mixed.clone()],
+            DEFAULT_FFMPEG_TIMEOUT_MS,
+        )
+        if !p1.ok {
+            cleanup_temp_file(tmp_mixed)
+            return .Err("ffmpeg sidechain duck pass failed: ${p1.stderr.trim()} ${p1.blocked_reason}")
+        }
+        let p2 = run_ducked_loudnorm_pass(req, dlg_info.has_video, tmp_mixed)
+        cleanup_temp_file(tmp_mixed)
+        let _ = p2?
+    } else {
+        let post = build_mix_output_args(req.output_path, dlg_info.has_video, dlg_info.has_video)
+        let direct = run_ffmpeg_with_script(
+            pre_inputs,
+            "-/filter_complex",
+            duck_fc,
+            post.view_of(),
+            DEFAULT_FFMPEG_TIMEOUT_MS,
+        )
+        if !direct.ok {
+            return .Err("ffmpeg sidechain mix failed: ${direct.stderr.trim()} ${direct.blocked_reason}")
+        }
+    }
+
+    let out_info = probe_media_info(req.output_path)?
+    let loudness = measure_post_loudness(req.output_path, req.target_lufs, req.true_peak_dbtp, req.lra)
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+
+    .Ok(DuckedMixResult {
+        output_path: req.output_path.clone(),
+        duration_ms: out_info.duration_ms,
+        file_bytes: out_info.file_bytes,
+        ducked: true,
+        loudness_normalized: req.normalize_loudness,
+        loudness: loudness,
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+/// Builds a single audio-layer mix filtergraph (with optional `adelay` + `sidechaincompress` ducking).
+pub fn build_audio_layer_filter(layer: AudioLayer, base_has_audio: bool) -> str {
+    let gain = safe_f64_in(layer.gain_db, -60.0, 24.0, 0.0)
+    let offset = std.num.min<u64>(layer.offset_ms, MAX_AUDIO_OFFSET_MS)
+    let delay_prefix = if offset > 0u64 { "adelay=${offset}:all=1," } else { "" }
+    if !base_has_audio {
+        return "[1:a]${delay_prefix}volume=${gain}dB[aout]"
+    }
+    if layer.duck_under_speech {
+        return "[0:a]asplit=2[dlg][sc];[1:a]${delay_prefix}volume=${gain}dB[bed];[bed][sc]sidechaincompress=threshold=0.03:ratio=8.0:attack=20.0:release=250.0[ducked];[dlg][ducked]amix=inputs=2:duration=first:normalize=0[aout]"
+    }
+    "[1:a]${delay_prefix}volume=${gain}dB[bed];[0:a][bed]amix=inputs=2:duration=first:normalize=0[aout]"
+}
+
+/// Mixes a single `AudioLayer` (`offset_ms`, `gain_db`, `duck_under_speech`) onto `base_media_path`.
+pub fn apply_audio_layer_to_media(
+    base_media_path: str,
+    layer: AudioLayer,
+    out_media_path: str,
+) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !is_safe_media_path(base_media_path) || !is_safe_media_path(layer.source_path) || !is_safe_media_path(out_media_path) {
+        return .Err("unsafe path in apply_audio_layer_to_media")
+    }
+    if out_media_path == base_media_path || out_media_path == layer.source_path {
+        return .Err("out_media_path must differ from input paths")
+    }
+    if !std.f64.is_finite(layer.gain_db) || layer.gain_db < -60.0 || layer.gain_db > 24.0 {
+        return .Err("audio layer gain_db must be finite and in [-60.0, 24.0]")
+    }
+    if layer.offset_ms > MAX_AUDIO_OFFSET_MS {
+        return .Err("audio layer offset_ms exceeds max cap (${MAX_AUDIO_OFFSET_MS})")
+    }
+    if !fs_path_exists(layer.source_path) {
+        return .Err("audio layer file not found: ${layer.source_path}")
+    }
+    let base_info = probe_media_info(base_media_path)?
+    let fc = build_audio_layer_filter(layer, base_info.has_audio)
+    let post: Vec<str> = if base_info.has_video {
+        let args: Vec<str> = [
+            "-map", "0:v:0", "-map", "[aout]",
+            "-c:v", "copy",
+            "-c:a", "aac", "-ar", "48000", "-b:a", "192k",
+        ]
+        if !base_info.has_audio { args.push("-shortest") }
+        args.push("-movflags")
+        args.push("+faststart")
+        args.push(out_media_path.clone())
+        args
+    } else {
+        ["-map", "[aout]", "-c:a", "aac", "-ar", "48000", "-b:a", "192k", "-movflags", "+faststart", out_media_path.clone()]
+    }
+    let res = run_ffmpeg_with_script(
+        ["-y", "-loglevel", "error", "-i", base_media_path.clone(), "-i", layer.source_path.clone()],
+        "-/filter_complex",
+        fc,
+        post.view_of(),
+        DEFAULT_FFMPEG_TIMEOUT_MS,
+    )
+    if !res.ok {
+        return .Err("ffmpeg apply_audio_layer failed: ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    .Ok(res)
+}

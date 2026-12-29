@@ -1,0 +1,386 @@
+namespace hollyblood.edit
+
+priv layer OverrideEnv(
+    key: str,
+    val: str,
+    home: str,
+    path_env: str,
+): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> std.Option<str> {
+        if !key.is_empty() && name == key { return .Some(val.clone()) }
+        if !home.is_empty() && name == "HOME" { return .Some(home.clone()) }
+        if !path_env.is_empty() && name == "PATH" { return .Some(path_env.clone()) }
+        std.sys.Env.var(name)
+    }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
+        if !key.is_empty() && name == key {
+            let v = std.bytes.of_str(val.clone())
+            return .Some(std.bytes.Bytes.from_vec(move v))
+        }
+        if !home.is_empty() && name == "HOME" {
+            let v = std.bytes.of_str(home.clone())
+            return .Some(std.bytes.Bytes.from_vec(move v))
+        }
+        if !path_env.is_empty() && name == "PATH" {
+            let v = std.bytes.of_str(path_env.clone())
+            return .Some(std.bytes.Bytes.from_vec(move v))
+        }
+        std.sys.Env.var_bytes(name)
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let out = std.sys.Env.vars_bytes()
+        if !key.is_empty() {
+            let kb = std.bytes.of_str(key.clone())
+            let vb = std.bytes.of_str(val.clone())
+            out.push(std.sys.EnvEntryBytes {
+                key: std.bytes.Bytes.from_vec(move kb),
+                value: std.bytes.Bytes.from_vec(move vb),
+            })
+        }
+        out
+    }
+    fn arg(i: u64) -> std.Option<str> { std.sys.Env.arg(i) }
+    fn arg_bytes(i: u64) -> std.Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+priv fn make_exec_script(path: str, body: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let wrote = try { std.sys.write_text(path, body)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return false }
+    let chmod_bin = resolve_binary("chmod", "/bin/chmod")
+    if chmod_bin.is_empty() { return false }
+    bloodkit.proc.run_sandboxed(make_media_proc_policy(chmod_bin, 10_000u64), chmod_bin, ["755", path.clone()]).ok
+}
+
+test "cl-ea0e: resolve_binary_env honors valid override and falls back safely" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-bin-env-")?
+        defer { let _ = try td.close() }
+
+        let custom = std.path.join(td.path(), "my-ffmpeg")
+        assert make_exec_script(custom, "#!/bin/sh\necho custom-ok\n")
+        let fallback = resolve_binary("ffmpeg", "/usr/bin/ffmpeg")
+        assert !fallback.is_empty()
+
+        // Valid env override wins immediately
+        provide { OverrideEnv("EDDY_FFMPEG", custom.clone(), "", "") } {
+            assert resolve_binary_env("ffmpeg", "EDDY_FFMPEG", "/usr/bin/ffmpeg") == custom
+        }
+
+        // Symlinked executable override (e.g. Homebrew /usr/local/bin/ffmpeg -> Cellar) works too
+        let link_bin = std.path.join(td.path(), "ffmpeg-link")
+        assert symlink_path(custom, link_bin)
+        provide { OverrideEnv("EDDY_FFMPEG", link_bin.clone(), "", "") } {
+            assert resolve_binary_env("ffmpeg", "EDDY_FFMPEG", "/usr/bin/ffmpeg") == link_bin
+        }
+        assert run_ffmpeg_args_with_bin(link_bin, ["-version"], 10_000u64).ok
+
+        // Surrounding whitespace is trimmed
+        provide { OverrideEnv("EDDY_FFMPEG", "  ${custom}  ", "", "") } {
+            assert resolve_binary_env("ffmpeg", "EDDY_FFMPEG", "/usr/bin/ffmpeg") == custom
+        }
+
+        // Non-existent override falls back cleanly
+        let missing = std.path.join(td.path(), "no-such-bin")
+        provide { OverrideEnv("EDDY_FFMPEG", missing.clone(), "", "") } {
+            assert resolve_binary_env("ffmpeg", "EDDY_FFMPEG", "/usr/bin/ffmpeg") == fallback
+        }
+
+        // Directory override is rejected and falls back cleanly
+        provide { OverrideEnv("EDDY_FFMPEG", td.path(), "", "") } {
+            assert resolve_binary_env("ffmpeg", "EDDY_FFMPEG", "/usr/bin/ffmpeg") == fallback
+        }
+
+        // Unsafe shell/traversal overrides fall back cleanly
+        provide { OverrideEnv("EDDY_FFMPEG", "/tmp/../bin/sh", "", "") } {
+            assert resolve_binary_env("ffmpeg", "EDDY_FFMPEG", "/usr/bin/ffmpeg") == fallback
+        }
+        provide { OverrideEnv("EDDY_FFMPEG", "/usr/bin/ffmpeg;id", "", "") } {
+            assert resolve_binary_env("ffmpeg", "EDDY_FFMPEG", "/usr/bin/ffmpeg") == fallback
+        }
+
+        // Empty env key or empty env value falls back cleanly
+        assert resolve_binary_env("ffmpeg", "", "/usr/bin/ffmpeg") == fallback
+        provide { OverrideEnv("EDDY_FFMPEG", "   ", "", "") } {
+            assert resolve_binary_env("ffmpeg", "EDDY_FFMPEG", "/usr/bin/ffmpeg") == fallback
+        }
+
+        // Explicit binary runners honor custom binary and fail closed on invalid bin
+        let custom_res = run_ffmpeg_args_with_bin(custom, ["-version"], 10_000u64)
+        assert custom_res.ok
+        assert custom_res.stdout.contains("custom-ok")
+        assert !run_ffmpeg_args_with_bin("", ["-version"], 10_000u64).ok
+        assert !run_ffmpeg_args_with_bin(missing, ["-version"], 10_000u64).ok
+        assert !run_ffmpeg_args_with_bin(td.path(), ["-version"], 10_000u64).ok
+        assert !run_ffprobe_args_with_bin(missing, ["-version"], 10_000u64).ok
+    }
+}
+
+test "cl-ea0e: parse_rational_fps_milli exact fractions and probe_media_info fps_milli" {
+    assert parse_rational_fps_milli("30000/1001") == 29970u64
+    assert parse_rational_fps_milli("24000/1001") == 23976u64
+    assert parse_rational_fps_milli("60000/1001") == 59940u64
+    assert parse_rational_fps_milli("30/1") == 30000u64
+    assert parse_rational_fps_milli("25/1") == 25000u64
+    assert parse_rational_fps_milli("29.97") == 29970u64
+    assert parse_rational_fps_milli(" 30000 / 1001 ") == 29970u64
+    assert parse_rational_fps_milli("0/0") == 0u64
+    assert parse_rational_fps_milli("30/0") == 0u64
+    assert parse_rational_fps_milli("-30/1") == 0u64
+    assert parse_rational_fps_milli("") == 0u64
+    assert parse_rational_fps_milli("N/A") == 0u64
+
+    // Fallback from avg_frame_rate=0/0 to r_frame_rate in JSON probe cursor
+    let json_raw = std.bytes.of_str(r#"{"format":{"duration":"2.5"},"streams":[{"codec_type":"video","width":1920,"height":1080,"avg_frame_rate":"0/0","r_frame_rate":"24000/1001"}]}"#)
+    let (parsed_info, _) = parse_probe_json_cursor(std.json.Cursor.new(json_raw.view_of()), 1024u64, .Info)?
+    assert parsed_info.fps_milli == 23976u64
+    assert parsed_info.fps > 23.97 && parsed_info.fps < 23.98
+
+    // Live FFprobe verification on NTSC 30000/1001 and 24000/1001 and 30/1 clips
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-fps-milli-")?
+        defer { let _ = try td.close() }
+
+        let ntsc = std.path.join(td.path(), "ntsc.mp4")
+        let film = std.path.join(td.path(), "film.mp4")
+        let cfr30 = std.path.join(td.path(), "cfr30.mp4")
+        assert run_ffmpeg_args([
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30000/1001:duration=1",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", ntsc.clone(),
+        ], 30_000u64).ok
+        assert run_ffmpeg_args([
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24000/1001:duration=1",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", film.clone(),
+        ], 30_000u64).ok
+        assert run_ffmpeg_args([
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30:duration=1",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", cfr30.clone(),
+        ], 30_000u64).ok
+
+        let .Ok(i_ntsc) = probe_media_info(ntsc) else { assert false; return }
+        assert i_ntsc.fps_milli == 29970u64
+        assert i_ntsc.fps > 29.96 && i_ntsc.fps < 29.98
+
+        let .Ok(i_film) = probe_media_info(film) else { assert false; return }
+        assert i_film.fps_milli == 23976u64
+
+        let ffprobe_bin = resolve_binary_env("ffprobe", "EDDY_FFPROBE", "/usr/bin/ffprobe")
+        let .Ok(i_30) = probe_media_info_with_bin(ffprobe_bin, cfr30) else { assert false; return }
+        assert i_30.fps_milli == 30000u64
+    }
+}
+
+test "cl-ea0e: ProgressStream feed_progress_chunk handles split lines and runaway lines" {
+    assert parse_progress_line_ms("out_time_us=1500000") == .Some(1500u64)
+    assert parse_progress_line_ms("out_time_ms=1500000\n") == .Some(1500u64)
+    assert parse_progress_line_ms("  out_time_us=999 ") == .Some(0u64)
+    assert parse_progress_line_ms("out_time=00:00:01.500000") == .Some(1500u64)
+    assert parse_progress_line_ms("out_time_us=N/A").is_none()
+    assert parse_progress_line_ms("out_time_us=-23219").is_none()
+    assert parse_progress_line_ms("frame=12").is_none()
+    assert parse_progress_line_ms("").is_none()
+
+    let st = ProgressStream {}
+    assert feed_progress_chunk(mut st, "frame=10\nout_time_us=10000") == 0u64
+    assert st.done_ms == 0u64
+    assert feed_progress_chunk(mut st, "00\nprogress=cont") == 0u64
+    assert st.done_ms == 1000u64
+    assert feed_progress_chunk(mut st, "inue\nout_time_ms=2000000\nprogress=end\n") == 2u64
+    assert st.done_ms == 2000u64
+    assert st.blocks == 2u64
+    assert st.rest == ""
+
+    // Monotonic guard: lower timestamp does not regress done_ms
+    assert feed_progress_chunk(mut st, "out_time_us=500000\nprogress=continue\n") == 1u64
+    assert st.done_ms == 2000u64
+
+    // Runaway line > PROGRESS_MAX_LINE_BYTES is dropped instead of buffered
+    let st2 = ProgressStream {}
+    let long = "x"
+    while long.len() <= PROGRESS_MAX_LINE_BYTES { long.push(long.clone()) }
+    assert feed_progress_chunk(mut st2, long) == 0u64
+    assert st2.rest == ""
+    assert feed_progress_chunk(mut st2, "\nout_time_us=3000000\nprogress=end\n") == 1u64
+    assert st2.done_ms == 3000u64
+}
+
+priv fn progress_clip_args(out: str, secs: u64) -> Vec<str> {
+    [
+        "-hide_banner", "-nostdin", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=${secs}",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        out.clone(),
+    ]
+}
+
+test "cl-ea0e: live run_ffmpeg_progress reports rising ms, cancels cleanly, enforces timeout, and scrubs env" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-prog-live-")?
+        defer { let _ = try td.close() }
+
+        // 1. Live render with timeout_ms == 0u64 (no 180s cap) reports monotonic out_time_ms
+        let out_ok = std.path.join(td.path(), "ok.mp4")
+        let seen: Vec<u64> = []
+        let r_ok = run_ffmpeg_progress(progress_clip_args(out_ok, 3u64).view_of(), 0u64, { ms =>
+            seen.push(ms)
+            true
+        })
+        assert r_ok.ok
+        assert r_ok.exit_code == 0i32
+        assert !r_ok.timed_out
+        assert seen.len() >= 1u64
+        assert seen[seen.len() - 1u64] >= 2500u64
+        let i: u64 = 1u64
+        while i < seen.len() {
+            assert seen[i] >= seen[i - 1u64]
+            i += 1u64
+        }
+        assert fs_path_exists(out_ok)
+
+        // 2. Returning false cancels immediately and kills process group
+        let out_cancel = std.path.join(td.path(), "cancel.mp4")
+        let cancel_calls: Vec<u64> = []
+        let t_cancel0 = std.sys.Clock.now()
+        let r_cancel = run_ffmpeg_progress(progress_clip_args(out_cancel, 600u64).view_of(), 0u64, { ms =>
+            cancel_calls.push(ms)
+            false
+        })
+        let cancel_took_ms = (std.sys.Clock.now() - t_cancel0) / 1_000_000u64
+        assert !r_cancel.ok
+        assert !r_cancel.timed_out
+        assert r_cancel.blocked_reason == "cancelled"
+        assert r_cancel.stderr == "cancelled"
+        assert cancel_calls.len() == 1u64
+        assert cancel_took_ms < 4000u64
+
+        // 3. Quiet poll interval asks tick between FFmpeg's 500ms blocks
+        let out_poll = std.path.join(td.path(), "poll.mp4")
+        let poll_calls: u64 = 0u64
+        let t_poll0 = std.sys.Clock.now()
+        let r_poll = run_ffmpeg_progress(progress_clip_args(out_poll, 600u64).view_of(), 0u64, { _ =>
+            poll_calls += 1u64
+            poll_calls < 10u64
+        })
+        let poll_took_ms = (std.sys.Clock.now() - t_poll0) / 1_000_000u64
+        assert !r_poll.ok
+        assert r_poll.blocked_reason == "cancelled"
+        assert poll_calls == 10u64
+        assert poll_took_ms < 4000u64
+
+        // 4. Positive timeout_ms terminates long render cleanly with timed_out=true
+        let out_to = std.path.join(td.path(), "to.mp4")
+        let t_to0 = std.sys.Clock.now()
+        let r_to = run_ffmpeg_progress(progress_clip_args(out_to, 600u64).view_of(), 450u64, { _ => true })
+        let to_took_ms = (std.sys.Clock.now() - t_to0) / 1_000_000u64
+        assert !r_to.ok
+        assert r_to.timed_out
+        assert r_to.blocked_reason == "timeout"
+        assert to_took_ms < 4000u64
+
+        // 5. Failing FFmpeg preserves stderr and nonzero exit code
+        let r_fail = run_ffmpeg_progress([
+            "-hide_banner", "-nostdin", "-v", "error",
+            "-i", "/nonexistent/hb-progress-missing.mp4",
+            "-f", "null", "-",
+        ], 10_000u64, { _ => true })
+        assert !r_fail.ok
+        assert r_fail.exit_code != 0i32
+        assert r_fail.stderr.contains("hb-progress-missing")
+
+        // 6. Sensitive env vars are scrubbed from progress child process
+        let env_probe = std.path.join(td.path(), "env-probe")
+        assert make_exec_script(env_probe, "#!/bin/sh\nprintf 'secret=%s\\n' \"$$STRIPE_SECRET_KEY\" >&2\nprintf 'out_time_us=1000000\\nprogress=end\\n'\n")
+        provide { OverrideEnv("STRIPE_SECRET_KEY", "sk_test_should_not_leak", "", "") } {
+            let probe_ms: u64 = 0u64
+            let r_env = run_ffmpeg_progress_with_bin(env_probe, [], 5_000u64, { ms =>
+                probe_ms = ms
+                true
+            })
+            assert r_env.ok
+            assert probe_ms == 1000u64
+            assert !r_env.stderr.contains("sk_test_should_not_leak")
+        }
+
+        // 7. Rejects missing binary and NUL argument
+        assert !run_ffmpeg_progress_with_bin("/nonexistent/hb-no-bin", [], 1000u64, { _ => true }).ok
+        assert !run_ffmpeg_progress(["-i", "bad\0arg"], 1000u64, { _ => true }).ok
+    }
+}
+
+test "cl-625c: build_trim_concat_args rejects identical and whitespace-equal input/output" {
+    let ranges = [KeepRange { start_ms: 0u64, end_ms: 1000u64 }]
+    assert build_trim_concat_args("/tmp/a.mp4", ranges, "/tmp/a.mp4").is_err()
+    assert build_trim_concat_args(" /tmp/a.mp4 ", ranges, "/tmp/a.mp4").is_err()
+    assert build_trim_concat_args("/tmp/a.mp4", ranges, "  /tmp/a.mp4").is_err()
+    assert build_trim_concat_args("", ranges, "/tmp/b.mp4").is_err()
+    assert build_trim_concat_args("/tmp/a.mp4", ranges, "   ").is_err()
+    assert build_trim_concat_args("/tmp/a.mp4", ranges, "/tmp/b.mp4").is_ok()
+}
+
+/// Strict capability proof for `cl-625c`: NO `std.sys.Clock` and NO `std.sys.Random` in `needs`.
+priv fn run_script_and_stitch_fs_env_proc_only(
+    hook: str,
+    body: str,
+    script_out: str,
+    stitch_out: str,
+    trim_out: str,
+) -> Result<(MediaCmdResult, MediaCmdResult, MediaCmdResult), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let r_script = run_ffmpeg_with_script(
+        ["-y", "-loglevel", "error", "-i", hook.clone()],
+        "-/filter_complex",
+        "[0:v]scale=160:90,setsar=1[vout];[0:a]anull[aout]",
+        [
+            "-map", "[vout]", "-map", "[aout]",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            script_out.clone(),
+        ],
+        30_000u64,
+    )
+    let r_stitch = stitch_hook_and_body_fast(hook, body, stitch_out)?
+    let r_trim = trim_and_concat_media(hook, [KeepRange { start_ms: 0u64, end_ms: 500u64 }], trim_out)?
+    .Ok((r_script, r_stitch, r_trim))
+}
+
+test "cl-625c: Fs+Env+Process callers run filter-script spill, fast stitch, and trim without Clock/Random" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-625c-")?
+        defer { let _ = try td.close() }
+
+        let iso_tmp = std.path.join(td.path(), "tmp")
+        std.sys.Fs.make_dir_all(iso_tmp)?
+
+        let hook = std.path.join(td.path(), "hook.mp4")
+        let body = std.path.join(td.path(), "body.mp4")
+        assert gen_clip_with_audio(hook, "testsrc2=size=160x90:rate=15:duration=1", "", "yuv420p", 440u32, "1")
+        assert gen_clip_with_audio(body, "smptebars=size=160x90:rate=15:duration=1", "", "yuv420p", 520u32, "1")
+
+        let script_out = std.path.join(td.path(), "script.mp4")
+        let stitch_out = std.path.join(td.path(), "stitch.mp4")
+        let trim_out = std.path.join(td.path(), "trim.mp4")
+
+        provide { TempDirEnv(iso_tmp.clone()) } {
+            // Concurrent/duplicate exclusive writes produce distinct files without Clock/Random
+            let .Ok(p1) = write_temp_filter_script("dup", "[0:v]null[vout]") else { assert false; return }
+            let .Ok(p2) = write_temp_filter_script("dup", "[0:v]null[vout]") else { assert false; return }
+            assert p1 != p2
+            assert fs_path_exists(p1) && fs_path_exists(p2)
+            cleanup_temp_file(p1)
+            cleanup_temp_file(p2)
+
+            let before = list_hb_edit_temps(iso_tmp)
+            let .Ok((r_script, r_stitch, r_trim)) = run_script_and_stitch_fs_env_proc_only(
+                hook, body, script_out.clone(), stitch_out.clone(), trim_out.clone(),
+            ) else { assert false; return }
+            assert r_script.ok && fs_file_size(script_out) > 0u64
+            assert r_stitch.ok && fs_file_size(stitch_out) > 0u64
+            assert r_trim.ok && fs_file_size(trim_out) > 0u64
+
+            let after = list_hb_edit_temps(iso_tmp)
+            assert count_leaked_temps(before.view_of(), after.view_of()) == 0u64
+        }
+    }
+}

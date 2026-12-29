@@ -1,0 +1,9 @@
+namespace hollyblood.edit
+
+pub fn package_name() -> str {
+    "hollyblood.edit"
+}
+
+pub fn version() -> str {
+    hollyblood.core.version()
+}

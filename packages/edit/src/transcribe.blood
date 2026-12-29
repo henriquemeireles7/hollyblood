@@ -1,0 +1,475 @@
+/// Local `$0` speech-to-text via an external `whisper.cpp` binary (MIT, never vendored) run through
+/// `bloodkit.proc`, with word-level timestamps, SHA-256 audio-keyed transcript caching, and
+/// graceful, actionable errors when the binary or model is absent.
+namespace hollyblood.edit
+
+pub const TRANSCRIPT_SCHEMA_VERSION: str = "hollyblood.transcript.v1"
+pub const DEFAULT_WHISPER_TIMEOUT_MS: u64 = 1_800_000u64
+pub const MAX_TRANSCRIBE_WAV_BYTES: u64 = 536_870_912u64
+pub const DEFAULT_SEGMENT_GAP_MS: u64 = 700u64
+
+@derive(std.Json, Eq, Show)
+pub struct TranscribeSpec {
+    pub input_path: str
+    pub model_path: str = ""
+    pub whisper_bin: str = ""
+    pub language: str = "en"
+    pub threads: u32 = 4u32
+    pub cache_dir: str = ""
+    pub use_cache: bool = true
+    pub timeout_ms: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SpeakerSegment {
+    pub speaker: str = "S1"
+    pub start_ms: u64 = 0u64
+    pub end_ms: u64 = 0u64
+    pub first_word: u64 = 0u64
+    pub last_word: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TranscriptDoc {
+    pub schema: str = "hollyblood.transcript.v1"
+    pub engine: str = "whisper.cpp"
+    pub language: str = "en"
+    pub model: str = ""
+    pub audio_sha256: str = ""
+    pub duration_ms: u64 = 0u64
+    pub cached: bool = false
+    pub words: Vec<WordToken> = []
+    pub speaker_segments: Vec<SpeakerSegment> = []
+}
+
+priv fn is_bracket_annotation(t: str) -> bool {
+    t.len() >= 2u64 && ((t.starts_with("[") && t.ends_with("]")) || (t.starts_with("(") && t.ends_with(")")))
+}
+
+priv fn is_punct_only(text: str) -> bool {
+    let bs: [u8] = text
+    let any = false
+    for b in bs {
+        if b <= 32u8 { continue }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 128u8 { return false }
+        any = true
+    }
+    any
+}
+
+// A word can span thousands of fragments when a language uses no spaces.
+// Grow the owned string in place and classify only after its last fragment.
+priv fn finish_whisper_word(mut out: Vec<WordToken>) {
+    if out.is_empty() { return }
+    let i = out.len() - 1u64
+    let filler = detect_filler_word(out[i].text)
+    out[i].is_filler = filler
+}
+
+priv fn segment_confidence(seg: std.json.Cursor) -> f64 fails { std.json.Bad } {
+    let .Some(toks) = seg.opt_field("tokens")? else { return 1.0 }
+    let arr = toks
+    let sum: f64 = 0.0
+    let count: f64 = 0.0
+    while arr.next_elem()? is .Some(tc) {
+        let p = tc.f64_or("p", -1.0)?
+        if p >= 0.0 && p <= 1.0 {
+            sum += p
+            count += 1.0
+        }
+    }
+    if count > 0.0 { sum / count } else { 1.0 }
+}
+
+priv fn push_whisper_cpp_segment(seg: std.json.Cursor, mut out: Vec<WordToken>) fails { std.json.Bad } {
+    let raw = seg.str_or("text", "")?
+    let clean = raw.trim()
+    if clean.is_empty() || is_bracket_annotation(clean) { return }
+    let start_ms: u64 = 0u64
+    let end_ms: u64 = 0u64
+    if seg.opt_field("offsets")? is .Some(off) {
+        let f = off.i64_or("from", 0i64)?
+        let t = off.i64_or("to", 0i64)?
+        start_ms = if f > 0i64 { f.to_u64() } else { 0u64 }
+        end_ms = if t > 0i64 { t.to_u64() } else { 0u64 }
+    }
+    if end_ms < start_ms { end_ms = start_ms }
+    let continues = !raw.starts_with(" ") && !out.is_empty()
+    if (continues || is_punct_only(clean)) && !out.is_empty() {
+        let i = out.len() - 1u64
+        out[i].text.push(clean)
+        if end_ms > out[i].end_ms { out[i].end_ms = end_ms }
+        return
+    }
+    finish_whisper_word(mut out)
+    out.push(WordToken {
+        text: clean,
+        start_ms: start_ms,
+        end_ms: end_ms,
+        confidence: segment_confidence(seg)?,
+        is_filler: false,
+    })
+}
+
+priv fn parse_whisper_cpp_cursor(root: std.json.Cursor) -> Option<Vec<WordToken>> fails { std.json.Bad } {
+    let .Some(arr_c) = root.opt_field("transcription")? else { return .None }
+    let out: Vec<WordToken> = []
+    let arr = arr_c
+    while arr.next_elem()? is .Some(seg) {
+        push_whisper_cpp_segment(seg, mut out)?
+    }
+    finish_whisper_word(mut out)
+    .Some(out)
+}
+
+/// Parses `whisper.cpp -oj/-ojf` JSON (`transcription[].offsets` in ms, one segment per word with
+/// `-ml 1 -sow`), merging subword continuations and punctuation into the previous word and dropping
+/// `[BLANK_AUDIO]`-style annotations. Falls back to OpenAI Whisper JSON (`segments`/`words`).
+pub fn parse_whisper_cpp_json(json: str) -> Result<Vec<WordToken>, str> {
+    let trimmed = json.trim()
+    if trimmed.is_empty() { return .Err("empty whisper.cpp json") }
+    let raw = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let parsed = try { parse_whisper_cpp_cursor(cur)? } catch {
+        std.json.Bad { .. } => return .Err("invalid whisper.cpp json")
+    }
+    match parsed {
+        .Some(words) => .Ok(words)
+        .None => parse_whisper_json_words(trimmed)
+    }
+}
+
+/// Groups words into single-speaker segments split on pauses longer than `gap_ms`
+/// (whisper.cpp has no diarization; segments carry speaker `S1`).
+pub fn build_speaker_segments(words: [WordToken], gap_ms: u64) -> Vec<SpeakerSegment> {
+    let out: Vec<SpeakerSegment> = []
+    if words.is_empty() { return out }
+    let seg_first: u64 = 0u64
+    let i: u64 = 1u64
+    while i <= words.len {
+        let split = i == words.len || words[i].start_ms > words[i - 1u64].end_ms + gap_ms
+        if split {
+            out.push(SpeakerSegment {
+                speaker: "S1",
+                start_ms: words[seg_first].start_ms,
+                end_ms: words[i - 1u64].end_ms,
+                first_word: seg_first,
+                last_word: i - 1u64,
+            })
+            seg_first = i
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Resolves the whisper.cpp binary: explicit path, `HOLLYBLOOD_WHISPER_BIN`, then
+/// `whisper-cli` / `whisper-cpp` / `whisper` on `$HOME/.local/bin`, `PATH`, Homebrew, `/usr/local/bin`.
+pub fn resolve_whisper_binary(explicit: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !explicit.trim().is_empty() {
+        return if fs_path_exists(explicit) { explicit.clone() } else { "" }
+    }
+    if std.sys.Env.var("HOLLYBLOOD_WHISPER_BIN") is .Some(p) {
+        if !p.trim().is_empty() && fs_path_exists(p) { return p.clone() }
+    }
+    let names: [str; 3] = ["whisper-cli", "whisper-cpp", "whisper"]
+    for n in names {
+        let found = resolve_binary(n, "")
+        if !found.is_empty() { return found }
+    }
+    ""
+}
+
+/// Resolves the ggml model: explicit path, `HOLLYBLOOD_WHISPER_MODEL`, then
+/// `$HOME/.cache/hollyblood/models/ggml-base.en.bin`.
+pub fn resolve_whisper_model(explicit: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !explicit.trim().is_empty() {
+        return if fs_path_exists(explicit) { explicit.clone() } else { "" }
+    }
+    if std.sys.Env.var("HOLLYBLOOD_WHISPER_MODEL") is .Some(p) {
+        if !p.trim().is_empty() && fs_path_exists(p) { return p.clone() }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let cand = std.path.join(home, ".cache/hollyblood/models/ggml-base.en.bin")
+        if fs_path_exists(cand) { return cand }
+    }
+    ""
+}
+
+priv fn is_valid_language(lang: str) -> bool {
+    let bs: [u8] = lang
+    if bs.len < 2u64 || bs.len > 8u64 { return false }
+    for b in bs {
+        if !((b >= 'a' && b <= 'z') || b == '-') { return false }
+    }
+    true
+}
+
+/// Validates a `TranscribeSpec` (safe paths, language code, thread cap).
+pub fn validate_transcribe_spec(spec: TranscribeSpec) -> Result<bool, str> {
+    if !is_safe_media_path(spec.input_path) { return .Err("unsafe input_path") }
+    if !spec.model_path.is_empty() && !is_safe_media_path(spec.model_path) { return .Err("unsafe model_path") }
+    if !spec.whisper_bin.is_empty() && !is_safe_media_path(spec.whisper_bin) { return .Err("unsafe whisper_bin") }
+    if !spec.cache_dir.is_empty() && !is_safe_media_path(spec.cache_dir) { return .Err("unsafe cache_dir") }
+    if !is_valid_language(spec.language) { return .Err("language must be a lowercase code like en or auto") }
+    if spec.threads == 0u32 || spec.threads > 64u32 { return .Err("threads must be in [1, 64]") }
+    .Ok(true)
+}
+
+/// Builds whisper.cpp argv for word-level JSON output (`-ml 1 -sow -ojf`).
+pub fn build_whisper_args(model: str, wav: str, out_prefix: str, language: str, threads: u32) -> Vec<str> {
+    [
+        "-m", model.clone(),
+        "-f", wav.clone(),
+        "-l", language.clone(),
+        "-t", "${threads}",
+        "-ml", "1",
+        "-sow",
+        "-ojf",
+        "-np",
+        "-of", out_prefix.clone(),
+    ]
+}
+
+priv fn basename_of(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { path.clone() } else { parts[parts.len() - 1u64].clone() }
+}
+
+/// Cache key: SHA-256 over the 16 kHz mono PCM WAV + model basename + language.
+pub fn transcript_cache_key(wav_bytes: [u8], model_path: str, language: str) -> str {
+    let audio_sha = bytes_to_hex(std.crypto.sha256(wav_bytes))
+    let combo = "${audio_sha}|${basename_of(model_path)}|${language}"
+    bytes_to_hex(std.crypto.sha256(std.bytes.of_str(combo).view_of()))
+}
+
+priv fn default_cache_dir(spec: TranscribeSpec) -> str needs { std.sys.Env } {
+    if !spec.cache_dir.is_empty() { return spec.cache_dir.clone() }
+    match std.sys.Env.var("HOME") {
+        .Some(h) => std.path.join(h, ".cache/hollyblood/transcripts")
+        .None => "/tmp/hollyblood-transcripts"
+    }
+}
+
+priv fn read_cached_doc(path: str) -> Option<TranscriptDoc> needs { std.sys.Fs } {
+    if !fs_path_exists(path) { return .None }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else { return .None }
+    let decoded: Option<TranscriptDoc> = try std.json.decode<TranscriptDoc>(raw)
+    decoded
+}
+
+priv fn write_cached_doc(dir: str, path: str, doc: TranscriptDoc) needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return }
+    let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(doc)).view_of())
+}
+
+priv fn extract_stt_wav(input: str, wav: str) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let res = run_ffmpeg_args([
+        "-y", "-loglevel", "error",
+        "-i", input.clone(),
+        "-vn", "-sn", "-dn",
+        "-ac", "1", "-ar", "16000",
+        "-c:a", "pcm_s16le",
+        wav.clone(),
+    ], DEFAULT_FFMPEG_TIMEOUT_MS)
+    if !res.ok { return .Err("ffmpeg stt audio extract failed: ${res.stderr.trim()} ${res.blocked_reason}") }
+    if fs_file_size(wav) > MAX_TRANSCRIBE_WAV_BYTES { return .Err("audio too long for local transcription") }
+    try { .Ok(std.sys.Fs.read(wav)?) } catch {
+        std.sys.IoError { .. } => .Err("failed reading extracted stt wav")
+    }
+}
+
+priv fn run_whisper_cpp(
+    bin: str,
+    args: [str],
+    out_json: str,
+    timeout_ms: u64,
+) -> Result<Vec<WordToken>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let t_ms = if timeout_ms == 0u64 { DEFAULT_WHISPER_TIMEOUT_MS } else { timeout_ms }
+    let policy = make_media_proc_policy(bin, t_ms)
+    let res = bloodkit.proc.run_sandboxed(policy, bin, args)
+    if !res.ok {
+        cleanup_temp_file(out_json)
+        return .Err("whisper.cpp failed (exit ${res.exit_code}): ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(out_json)
+    cleanup_temp_file(out_json)
+    let .Some(raw) = raw_opt else { return .Err("whisper.cpp produced no JSON output") }
+    parse_whisper_cpp_json(raw)
+}
+
+priv fn missing_whisper_error(bin: str, model: str) -> str {
+    if bin.is_empty() {
+        return "whisper.cpp not found: install it (e.g. `brew install whisper-cpp`) or pass --whisper-bin / set HOLLYBLOOD_WHISPER_BIN"
+    }
+    if model.is_empty() {
+        return "whisper.cpp model not found: download a ggml model (e.g. ggml-base.en.bin) and pass --model / set HOLLYBLOOD_WHISPER_MODEL"
+    }
+    ""
+}
+
+/// Transcribes `spec.input_path` locally with whisper.cpp (zero spend). Cache hits by audio SHA-256
+/// return without the binary; a missing binary or model fails with an actionable message.
+pub fn transcribe_media(
+    spec: TranscribeSpec,
+) -> Result<TranscriptDoc, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let _ = validate_transcribe_spec(spec)?
+    if !fs_path_exists(spec.input_path) { return .Err("media file not found: ${spec.input_path}") }
+    let info = probe_media_info(spec.input_path)?
+    if !info.has_audio { return .Err("input has no audio stream to transcribe") }
+    let bin = resolve_whisper_binary(spec.whisper_bin)
+    let model = resolve_whisper_model(spec.model_path)
+    let model_label = if model.is_empty() { spec.model_path.clone() } else { model.clone() }
+    let wav = make_temp_file_path("stt", "wav")?
+    defer { cleanup_temp_file(wav) }
+    let wav_bytes = extract_stt_wav(spec.input_path, wav)?
+    let audio_sha = bytes_to_hex(std.crypto.sha256(wav_bytes.view_of()))
+    let key = transcript_cache_key(wav_bytes.view_of(), model_label, spec.language)
+    let dir = default_cache_dir(spec)
+    let cache_path = std.path.join(dir, "${key}.json")
+    if spec.use_cache && read_cached_doc(cache_path) is .Some(hit) {
+        let doc_hit = hit
+        doc_hit.cached = true
+        return .Ok(doc_hit)
+    }
+    let missing = missing_whisper_error(bin, model)
+    if !missing.is_empty() {
+        return .Err(missing)
+    }
+    // Whisper appends .json. Reserve the actual output rather than a spare prefix.
+    let out_json = make_temp_file_path("stt", "json")?
+    let prefix = out_json[0u64..out_json.len() - 5u64].clone()
+    let args = build_whisper_args(model, wav, prefix, spec.language, spec.threads)
+    let words_res = run_whisper_cpp(bin, args.view_of(), out_json, spec.timeout_ms)
+    let words = words_res?
+    let doc = TranscriptDoc {
+        schema: TRANSCRIPT_SCHEMA_VERSION,
+        engine: "whisper.cpp",
+        language: spec.language.clone(),
+        model: basename_of(model),
+        audio_sha256: audio_sha,
+        duration_ms: info.duration_ms,
+        cached: false,
+        speaker_segments: build_speaker_segments(words.view_of(), DEFAULT_SEGMENT_GAP_MS),
+        words: words,
+    }
+    if spec.use_cache { write_cached_doc(dir, cache_path, doc) }
+    .Ok(doc)
+}
+
+// ---------------------------------------------------------------------------
+// Local `whisper-ctranslate2` backend (MIT, word-timestamped OpenAI-style JSON)
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_WHISPER_CTRANSLATE2_TIMEOUT_MS: u64 = 300_000u64
+
+priv fn is_existing_dir(p: str) -> bool needs { std.sys.Fs } {
+    if !is_safe_media_path(p) { return false }
+    let .Ok(st) = (try std.sys.Fs.stat(p)) else { return false }
+    if st.kind == .Dir { return true }
+    if st.kind == .Symlink {
+        let .Ok(target) = (try std.sys.Fs.resolve(p)) else { return false }
+        let .Ok(tst) = (try std.sys.Fs.stat(target)) else { return false }
+        return tst.kind == .Dir
+    }
+    false
+}
+
+/// Resolves the local `faster-whisper` / `whisper-ctranslate2` model directory:
+/// `HOLLYBLOOD_WHISPER_MODEL_DIR`, `ZENY_WHISPER_MODEL_DIR`,
+/// `$HOME/.local/share/whisper-models/faster-whisper-tiny`, or
+/// `$HOME/.cache/hollyblood/models/faster-whisper-tiny`.
+pub fn resolve_whisper_ctranslate2_model_dir() -> str needs { std.sys.Fs, std.sys.Env } {
+    let env_keys: [str; 2] = ["HOLLYBLOOD_WHISPER_MODEL_DIR", "ZENY_WHISPER_MODEL_DIR"]
+    for key in env_keys {
+        if std.sys.Env.var(key) is .Some(custom) {
+            let trimmed = custom.trim()
+            if !trimmed.is_empty() && is_existing_dir(trimmed) { return trimmed }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let cands: [str; 2] = [
+            std.path.join(home, ".local/share/whisper-models/faster-whisper-tiny"),
+            std.path.join(home, ".cache/hollyblood/models/faster-whisper-tiny"),
+        ]
+        for cand in cands {
+            if is_existing_dir(cand) { return cand.clone() }
+        }
+    }
+    ""
+}
+
+/// Builds clean argv for local `whisper-ctranslate2` word-timestamped JSON transcription.
+pub fn build_whisper_ctranslate2_args(
+    audio_path: str,
+    out_dir: str,
+    model_dir: str,
+) -> Result<Vec<str>, str> {
+    if !is_safe_media_path(audio_path) || !is_safe_media_path(out_dir) || !is_safe_media_path(model_dir) {
+        return .Err("unsafe path in build_whisper_ctranslate2_args")
+    }
+    .Ok([
+        "--model_directory", model_dir.clone(),
+        "--local_files_only", "True",
+        "--output_dir", out_dir.clone(),
+        "--output_format", "json",
+        "--word_timestamps", "True",
+        "--compute_type", "int8",
+        "--device", "cpu",
+        audio_path.clone(),
+    ])
+}
+
+/// Runs an explicit `whisper-ctranslate2` binary and model directory through `bloodkit.proc`
+/// to transcribe `audio_path` into `out_dir` as word-timestamped JSON.
+pub fn run_whisper_ctranslate2_transcribe_with(
+    bin: str,
+    model_dir: str,
+    audio_path: str,
+    out_dir: str,
+) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !is_safe_media_path(audio_path) || !is_safe_media_path(out_dir) {
+        return .Err("unsafe path in run_whisper_ctranslate2_transcribe")
+    }
+    if !fs_path_exists(audio_path) { return .Err("audio file not found: ${audio_path}") }
+    if !is_existing_binary_file(audio_path) { return .Err("audio input must be a regular file: ${audio_path}") }
+    let clean_model = model_dir.trim()
+    if clean_model.is_empty() { return .Err("whisper model directory not found") }
+    if !is_safe_media_path(clean_model) { return .Err("unsafe model_dir in run_whisper_ctranslate2_transcribe") }
+    if !is_existing_dir(clean_model) { return .Err("whisper model directory not found: ${clean_model}") }
+    let clean_bin = bin.trim()
+    if clean_bin.is_empty() { return .Err("whisper-ctranslate2 binary not found") }
+    if !is_existing_binary_file(clean_bin) {
+        return .Err("unsafe or missing whisper-ctranslate2 binary: ${clean_bin}")
+    }
+    try { std.sys.Fs.make_dir_all(out_dir)? } catch { std.sys.IoError { .. } => return .Err("cannot create out_dir") }
+    let args = build_whisper_ctranslate2_args(audio_path, out_dir, clean_model)?
+    let policy = make_media_proc_policy(clean_bin, DEFAULT_WHISPER_CTRANSLATE2_TIMEOUT_MS)
+    let res = from_proc_result(bloodkit.proc.run_sandboxed(policy, clean_bin, args.view_of()))
+    if !res.ok {
+        let detail = if res.stderr.trim().is_empty() && !res.blocked_reason.is_empty() {
+            res.blocked_reason.trim()
+        } else {
+            res.stderr.trim()
+        }
+        return .Err("whisper-ctranslate2 failed: ${detail}")
+    }
+    .Ok(res)
+}
+
+/// Runs local `whisper-ctranslate2` to transcribe `audio_path` into `out_dir` as word-timestamped JSON.
+pub fn run_whisper_ctranslate2_transcribe(
+    audio_path: str,
+    out_dir: str,
+) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !is_safe_media_path(audio_path) || !is_safe_media_path(out_dir) {
+        return .Err("unsafe path in run_whisper_ctranslate2_transcribe")
+    }
+    if !fs_path_exists(audio_path) { return .Err("audio file not found: ${audio_path}") }
+    let model_dir = resolve_whisper_ctranslate2_model_dir()
+    if model_dir.is_empty() { return .Err("whisper model directory not found") }
+    let bin = resolve_binary_env("whisper-ctranslate2", "HOLLYBLOOD_WHISPER_CTRANSLATE2_BIN", "/usr/local/bin/whisper-ctranslate2")
+    if bin.is_empty() { return .Err("whisper-ctranslate2 binary not found") }
+    run_whisper_ctranslate2_transcribe_with(bin, model_dir, audio_path, out_dir)
+}

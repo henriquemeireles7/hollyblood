@@ -1,0 +1,427 @@
+/// Pure-Blood deterministic CPU 3D software renderer built on vendored MIT `anomalyco/bloodshot`
+/// `Vec3`, `Mat4`, `Quat`, `Rgb`, `Transfer`, and `Ease` primitives (zero GPU / C / UI deps).
+namespace hollyblood.motion
+
+@derive(Copy)
+pub struct Tri3D {
+    pub v0: Vec3
+    pub v1: Vec3
+    pub v2: Vec3
+    pub albedo: Rgb
+    pub shininess: f64
+    pub specular: f64
+    pub emissive: f64
+}
+
+@derive(Copy)
+pub struct Camera3D {
+    pub eye: Vec3
+    pub target: Vec3
+    pub up: Vec3
+    pub fov_deg: f64
+    pub near_z: f64
+}
+
+@derive(Copy)
+pub struct LightRig {
+    pub key_dir: Vec3
+    pub key_color: Rgb
+    pub rim_dir: Vec3
+    pub rim_color: Rgb
+    pub ambient: Rgb
+}
+
+priv struct CameraBasis {
+    eye: Vec3
+    axes: Mat4
+    focal_px: f64
+    cx: f64
+    cy: f64
+    near_z: f64
+}
+
+@derive(Copy)
+priv struct ScreenVert {
+    x: f64
+    y: f64
+    z: f64
+    ok: bool
+}
+
+priv fn prepare_camera_basis(cam: Camera3D, width: u32, height: u32) -> CameraBasis {
+    let fwd = cam.target.sub(cam.eye)
+    // In screen space +Y goes down, so down vector is -up.
+    let down = cam.up.scaled(-1.0)
+    let axes = Mat4.facing(fwd, down)
+    let half_rad = (cam.fov_deg * 0.5) * (std.f64.PI / 180.0)
+    let focal_px = (height.to_f64() * 0.5) / std.f64.tan(half_rad)
+    CameraBasis {
+        eye: cam.eye,
+        axes,
+        focal_px,
+        cx: width.to_f64() * 0.5,
+        cy: height.to_f64() * 0.5,
+        near_z: cam.near_z,
+    }
+}
+
+@inline
+priv fn project_world_point(cb: CameraBasis, world: Vec3) -> ScreenVert {
+    let rel = cb.axes.transpose_vector(world.sub(cb.eye))
+    if rel.z <= cb.near_z {
+        return ScreenVert { x: 0.0, y: 0.0, z: rel.z, ok: false }
+    }
+    let inv_z = cb.focal_px / rel.z
+    ScreenVert {
+        x: cb.cx + rel.x * inv_z,
+        y: cb.cy + rel.y * inv_z,
+        z: rel.z,
+        ok: true,
+    }
+}
+
+priv fn push_quad(
+    mut tris: Vec<Tri3D>,
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    p3: Vec3,
+    albedo: Rgb,
+    shininess: f64,
+    specular: f64,
+    emissive: f64,
+) {
+    tris.push(Tri3D { v0: p0, v1: p1, v2: p2, albedo, shininess, specular, emissive })
+    tris.push(Tri3D { v0: p0, v1: p2, v2: p3, albedo, shininess, specular, emissive })
+}
+
+priv fn transform_pt(rot: Mat4, offset: Vec3, p: Vec3) -> Vec3 {
+    rot.vector(p).add(offset)
+}
+
+/// Adds an 8-sided chamfered monolith (4 main sides + 4 beveled corners + top/bottom caps)
+/// so studio specular highlights sweep smoothly across every edge during camera orbits.
+priv fn append_beveled_monolith(
+    mut tris: Vec<Tri3D>,
+    rot: Mat4,
+    center: Vec3,
+    body_lin: Rgb,
+    accent_lin: Rgb,
+) {
+    let hw: f64 = 0.72
+    let hh: f64 = 0.96
+    let hd: f64 = 0.24
+    let b: f64 = 0.11
+    let ring: [Vec3; 8] = [
+        Vec3.new(-hw + b, 0.0,  hd),
+        Vec3.new( hw - b, 0.0,  hd),
+        Vec3.new( hw,     0.0,  hd - b),
+        Vec3.new( hw,     0.0, -hd + b),
+        Vec3.new( hw - b, 0.0, -hd),
+        Vec3.new(-hw + b, 0.0, -hd),
+        Vec3.new(-hw,     0.0, -hd + b),
+        Vec3.new(-hw,     0.0,  hd - b),
+    ]
+    let top_c = transform_pt(rot, center, Vec3.new(0.0, hh, 0.0))
+    let bot_c = transform_pt(rot, center, Vec3.new(0.0, -hh, 0.0))
+    let bevel_col = lerp_linear_rgb(body_lin, accent_lin, 0.28f32)
+    for i in 0..8 {
+        let j = (i + 1) % 8
+        let a = ring[i]
+        let c = ring[j]
+        let b0 = transform_pt(rot, center, Vec3.new(a.x, -hh, a.z))
+        let b1 = transform_pt(rot, center, Vec3.new(c.x, -hh, c.z))
+        let t1 = transform_pt(rot, center, Vec3.new(c.x,  hh, c.z))
+        let t0 = transform_pt(rot, center, Vec3.new(a.x,  hh, a.z))
+        let is_bevel = (i % 2) == 1
+        let col = if is_bevel { bevel_col } else { body_lin }
+        let spec = if is_bevel { 0.85 } else { 0.55 }
+        push_quad(mut tris, b0, b1, t1, t0, col, 48.0, spec, 0.0)
+        tris.push(Tri3D { v0: top_c, v1: t0, v2: t1, albedo: body_lin, shininess: 40.0, specular: 0.6, emissive: 0.0 })
+        tris.push(Tri3D { v0: bot_c, v1: b1, v2: b0, albedo: body_lin, shininess: 24.0, specular: 0.3, emissive: 0.0 })
+    }
+    // Recessed luminous display panel & accent status bar on the front face (+Z).
+    let zf = hd + 0.006
+    let screen_lin = lerp_linear_rgb(body_lin, Rgb.new(0.04, 0.06, 0.11), 0.72f32)
+    push_quad(
+        mut tris,
+        transform_pt(rot, center, Vec3.new(-0.54, -0.74, zf)),
+        transform_pt(rot, center, Vec3.new( 0.54, -0.74, zf)),
+        transform_pt(rot, center, Vec3.new( 0.54,  0.74, zf)),
+        transform_pt(rot, center, Vec3.new(-0.54,  0.74, zf)),
+        screen_lin, 96.0, 0.95, 0.06,
+    )
+    let za = hd + 0.012
+    push_quad(
+        mut tris,
+        transform_pt(rot, center, Vec3.new(-0.42, 0.34, za)),
+        transform_pt(rot, center, Vec3.new( 0.42, 0.34, za)),
+        transform_pt(rot, center, Vec3.new( 0.42, 0.52, za)),
+        transform_pt(rot, center, Vec3.new(-0.42, 0.52, za)),
+        accent_lin, 32.0, 0.4, 0.42,
+    )
+}
+
+/// Appends a tilted segmented 3D orbital accent ring around the product monolith.
+priv fn append_orbital_ring(
+    mut tris: Vec<Tri3D>,
+    ring_rot: Mat4,
+    center: Vec3,
+    accent_lin: Rgb,
+) {
+    let segs: i32 = 20i32
+    let r_in: f64 = 1.24
+    let r_out: f64 = 1.36
+    let h_half: f64 = 0.032
+    let two_pi = 2.0 * std.f64.PI
+    let i: i32 = 0i32
+    while i < segs {
+        let a0 = (i.to_f64() / segs.to_f64()) * two_pi
+        let a1 = ((i + 1i32).to_f64() / segs.to_f64()) * two_pi
+        let c0 = std.f64.cos(a0)
+        let s0 = std.f64.sin(a0)
+        let c1 = std.f64.cos(a1)
+        let s1 = std.f64.sin(a1)
+        let it0 = transform_pt(ring_rot, center, Vec3.new(r_in * c0,  h_half, r_in * s0))
+        let ot0 = transform_pt(ring_rot, center, Vec3.new(r_out * c0, h_half, r_out * s0))
+        let ot1 = transform_pt(ring_rot, center, Vec3.new(r_out * c1, h_half, r_out * s1))
+        let it1 = transform_pt(ring_rot, center, Vec3.new(r_in * c1,  h_half, r_in * s1))
+        let ob0 = transform_pt(ring_rot, center, Vec3.new(r_out * c0, -h_half, r_out * s0))
+        let ob1 = transform_pt(ring_rot, center, Vec3.new(r_out * c1, -h_half, r_out * s1))
+        push_quad(mut tris, it0, ot0, ot1, it1, accent_lin, 64.0, 0.85, 0.22)
+        push_quad(mut tris, ob0, ob1, ot1, ot0, accent_lin, 64.0, 0.85, 0.16)
+        i += 1i32
+    }
+}
+
+/// Appends a subdivided lit studio podium plane with darker shadow core beneath the monolith.
+priv fn append_studio_podium(mut tris: Vec<Tri3D>, bg_lin: Rgb, accent_lin: Rgb) {
+    let py: f64 = -1.16
+    let podium_outer = lerp_linear_rgb(bg_lin, Rgb.new(0.18, 0.20, 0.26), 0.35f32)
+    let podium_inner = lerp_linear_rgb(podium_outer, accent_lin, 0.10f32)
+    let shadow_col = Rgb.new(podium_outer.r * 0.25f32, podium_outer.g * 0.25f32, podium_outer.b * 0.25f32)
+    let half: f64 = 4.2
+    let r_mid: f64 = 1.65
+    let r_sh: f64 = 0.86
+    // Outer floor plane
+    push_quad(
+        mut tris,
+        Vec3.new(-half, py,  half),
+        Vec3.new( half, py,  half),
+        Vec3.new( half, py, -half),
+        Vec3.new(-half, py, -half),
+        podium_outer, 16.0, 0.22, 0.0,
+    )
+    // Mid studio disc (slightly lifted to avoid z-fighting)
+    let y1 = py + 0.008
+    push_quad(
+        mut tris,
+        Vec3.new(-r_mid, y1,  r_mid),
+        Vec3.new( r_mid, y1,  r_mid),
+        Vec3.new( r_mid, y1, -r_mid),
+        Vec3.new(-r_mid, y1, -r_mid),
+        podium_inner, 28.0, 0.38, 0.02,
+    )
+    // Soft contact drop shadow directly under hero monolith
+    let y2 = py + 0.016
+    push_quad(
+        mut tris,
+        Vec3.new(-r_sh, y2,  0.48),
+        Vec3.new( r_sh, y2,  0.48),
+        Vec3.new( r_sh, y2, -0.48),
+        Vec3.new(-r_sh, y2, -0.48),
+        shadow_col, 8.0, 0.05, 0.0,
+    )
+}
+
+/// Builds the complete procedural 3D product reveal mesh for normalized timeline progress `t01`.
+pub fn build_product_reveal_mesh(
+    t01: f32,
+    orbit_deg: f64,
+    body_lin: Rgb,
+    accent_lin: Rgb,
+    bg_lin: Rgb,
+) -> Vec<Tri3D> {
+    let tris = Vec.with_capacity<Tri3D>(160u64)
+    let eased = ease_at(Ease.whip(), t01).to_f64()
+    let lift = (ease_at(Ease.snap(), clamp01(t01 * 1.4f32)).to_f64() - 1.0) * 0.45
+    let hover = std.f64.sin(t01.to_f64() * std.f64.PI * 2.0) * 0.05
+    let center = Vec3.new(0.0, 0.08 + lift + hover, 0.0)
+    let yaw = -22.0 + orbit_deg * 0.65 * eased
+    let pitch = 8.0 * (1.0 - eased) - 4.0
+    let body_rot = Quat.euler_deg(Vec3.new(pitch, yaw, -3.5 * eased)).matrix()
+    let ring_rot = Quat.euler_deg(Vec3.new(22.0, -yaw * 1.35 + 18.0, 14.0)).matrix()
+    append_studio_podium(mut tris, bg_lin, accent_lin)
+    append_beveled_monolith(mut tris, body_rot, center, body_lin, accent_lin)
+    append_orbital_ring(mut tris, ring_rot, center, accent_lin)
+    tris
+}
+
+priv fn shade_triangle(tri: Tri3D, normal: Vec3, view_dir: Vec3, rig: LightRig) -> Rgba8 {
+    let ndl_key = std.f64.max(0.0, normal.dot(rig.key_dir))
+    let ndl_rim = std.f64.max(0.0, normal.dot(rig.rim_dir))
+    let half_key = rig.key_dir.add(view_dir).unit()
+    let spec_key = std.f64.pow(std.f64.max(0.0, normal.dot(half_key)), tri.shininess) * tri.specular
+    let fresnel = std.f64.pow(1.0 - std.f64.max(0.0, normal.dot(view_dir)), 2.5) * 0.35
+    let k_diff = ndl_key
+    let r_diff = ndl_rim * 0.45 + fresnel
+    let r_lin = tri.albedo.r.to_f64() * (rig.ambient.r.to_f64() + rig.key_color.r.to_f64() * k_diff + rig.rim_color.r.to_f64() * r_diff + tri.emissive)
+        + rig.key_color.r.to_f64() * spec_key
+    let g_lin = tri.albedo.g.to_f64() * (rig.ambient.g.to_f64() + rig.key_color.g.to_f64() * k_diff + rig.rim_color.g.to_f64() * r_diff + tri.emissive)
+        + rig.key_color.g.to_f64() * spec_key
+    let b_lin = tri.albedo.b.to_f64() * (rig.ambient.b.to_f64() + rig.key_color.b.to_f64() * k_diff + rig.rim_color.b.to_f64() * r_diff + tri.emissive)
+        + rig.key_color.b.to_f64() * spec_key
+    // Soft Reinhard tone mapping before exact bloodshot Transfer.Srgb encoding
+    let tr = r_lin / (1.0 + r_lin * 0.35)
+    let tg = g_lin / (1.0 + g_lin * 0.35)
+    let tb = b_lin / (1.0 + b_lin * 0.35)
+    rgba_from_linear(Rgb.new(tr.to_f32(), tg.to_f32(), tb.to_f32()), 1.0f32)
+}
+
+@inline
+priv fn edge_fn(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+priv fn tri_screen_bounds(
+    s0: ScreenVert,
+    s1: ScreenVert,
+    s2: ScreenVert,
+    w: u32,
+    h: u32,
+) -> (i32, i32, i32, i32) {
+    let min_x = std.f64.floor(std.f64.min(s0.x, std.f64.min(s1.x, s2.x))).to_i32()
+    let max_x = std.f64.ceil(std.f64.max(s0.x, std.f64.max(s1.x, s2.x))).to_i32()
+    let min_y = std.f64.floor(std.f64.min(s0.y, std.f64.min(s1.y, s2.y))).to_i32()
+    let max_y = std.f64.ceil(std.f64.max(s0.y, std.f64.max(s1.y, s2.y))).to_i32()
+    let x0 = if min_x < 0i32 { 0i32 } else { min_x }
+    let y0 = if min_y < 0i32 { 0i32 } else { min_y }
+    let x1 = if max_x >= w.to_i32() { w.to_i32() - 1i32 } else { max_x }
+    let y1 = if max_y >= h.to_i32() { h.to_i32() - 1i32 } else { max_y }
+    (x0, y0, x1, y1)
+}
+
+priv fn rasterize_tri(
+    mut fb: FrameBuffer,
+    mut zbuf: Vec<f32>,
+    s0: ScreenVert,
+    s1: ScreenVert,
+    s2: ScreenVert,
+    color: Rgba8,
+) {
+    let area = edge_fn(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y)
+    // Backface cull (skip triangles facing away from camera or degenerate)
+    if area >= -1.0e-5 { return }
+    let inv_area = 1.0 / area
+    let (x0, y0, x1, y1) = tri_screen_bounds(s0, s1, s2, fb.width, fb.height)
+    if x0 > x1 || y0 > y1 { return }
+    let fw = fb.width.to_u64()
+    let dx0 = s2.y - s1.y
+    let dy0 = s1.x - s2.x
+    let dx1 = s0.y - s2.y
+    let dy1 = s2.x - s0.x
+    let dx2 = s1.y - s0.y
+    let dy2 = s0.x - s1.x
+    let start_x = x0.to_f64() + 0.5
+    let start_y = y0.to_f64() + 0.5
+    let w0_row = edge_fn(s1.x, s1.y, s2.x, s2.y, start_x, start_y)
+    let w1_row = edge_fn(s2.x, s2.y, s0.x, s0.y, start_x, start_y)
+    let w2_row = edge_fn(s0.x, s0.y, s1.x, s1.y, start_x, start_y)
+    let z_row = (w0_row * s0.z + w1_row * s1.z + w2_row * s2.z) * inv_area
+    let dz_x = (dx0 * s0.z + dx1 * s1.z + dx2 * s2.z) * inv_area
+    let dz_y = (dy0 * s0.z + dy1 * s1.z + dy2 * s2.z) * inv_area
+    let py = y0
+    while py <= y1 {
+        let w0 = w0_row
+        let w1 = w1_row
+        let w2 = w2_row
+        let z_cur = z_row
+        let pidx = py.to_u64() * fw + x0.to_u64()
+        let px = x0
+        while px <= x1 {
+            if w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0 {
+                let z = z_cur.to_f32()
+                if z < zbuf[pidx] {
+                    zbuf[pidx] = z
+                    let off = pidx * 4u64
+                    fb.rgba[off] = color.r
+                    fb.rgba[off + 1u64] = color.g
+                    fb.rgba[off + 2u64] = color.b
+                    fb.rgba[off + 3u64] = 255u8
+                }
+            }
+            w0 += dx0
+            w1 += dx1
+            w2 += dx2
+            z_cur += dz_x
+            pidx += 1u64
+            px += 1i32
+        }
+        w0_row += dy0
+        w1_row += dy1
+        w2_row += dy2
+        z_row += dz_y
+        py += 1i32
+    }
+}
+
+/// Renders a list of 3D triangles into `fb` using perspective projection, backface culling,
+/// Z-buffering, and Blinn-Phong + rim shading.
+pub fn render_mesh_3d(mut fb: FrameBuffer, tris: [Tri3D], cam: Camera3D, rig: LightRig) {
+    let cb = prepare_camera_basis(cam, fb.width, fb.height)
+    let pixels = fb.width.to_u64() * fb.height.to_u64()
+    let zbuf = Vec.with_capacity<f32>(pixels)
+    let zi: u64 = 0u64
+    while zi < pixels {
+        zbuf.push(1.0e30f32)
+        zi += 1u64
+    }
+    let i: u64 = 0u64
+    while i < tris.len {
+        let tri = tris[i]
+        let s0 = project_world_point(cb, tri.v0)
+        let s1 = project_world_point(cb, tri.v1)
+        let s2 = project_world_point(cb, tri.v2)
+        if s0.ok && s1.ok && s2.ok {
+            let e1 = tri.v1.sub(tri.v0)
+            let e2 = tri.v2.sub(tri.v0)
+            let normal = e1.cross(e2).unit()
+            let centroid = tri.v0.add(tri.v1).add(tri.v2).scaled(1.0 / 3.0)
+            let view_dir = cam.eye.sub(centroid).unit()
+            let col = shade_triangle(tri, normal, view_dir, rig)
+            rasterize_tri(mut fb, mut zbuf, s0, s1, s2, col)
+        }
+        i += 1u64
+    }
+}
+
+/// Builds the default studio 3D orbital camera and lighting rig for `t01` and `orbit_deg`.
+pub fn render_product_scene_3d(
+    mut fb: FrameBuffer,
+    t01: f32,
+    orbit_deg: f64,
+    accent_lin: Rgb,
+    bg_lin: Rgb,
+    fg_lin: Rgb,
+) {
+    let eased = ease_at(Ease.whip(), t01).to_f64()
+    let angle_rad = ((-28.0 + orbit_deg * eased) * std.f64.PI) / 180.0
+    let radius: f64 = 4.35 - 0.35 * ease_at(Ease.snap(), t01).to_f64()
+    let cam = Camera3D {
+        eye: Vec3.new(radius * std.f64.sin(angle_rad), 0.78 - 0.18 * eased, radius * std.f64.cos(angle_rad)),
+        target: Vec3.new(0.0, -0.05, 0.0),
+        up: Vec3.new(0.0, 1.0, 0.0),
+        fov_deg: 38.0,
+        near_z: 0.1,
+    }
+    let rig = LightRig {
+        key_dir: Vec3.new(0.58, 0.72, 0.65).unit(),
+        key_color: Rgb.new(1.12, 1.08, 1.04),
+        rim_dir: Vec3.new(-0.78, 0.45, -0.42).unit(),
+        rim_color: lerp_linear_rgb(accent_lin, fg_lin, 0.35f32),
+        ambient: Rgb.new(0.16, 0.18, 0.24),
+    }
+    let body_lin = lerp_linear_rgb(bg_lin, fg_lin, 0.38f32)
+    let tris = build_product_reveal_mesh(t01, orbit_deg, body_lin, accent_lin, bg_lin)
+    render_mesh_3d(mut fb, tris.view_of(), cam, rig)
+}

@@ -1,0 +1,20 @@
+namespace hollyblood.gen
+
+pub fn package_name() -> str {
+    "hollyblood.gen"
+}
+
+pub fn version() -> str {
+    hollyblood.core.version()
+}
+
+pub fn otel_schema() -> str {
+    clot.lib.otel_schema()
+}
+
+pub fn gen_runtime_deps() -> Vec<str> {
+    [
+        bloodkit.http.package_name(),
+        bloodkit.sqlite.package_name(),
+    ]
+}

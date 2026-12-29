@@ -1,0 +1,400 @@
+/// Phase 6 tests: whisper.cpp JSON parsing + cached local transcription (stub binary), explainable
+/// disfluency detection, transcript-diff EDL with micro-crossfades verified on real FFmpeg output,
+/// and wet/dry voice cleanup with BS.1770 loudness.
+namespace hollyblood.edit
+
+priv fn p6_word(text: str, s: u64, e: u64) -> WordToken {
+    WordToken { text: text.clone(), start_ms: s, end_ms: e, confidence: 1.0, is_filler: detect_filler_word(text) }
+}
+
+priv fn p6_hit_kind(hits: [DisfluencyHit], id: u64) -> str {
+    for h in hits {
+        if h.word_id == id { return h.kind.clone() }
+    }
+    ""
+}
+
+priv fn p6_abs_diff(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// Largest sample-to-sample jump reported by FFmpeg `astats` (a click shows up as a spike).
+priv fn p6_max_difference(path: str) -> f64 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let args: Vec<str> = [
+        "-hide_banner", "-nostats", "-loglevel", "info",
+        "-i", path.clone(),
+        "-map", "0:a:0",
+        "-af", "astats=metadata=0",
+        "-f", "null", "-",
+    ]
+    let res = run_ffmpeg_args(args.view_of(), 60_000u64)
+    let best: f64 = -1.0
+    for line in res.stderr.split("\n") {
+        if !line.contains("Max difference:") { continue }
+        let parts = line.split(":")
+        let tok = parts[parts.len() - 1u64].trim()
+        let v: Option<f64> = try std.num.parse_f64(tok)
+        if v is .Some(x) {
+            if x > best { best = x }
+        }
+    }
+    best
+}
+
+priv fn p6_make_tone_clip(path: str, seconds: u32) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let args: Vec<str> = [
+        "-y", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=${seconds}",
+        "-f", "lavfi", "-i", "sine=frequency=250:sample_rate=48000:duration=${seconds}",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "48000", "-b:a", "192k",
+        "-shortest", path.clone(),
+    ]
+    run_ffmpeg_args(args.view_of(), 60_000u64).ok
+}
+
+test "whisper.cpp JSON merges subwords and punctuation, drops annotations, and falls back to OpenAI JSON" {
+    let json = "{\"systeminfo\":\"x\",\"transcription\":[{\"offsets\":{\"from\":0,\"to\":320},\"text\":\" Hello\",\"tokens\":[{\"text\":\" Hello\",\"p\":0.9}]},{\"offsets\":{\"from\":320,\"to\":330},\"text\":\",\"},{\"offsets\":{\"from\":400,\"to\":600},\"text\":\" um\"},{\"offsets\":{\"from\":700,\"to\":900},\"text\":\" won\"},{\"offsets\":{\"from\":900,\"to\":1100},\"text\":\"derful\"},{\"offsets\":{\"from\":1100,\"to\":2000},\"text\":\" [BLANK_AUDIO]\"},{\"offsets\":{\"from\":2100,\"to\":2500},\"text\":\" day.\"}]}"
+    let .Ok(words) = parse_whisper_cpp_json(json) else { assert false; return }
+    assert words.len() == 4u64
+    assert words[0u64].text == "Hello,"
+    assert words[0u64].start_ms == 0u64 && words[0u64].end_ms == 330u64
+    assert words[0u64].confidence > 0.89 && words[0u64].confidence < 0.91
+    assert words[1u64].text == "um"
+    assert words[1u64].is_filler
+    assert words[2u64].text == "wonderful"
+    assert words[2u64].start_ms == 700u64 && words[2u64].end_ms == 1100u64
+    assert !words[2u64].is_filler
+    assert words[3u64].text == "day."
+    assert words[3u64].start_ms == 2100u64
+
+    let segs = build_speaker_segments(words.view_of(), DEFAULT_SEGMENT_GAP_MS)
+    assert segs.len() == 2u64
+    assert segs[0u64].first_word == 0u64 && segs[0u64].last_word == 2u64
+    assert segs[0u64].end_ms == 1100u64
+    assert segs[1u64].first_word == 3u64 && segs[1u64].start_ms == 2100u64
+    assert segs[1u64].speaker == "S1"
+
+    let openai = "{\"segments\":[{\"words\":[{\"word\":\" hi\",\"start\":0.0,\"end\":0.5},{\"word\":\" there\",\"start\":0.6,\"end\":1.0}]}]}"
+    let .Ok(fallback) = parse_whisper_cpp_json(openai) else { assert false; return }
+    assert fallback.len() == 2u64
+    assert fallback[1u64].text == "there" && fallback[1u64].start_ms == 600u64
+
+    assert parse_whisper_cpp_json("").is_err()
+    assert parse_whisper_cpp_json("{\"transcription\":[{\"text\":").is_err()
+}
+
+test "transcribe spec validation, whisper argv, and audio-keyed cache key" {
+    let ok_spec = TranscribeSpec { input_path: "/tmp/talk.mp4" }
+    assert validate_transcribe_spec(ok_spec).is_ok()
+    assert validate_transcribe_spec(TranscribeSpec { input_path: "/tmp/../etc/passwd" }).is_err()
+    assert validate_transcribe_spec(TranscribeSpec { input_path: "/tmp/a.mp4", language: "EN" }).is_err()
+    assert validate_transcribe_spec(TranscribeSpec { input_path: "/tmp/a.mp4", threads: 0u32 }).is_err()
+    assert validate_transcribe_spec(TranscribeSpec { input_path: "/tmp/a.mp4", whisper_bin: "/tmp/w;rm" }).is_err()
+
+    let args = build_whisper_args("/m/ggml-base.en.bin", "/tmp/a.wav", "/tmp/out", "en", 4u32)
+    assert args.len() == 15u64
+    assert args[0u64] == "-m" && args[1u64] == "/m/ggml-base.en.bin"
+    assert args[3u64] == "/tmp/a.wav"
+    assert args[7u64] == "4"
+    assert args[8u64] == "-ml" && args[9u64] == "1"
+    assert args[10u64] == "-sow" && args[11u64] == "-ojf"
+    assert args[13u64] == "-of" && args[14u64] == "/tmp/out"
+
+    let pcm = std.bytes.of_str("RIFF-fake-pcm-bytes")
+    let k1 = transcript_cache_key(pcm.view_of(), "/a/ggml-base.en.bin", "en")
+    let k2 = transcript_cache_key(pcm.view_of(), "/other/dir/ggml-base.en.bin", "en")
+    let k3 = transcript_cache_key(pcm.view_of(), "/a/ggml-small.bin", "en")
+    let k4 = transcript_cache_key(pcm.view_of(), "/a/ggml-base.en.bin", "de")
+    assert k1.len() == 64u64
+    assert k1 == k2
+    assert k1 != k3
+    assert k1 != k4
+}
+
+test "disfluency detection explains fillers, set-off phrases, repeated spans, and false starts" {
+    let words: Vec<WordToken> = [
+        p6_word("So", 0u64, 200u64),
+        p6_word("um", 300u64, 500u64),
+        p6_word("I", 600u64, 700u64),
+        p6_word("think", 700u64, 900u64),
+        p6_word("I", 950u64, 1000u64),
+        p6_word("think", 1000u64, 1200u64),
+        p6_word("we", 1300u64, 1400u64),
+        p6_word("th-", 1450u64, 1500u64),
+        p6_word("the", 1550u64, 1700u64),
+        p6_word("plan,", 1750u64, 2000u64),
+        p6_word("you", 2300u64, 2450u64),
+        p6_word("know,", 2450u64, 2700u64),
+        p6_word("works.", 2800u64, 3100u64),
+        p6_word("I", 3500u64, 3600u64),
+        p6_word("mean", 3600u64, 3800u64),
+        p6_word("it", 3800u64, 3900u64),
+    ]
+    let hits = detect_disfluencies(words.view_of(), true, true)
+    assert hits.len() == 6u64
+    assert p6_hit_kind(hits.view_of(), 1u64) == "filler"
+    assert p6_hit_kind(hits.view_of(), 10u64) == "filler"
+    assert p6_hit_kind(hits.view_of(), 11u64) == "filler"
+    assert p6_hit_kind(hits.view_of(), 2u64) == "retake"
+    assert p6_hit_kind(hits.view_of(), 3u64) == "retake"
+    assert p6_hit_kind(hits.view_of(), 7u64) == "retake"
+    // The later take and meaningful "I mean it" are kept.
+    assert p6_hit_kind(hits.view_of(), 4u64) == ""
+    assert p6_hit_kind(hits.view_of(), 5u64) == ""
+    assert p6_hit_kind(hits.view_of(), 13u64) == ""
+    assert p6_hit_kind(hits.view_of(), 14u64) == ""
+    for h in hits { assert !h.reason.is_empty() }
+
+    let only_fillers = detect_disfluencies(words.view_of(), true, false)
+    assert only_fillers.len() == 3u64
+    let only_retakes = detect_disfluencies(words.view_of(), false, true)
+    assert only_retakes.len() == 3u64
+    assert detect_disfluencies(words.view_of(), false, false).is_empty()
+}
+
+test "transcript patch builds breath-padded EDL clamped to deleted neighbours" {
+    let words: Vec<WordToken> = [
+        p6_word("Hello", 0u64, 500u64),
+        p6_word("there", 600u64, 1000u64),
+        p6_word("um", 1100u64, 1400u64),
+        p6_word("friend", 1500u64, 2000u64),
+    ]
+    let p60 = TranscriptPatch { remove_fillers: true, breath_pad_ms: 60u64 }
+    let .Ok(r60) = build_transcript_edl(words.view_of(), p60, 2500u64) else { assert false; return }
+    assert r60.len() == 2u64
+    assert r60[0u64].start_ms == 0u64 && r60[0u64].end_ms == 1060u64
+    assert r60[1u64].start_ms == 1440u64 && r60[1u64].end_ms == 2060u64
+
+    let p200 = TranscriptPatch { remove_fillers: true, breath_pad_ms: 200u64 }
+    let .Ok(r200) = build_transcript_edl(words.view_of(), p200, 2100u64) else { assert false; return }
+    assert r200[0u64].end_ms == 1100u64
+    assert r200[1u64].start_ms == 1400u64
+    assert r200[1u64].end_ms == 2100u64
+
+    let keep_all = TranscriptPatch {}
+    let .Ok(r_all) = build_transcript_edl(words.view_of(), keep_all, 2500u64) else { assert false; return }
+    assert r_all.len() == 1u64
+    assert r_all[0u64].start_ms == 0u64 && r_all[0u64].end_ms == 2060u64
+
+    let by_id = TranscriptPatch { delete_word_ids: [1u64], breath_pad_ms: 0u64 }
+    let .Ok(r_id) = build_transcript_edl(words.view_of(), by_id, 2500u64) else { assert false; return }
+    assert r_id.len() == 2u64
+    assert r_id[0u64].end_ms == 500u64 && r_id[1u64].start_ms == 1100u64
+
+    assert build_transcript_edl(words.view_of(), TranscriptPatch { delete_word_ids: [0u64, 1u64, 2u64, 3u64] }, 2500u64).is_err()
+    assert build_transcript_edl(words.view_of(), TranscriptPatch { delete_word_ids: [9u64] }, 2500u64).is_err()
+    assert validate_transcript_patch(TranscriptPatch { crossfade_ms: 300u64 }, 4u64).is_err()
+    assert validate_transcript_patch(TranscriptPatch { breath_pad_ms: 900u64 }, 4u64).is_err()
+}
+
+test "crossfade cut graph extends audio by handles and chains acrossfade; zero handle is a hard concat" {
+    let two: Vec<KeepRange> = [KeepRange { start_ms: 0u64, end_ms: 1060u64 }, KeepRange { start_ms: 1440u64, end_ms: 2060u64 }]
+    let .Ok(g) = build_crossfade_cut_graph(two.view_of(), true, true, 20u64, 2500u64) else { assert false; return }
+    assert g.contains("[0:v]trim=start=0.000:end=1.060,setpts=PTS-STARTPTS[v0];")
+    assert g.contains("[0:a]atrim=start=0.000:end=1.080,asetpts=PTS-STARTPTS[a0];")
+    assert g.contains("[0:a]atrim=start=1.440:end=2.060,asetpts=PTS-STARTPTS[a1];")
+    assert g.contains("[v0][v1]concat=n=2:v=1:a=0[vout]")
+    assert g.contains("[a0][a1]acrossfade=d=0.020:c1=tri:c2=tri[aout]")
+
+    let .Ok(hard) = build_crossfade_cut_graph(two.view_of(), true, true, 0u64, 2500u64) else { assert false; return }
+    assert hard.contains("[a0][a1]concat=n=2:v=0:a=1[aout]")
+    assert !hard.contains("acrossfade")
+
+    let three: Vec<KeepRange> = [
+        KeepRange { start_ms: 0u64, end_ms: 1000u64 },
+        KeepRange { start_ms: 1500u64, end_ms: 2500u64 },
+        KeepRange { start_ms: 3000u64, end_ms: 4000u64 },
+    ]
+    let .Ok(g3) = build_crossfade_cut_graph(three.view_of(), false, true, 20u64, 4000u64) else { assert false; return }
+    assert !g3.contains("[0:v]")
+    assert g3.contains("[a0][a1]acrossfade=d=0.020:c1=tri:c2=tri[x1];[x1][a2]acrossfade=d=0.020:c1=tri:c2=tri[aout]")
+
+    let one: Vec<KeepRange> = [KeepRange { start_ms: 100u64, end_ms: 900u64 }]
+    let .Ok(g1) = build_crossfade_cut_graph(one.view_of(), true, true, 20u64, 1000u64) else { assert false; return }
+    assert g1.contains("[a0]anull[aout]")
+
+    let short_next: Vec<KeepRange> = [KeepRange { start_ms: 0u64, end_ms: 1000u64 }, KeepRange { start_ms: 1500u64, end_ms: 1530u64 }]
+    let h = plan_crossfade_handles(short_next.view_of(), 20u64, 0u64)
+    assert h.len() == 1u64 && h[0u64] == 15u64
+    let tail: Vec<KeepRange> = [KeepRange { start_ms: 0u64, end_ms: 995u64 }, KeepRange { start_ms: 100u64, end_ms: 400u64 }]
+    let ht = plan_crossfade_handles(tail.view_of(), 20u64, 1000u64)
+    assert ht[0u64] == 5u64
+
+    let no_ranges: Vec<KeepRange> = []
+    assert build_crossfade_cut_graph(no_ranges.view_of(), true, true, 20u64, 0u64).is_err()
+    assert build_crossfade_cut_graph(two.view_of(), false, false, 20u64, 0u64).is_err()
+}
+
+test "voice clean wet/dry graph and validation" {
+    let spec = VoiceCleanSpec { input_path: "/tmp/in.mp4", output_path: "/tmp/out.mp4" }
+    let .Ok(fc) = build_voice_clean_filter(spec) else { assert false; return }
+    assert fc.starts_with("[0:a]aformat=sample_fmts=fltp,asplit=2[dry0][wet0];")
+    assert fc.contains("[dry0]volume=0.350[dry1]")
+    assert fc.contains("highpass=f=80,afftdn=nr=12")
+    assert fc.contains("deesser=i=0.4")
+    assert fc.contains("volume=0.650[wet1]")
+    assert fc.ends_with("[dry1][wet1]amix=inputs=2:normalize=0:duration=first[aout]")
+
+    let dry_only = VoiceCleanSpec { input_path: "/tmp/in.mp4", output_path: "/tmp/out.m4a", wet: 0.0, highpass_hz: 0u32, denoise: "none", deess: false }
+    let .Ok(fc0) = build_voice_clean_filter(dry_only) else { assert false; return }
+    assert fc0.contains("[dry0]volume=1.000[dry1]")
+    assert fc0.contains("[wet0]anull,volume=0.000[wet1]")
+
+    assert build_voice_clean_filter(VoiceCleanSpec { input_path: "/tmp/in.mp4", output_path: "/tmp/out.mp4", denoise: "arnndn" }).is_err()
+    let rn = VoiceCleanSpec { input_path: "/tmp/in.mp4", output_path: "/tmp/out.mp4", denoise: "arnndn", rnnoise_model_path: "/tmp/sh.rnnn" }
+    let .Ok(fc_rn) = build_voice_clean_filter(rn) else { assert false; return }
+    assert fc_rn.contains("arnndn=m=/tmp/sh.rnnn")
+    assert validate_voice_clean_spec(VoiceCleanSpec { input_path: "/tmp/in.mp4", output_path: "/tmp/out.mp4", wet: 1.5 }).is_err()
+    assert validate_voice_clean_spec(VoiceCleanSpec { input_path: "/tmp/in.mp4", output_path: "/tmp/out.wav" }).is_err()
+    assert validate_voice_clean_spec(VoiceCleanSpec { input_path: "/tmp/in.mp4", output_path: "/tmp/in.mp4" }).is_err()
+    assert validate_voice_clean_spec(VoiceCleanSpec { input_path: "/tmp/in.mp4", output_path: "/tmp/out.mp4", denoise: "magic" }).is_err()
+    assert validate_voice_clean_spec(VoiceCleanSpec { input_path: "/tmp/in.mp4", output_path: "/tmp/out.mp4", target_lufs: 0.0 }).is_err()
+}
+
+test "real FFmpeg transcript cut: crossfaded joins have no click, durations and captions stay in sync" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p6-cut-")?
+        defer { let _ = try td.close() }
+        let src = std.path.join(td.path(), "talk.mp4")
+        assert p6_make_tone_clip(src, 6u32)
+        // Cut points chosen at a sine peak (1401 ms) and trough (2403 ms) so a hard cut clicks.
+        let words: Vec<WordToken> = [
+            p6_word("Hello", 0u64, 600u64),
+            p6_word("there", 650u64, 1401u64),
+            p6_word("um", 1450u64, 2350u64),
+            p6_word("so", 2403u64, 3000u64),
+            p6_word("welcome", 3050u64, 4000u64),
+            p6_word("back", 4100u64, 5900u64),
+        ]
+        let xf_patch = TranscriptPatch { delete_word_ids: [5u64], remove_fillers: true, crossfade_ms: 25u64, breath_pad_ms: 0u64 }
+        let xf_out = std.path.join(td.path(), "cut_xf.mp4")
+        let .Ok(xf) = transcript_cut_media(src, words.view_of(), xf_patch, xf_out) else { assert false; return }
+        assert xf.ranges.len() == 2u64
+        assert xf.ranges[0u64].end_ms == 1401u64 && xf.ranges[1u64].start_ms == 2403u64
+        assert xf.ranges[1u64].end_ms == 4000u64
+        assert xf.deleted_word_count == 2u64
+        assert xf.kept_ms == 2998u64
+        assert xf.file_bytes > 5_000u64
+
+        assert xf.words.len() == 4u64
+        assert xf.words[2u64].text == "so"
+        assert p6_abs_diff(xf.words[2u64].start_ms, 1401u64) <= 40u64
+        assert p6_abs_diff(xf.words[3u64].end_ms, 2998u64) <= 40u64
+
+        let hard_patch = TranscriptPatch { delete_word_ids: [5u64], remove_fillers: true, crossfade_ms: 0u64, breath_pad_ms: 0u64 }
+        let hard_out = std.path.join(td.path(), "cut_hard.mp4")
+        let .Ok(_) = transcript_cut_media(src, words.view_of(), hard_patch, hard_out) else { assert false; return }
+
+        let .Ok(info_xf) = probe_media_info(xf_out) else { assert false; return }
+        let .Ok(info_hard) = probe_media_info(hard_out) else { assert false; return }
+        assert info_xf.has_video && info_xf.has_audio
+        assert p6_abs_diff(info_xf.duration_ms, 2998u64) <= 120u64
+        assert p6_abs_diff(info_hard.duration_ms, 2998u64) <= 120u64
+
+        let d_src = p6_max_difference(src)
+        let d_xf = p6_max_difference(xf_out)
+        let d_hard = p6_max_difference(hard_out)
+        assert d_src > 0.0 && d_xf > 0.0 && d_hard > 0.0
+        assert d_xf <= d_src * 4.0
+        assert d_hard > d_xf * 5.0
+
+        assert transcript_cut_media(src, words.view_of(), xf_patch, src).is_err()
+        let no_words: Vec<WordToken> = []
+        assert transcript_cut_media(src, no_words.view_of(), xf_patch, xf_out).is_err()
+    }
+}
+
+test "real FFmpeg voice clean blends wet 0.65, keeps video, and lands in the -14 LUFS window" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p6-voice-")?
+        defer { let _ = try td.close() }
+        let src = std.path.join(td.path(), "room.mp4")
+        assert p6_make_tone_clip(src, 4u32)
+        let out = std.path.join(td.path(), "clean.mp4")
+        let spec = VoiceCleanSpec { input_path: src.clone(), output_path: out.clone() }
+        let .Ok(res) = voice_clean_media(spec) else { assert false; return }
+        assert res.normalized
+        assert res.wet > 0.64 && res.wet < 0.66
+        assert res.filter.contains("amix=inputs=2:normalize=0")
+        assert res.loudness.is_some()
+        assert res.file_bytes > 5_000u64
+        let .Ok(info) = probe_media_info(out) else { assert false; return }
+        assert info.has_video && info.has_audio
+        assert p6_abs_diff(info.duration_ms, 4000u64) <= 150u64
+        let .Ok(loud) = measure_loudness(out) else { assert false; return }
+        assert is_lufs_in_range(loud.input_i)
+
+        let raw_out = std.path.join(td.path(), "raw.m4a")
+        let raw_spec = VoiceCleanSpec { input_path: src.clone(), output_path: raw_out.clone(), normalize: false }
+        let .Ok(raw) = voice_clean_media(raw_spec) else { assert false; return }
+        assert !raw.normalized && raw.loudness.is_none()
+        assert fs_file_size(raw_out) > 1_000u64
+    }
+}
+
+test "local transcription runs whisper.cpp out of process, caches by audio hash, and fails gracefully" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p6-stt-")?
+        defer { let _ = try td.close() }
+        let src = std.path.join(td.path(), "speech.mp4")
+        assert p6_make_tone_clip(src, 2u32)
+        let model = std.path.join(td.path(), "ggml-test.bin")
+        let _ = std.sys.Fs.write_atomic(model, std.bytes.of_str("not-a-real-model").view_of())?
+
+        // Stub whisper.cpp: honours `-of <prefix>` and writes `<prefix>.json` in -ojf shape.
+        let stub = std.path.join(td.path(), "whisper-stub")
+        let json = "{\"transcription\":[{\"offsets\":{\"from\":0,\"to\":400},\"text\":\" Hello\",\"tokens\":[{\"text\":\" Hello\",\"p\":0.95}]},{\"offsets\":{\"from\":450,\"to\":700},\"text\":\" um\"},{\"offsets\":{\"from\":800,\"to\":1300},\"text\":\" world\"},{\"offsets\":{\"from\":1300,\"to\":1350},\"text\":\".\"}]}"
+        let script = "#!/bin/sh\nout=\"\"\nwhile [ \"$$#\" -gt 0 ]; do\n  if [ \"$$1\" = \"-of\" ]; then out=\"$$2\"; fi\n  shift\ndone\n[ -n \"$$out\" ] || exit 3\nprintf '%s' '${json}' > \"$$out.json\"\n"
+        let _ = std.sys.Fs.write_atomic(stub, std.bytes.of_str(script).view_of())?
+        let chmod_bin = resolve_binary("chmod", "/bin/chmod")
+        assert !chmod_bin.is_empty()
+        let chmod_args: Vec<str> = ["755", stub.clone()]
+        assert bloodkit.proc.run_sandboxed(make_media_proc_policy(chmod_bin, 10_000u64), chmod_bin, chmod_args.view_of()).ok
+
+        let cache = std.path.join(td.path(), "cache")
+        let spec = TranscribeSpec { input_path: src.clone(), model_path: model.clone(), whisper_bin: stub.clone(), cache_dir: cache.clone(), threads: 2u32 }
+        let .Ok(doc) = transcribe_media(spec) else { assert false; return }
+        assert !doc.cached
+        assert doc.schema == TRANSCRIPT_SCHEMA_VERSION
+        assert doc.model == "ggml-test.bin"
+        assert doc.audio_sha256.len() == 64u64
+        assert doc.duration_ms >= 1900u64
+        assert doc.words.len() == 3u64
+        assert doc.words[0u64].text == "Hello"
+        assert doc.words[1u64].is_filler
+        assert doc.words[2u64].text == "world."
+        assert doc.speaker_segments.len() == 1u64
+
+        // Cache hit by audio SHA-256 works even when the binary is gone.
+        let missing_bin = std.path.join(td.path(), "no-such-whisper")
+        let cached_spec = TranscribeSpec { input_path: src.clone(), model_path: model.clone(), whisper_bin: missing_bin.clone(), cache_dir: cache.clone() }
+        let .Ok(hit) = transcribe_media(cached_spec) else { assert false; return }
+        assert hit.cached
+        assert hit.words == doc.words
+        assert hit.audio_sha256 == doc.audio_sha256
+
+        // Fresh cache + missing binary / model -> actionable errors, no crash.
+        let fresh = std.path.join(td.path(), "cache2")
+        let no_bin = TranscribeSpec { input_path: src.clone(), model_path: model.clone(), whisper_bin: missing_bin.clone(), cache_dir: fresh.clone() }
+        let .Err(e_bin) = transcribe_media(no_bin) else { assert false; return }
+        assert e_bin.contains("whisper.cpp not found")
+        assert e_bin.contains("HOLLYBLOOD_WHISPER_BIN")
+        let missing_model = std.path.join(td.path(), "ggml-missing.bin")
+        let no_model = TranscribeSpec { input_path: src.clone(), model_path: missing_model, whisper_bin: stub.clone(), cache_dir: fresh.clone(), use_cache: false }
+        let .Err(e_model) = transcribe_media(no_model) else { assert false; return }
+        assert e_model.contains("model not found")
+
+        let gone = std.path.join(td.path(), "missing.mp4")
+        assert transcribe_media(TranscribeSpec { input_path: gone }).is_err()
+    }
+}
+
+test "whisper joins fragments before classifying a word and retains the original timing and confidence" {
+    let json = "{\"transcription\":[{\"text\":\" u\",\"offsets\":{\"from\":10,\"to\":30},\"tokens\":[{\"p\":0.5}]},{\"text\":\"m\",\"offsets\":{\"to\":20}},{\"text\":\"[music]\"},{\"text\":\" !\",\"offsets\":{\"to\":40}},{\"text\":\" 今\"},{\"text\":\"日\"},{\"text\":\" h\"},{\"text\":\"m\"}]}"
+    let .Ok(words) = parse_whisper_cpp_json(json) else { assert false; return }
+    assert words.len() == 3u64
+    assert words[0].text == "um!" && words[0].is_filler
+    assert words[0].confidence == 0.5
+    assert words[0].start_ms == 10 && words[0].end_ms == 40
+    assert words[1].text == "今日" && !words[1].is_filler
+    assert words[2].text == "hm" && words[2].is_filler
+}

@@ -1,0 +1,41 @@
+/// Regression tests for deduplicated SHA-256 hex hashing (`sha256_bytes_hex`, `sha256_hex`, `bytes_to_hex_lower`).
+namespace hollyblood.core
+
+test "sha256_dedupe: NIST FIPS 180-4 and binary byte test vectors" {
+    let empty_bytes: [u8] = []
+    assert bytes_to_hex_lower(empty_bytes) == ""
+    assert sha256_bytes_hex(empty_bytes) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    let abc_bytes: [u8] = "abc"
+    assert sha256_bytes_hex(abc_bytes) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let nist2 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    let nist2_bytes: [u8] = nist2
+    let nist2_expected = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    assert sha256_hex(nist2) == nist2_expected
+    assert sha256_bytes_hex(nist2_bytes) == nist2_expected
+
+    let bin2: [u8; 2] = [0x00u8, 0xFFu8]
+    assert bytes_to_hex_lower(bin2) == "00ff"
+    assert sha256_bytes_hex(bin2) == "06eb7d6a69ee19e5fbdf749018d3d2abfa04bcbd1365db312eb86dc7169389b8"
+
+    let bin6: [u8; 6] = [0x00u8, 0x01u8, 0x7Fu8, 0x80u8, 0xFEu8, 0xFFu8]
+    assert bytes_to_hex_lower(bin6) == "00017f80feff"
+    assert sha256_bytes_hex(bin6) == "a1d8748d0dbe0c9f4f6769346e7b14f8c57cbd636ef40dd40a21b96d7e78aa39"
+}
+
+test "sha256_dedupe: bytes_to_hex_lower matches std.enc.hex_32 on SHA-256 digests" {
+    let inputs: [str; 4] = ["", "hollyblood", "café 🎬 frame-0001", "a/b\\c\nd\te"]
+    for s in inputs {
+        let bs: [u8] = s
+        let digest = std.crypto.sha256(bs)
+        let via_bytes = sha256_bytes_hex(bs)
+        let via_str = sha256_hex(s)
+        let via_hex = bytes_to_hex_lower(digest)
+        assert via_bytes.len() == 64u64
+        assert via_bytes == via_str
+        assert via_bytes == via_hex
+    }
+}

@@ -1,0 +1,695 @@
+/// Typed multi-stage FFmpeg audio filtergraph types, strict pad/parameter validators,
+/// and deterministic single-pass graph compiler (zero raw filter strings).
+namespace hollyblood.edit
+
+pub const MAX_AUDIO_GRAPH_STAGES: u64 = 256u64
+pub const MAX_AUDIO_STAGE_FILTERS: u64 = 32u64
+pub const MAX_AUDIO_GRAPH_BYTES: u64 = 65_536u64
+pub const MAX_AUDIO_TIME_MS: u64 = 86_400_000u64
+pub const MAX_AUDIO_CONCAT_SEGMENTS: u64 = 64u64
+pub const MAX_AUDIO_AMIX_INPUTS: u64 = 32u64
+pub const MAX_AUDIO_SPLIT_OUTPUTS: u64 = 16u64
+pub const MIN_AUDIO_SAMPLE_RATE: u32 = 8000u32
+pub const MAX_AUDIO_SAMPLE_RATE: u32 = 192_000u32
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AudioSampleFmt {
+    Fltp,
+    S16,
+    S16p,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AmixDuration {
+    First,
+    Longest,
+    Shortest,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum AudioFilter {
+    Anull,
+    Atrim { start_ms: Option<u64>, end_ms: Option<u64>, duration_ms: Option<u64> },
+    AsetptsStart,
+    AfadeIn { start_ms: u64, duration_ms: u64 },
+    AfadeOut { start_ms: u64, duration_ms: u64 },
+    VolumeDb { gain_db: f64 },
+    Aresample { sample_rate: u32 },
+    Aformat { sample_fmt: AudioSampleFmt, channels: u32, sample_rate: Option<u32> },
+    Adelay { delay_ms: u64 },
+    Atempo { speed: f64 },
+    Highpass { freq_hz: u32 },
+    Lowpass { freq_hz: u32 },
+    VoiceClean { preset: VoiceCleanPreset },
+    LoudnormOnePass { target: LoudnessTarget },
+    LoudnormMeasure { target: LoudnessTarget },
+    LoudnormTwoPass { target: LoudnessTarget, measured: LoudnormText },
+    Ebur128 { framelog_verbose: bool },
+    AnullSrc { sample_rate: u32, channels: u32, duration_ms: Option<u64> },
+    Concat { segments: u64 },
+    Asplit { outputs: u64 },
+    Amix { inputs: u64, duration: AmixDuration, dropout_transition_ms: u64, normalize: bool },
+    SidechainCompress { threshold: f64, ratio: f64, attack_ms: f64, release_ms: f64 },
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioFilterStage {
+    pub inputs: Vec<str> = []
+    pub filters: Vec<AudioFilter> = []
+    pub outputs: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioFilterGraph {
+    pub stages: Vec<AudioFilterStage> = []
+    pub output_pad: str = "aout"
+}
+
+// ---------------------------------------------------------------------------
+// Strict Pad Label Validation (Zero Raw Filter Injection)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn parse_small_digits(bs: [u8], lo: u64, hi: u64, max_val: u64) -> Option<u64> {
+    let n = hi - lo
+    if n == 0u64 || n > 3u64 { return .None }
+    let acc: u64 = 0u64
+    let i = lo
+    while i < hi {
+        let b = bs[i]
+        if !is_ascii_digit(b) { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        i += 1u64
+    }
+    if acc > max_val { return .None }
+    .Some(acc)
+}
+
+/// Returns true iff `pad` is a valid external audio input stream specifier (`0:a` or `0:a:0`).
+priv fn is_external_audio_pad(pad: str) -> bool {
+    let bs: [u8] = pad
+    let n = bs.len
+    if n < 3u64 || n > 8u64 || !is_ascii_digit(bs[0u64]) { return false }
+    let c1: u64 = 1u64
+    while c1 < n && bs[c1] != ':' { c1 += 1u64 }
+    if c1 + 2u64 > n { return false }
+    if parse_small_digits(bs, 0u64, c1, 255u64).is_none() { return false }
+    if bs[c1 + 1u64] != 'a' { return false }
+    let after_a = c1 + 2u64
+    if after_a == n { return true }
+    if bs[after_a] != ':' { return false }
+    parse_small_digits(bs, after_a + 1u64, n, 63u64).is_some()
+}
+
+/// Validates an internal audio pad name (`[a-zA-Z][a-zA-Z0-9_]{0,31}`) and computes its
+/// compact lookup key in a single byte scan (exact bit-packed key for len <= 7; xxh64 for 8..32).
+priv fn parse_internal_pad_key(pad: str) -> Option<u64> {
+    let bs: [u8] = pad
+    let n = bs.len
+    if n == 0u64 || n > 32u64 { return .None }
+    let b0 = bs[0u64]
+    if !is_ascii_alpha(b0) { return .None }
+    if n <= 7u64 {
+        let acc: u64 = 0x8000_0000_0000_0000u64 | (n << 56u64) | b0.to_u64()
+        let i: u64 = 1u64
+        while i < n {
+            let b = bs[i]
+            if !is_ascii_alpha(b) && !is_ascii_digit(b) && b != '_' { return .None }
+            acc = acc | (b.to_u64() << (i * 8u64))
+            i += 1u64
+        }
+        return .Some(acc)
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let b = bs[i]
+        if !is_ascii_alpha(b) && !is_ascii_digit(b) && b != '_' { return .None }
+        i += 1u64
+    }
+    .Some(std.hash.xxh64(bs, 0u64) & 0x7FFF_FFFF_FFFF_FFFFu64)
+}
+
+/// Returns true iff `pad` is a valid internal audio pad name (`[a-zA-Z][a-zA-Z0-9_]{0,31}`).
+pub fn is_valid_audio_output_pad(pad: str) -> bool {
+    parse_internal_pad_key(pad).is_some()
+}
+
+/// Returns true iff `pad` is a valid audio stage input (external `0:a`/`0:a:0` or internal pad).
+pub fn is_valid_audio_input_pad(pad: str) -> bool {
+    is_external_audio_pad(pad) || is_valid_audio_output_pad(pad)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Numeric Formatting & Filter Validation
+// ---------------------------------------------------------------------------
+
+priv fn push_u64_ascii(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let buf: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let cur = v
+    while cur > 0u64 {
+        buf[len] = ('0' + (cur % 10u64).to_u8())
+        cur = cur / 10u64
+        len += 1u64
+    }
+    while len > 0u64 {
+        len -= 1u64
+        out.push_byte(buf[len])
+    }
+}
+
+priv fn push_ms_secs(mut out: std.bytes.Bytes, ms: u64) {
+    let sec = ms / 1000u64
+    let rem = ms % 1000u64
+    push_u64_ascii(mut out, sec)
+    out.push_byte('.')
+    out.push_byte('0' + (rem / 100u64).to_u8())
+    out.push_byte('0' + ((rem / 10u64) % 10u64).to_u8())
+    out.push_byte('0' + (rem % 10u64).to_u8())
+}
+
+/// Formats a validated finite `f64` with up to 3 decimal places (trimming trailing zeros),
+/// guaranteeing only ASCII `-`, `0..9`, `.` bytes ever appear in rendered filtergraphs.
+priv fn push_fixed3_trimmed(mut out: std.bytes.Bytes, val: f64) {
+    let neg = val < 0.0
+    let mag = if neg { -val } else { val }
+    let scaled = std.f64.round(mag * 1000.0).to_u64()
+    if neg && scaled > 0u64 { out.push_byte('-') }
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    push_u64_ascii(mut out, whole)
+    if frac == 0u64 { return }
+    out.push_byte('.')
+    let d1 = frac / 100u64
+    let d2 = (frac / 10u64) % 10u64
+    let d3 = frac % 10u64
+    out.push_byte('0' + d1.to_u8())
+    if d2 != 0u64 || d3 != 0u64 { out.push_byte('0' + d2.to_u8()) }
+    if d3 != 0u64 { out.push_byte('0' + d3.to_u8()) }
+}
+
+priv fn is_valid_sample_rate(sr: u32) -> bool {
+    sr >= MIN_AUDIO_SAMPLE_RATE && sr <= MAX_AUDIO_SAMPLE_RATE
+}
+
+priv fn channel_layout_name(channels: u32) -> Result<str, str> {
+    match channels {
+        1u32 => .Ok("mono")
+        2u32 => .Ok("stereo")
+        _ => .Err("channels must be 1 (mono) or 2 (stereo)")
+    }
+}
+
+priv fn sample_fmt_name(fmt: AudioSampleFmt) -> str {
+    match fmt {
+        .Fltp => "fltp"
+        .S16 => "s16"
+        .S16p => "s16p"
+    }
+}
+
+priv fn amix_duration_name(dur: AmixDuration) -> str {
+    match dur {
+        .First => "first"
+        .Longest => "longest"
+        .Shortest => "shortest"
+    }
+}
+
+priv fn push_atrim_filter(
+    mut out: std.bytes.Bytes,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+    duration_ms: Option<u64>,
+) -> Result<bool, str> {
+    if start_ms.is_none() && end_ms.is_none() && duration_ms.is_none() {
+        return .Err("atrim requires at least one of start_ms, end_ms, or duration_ms")
+    }
+    if end_ms.is_some() && duration_ms.is_some() {
+        return .Err("atrim cannot specify both end_ms and duration_ms")
+    }
+    if start_ms is .Some(s) && s > MAX_AUDIO_TIME_MS {
+        return .Err("atrim start_ms exceeds max cap")
+    }
+    if end_ms is .Some(e) {
+        if e == 0u64 || e > MAX_AUDIO_TIME_MS { return .Err("atrim end_ms out of bounds") }
+        if start_ms is .Some(s) && e <= s { return .Err("atrim end_ms must exceed start_ms") }
+    }
+    if duration_ms is .Some(d) {
+        if d == 0u64 || d > MAX_AUDIO_TIME_MS { return .Err("atrim duration_ms out of bounds") }
+    }
+    out.push_bytes("atrim=")
+    let first = true
+    if start_ms is .Some(s) {
+        out.push_bytes("start=")
+        push_ms_secs(mut out, s)
+        first = false
+    }
+    if end_ms is .Some(e) {
+        if !first { out.push_byte(':') }
+        out.push_bytes("end=")
+        push_ms_secs(mut out, e)
+        first = false
+    }
+    if duration_ms is .Some(d) {
+        if !first { out.push_byte(':') }
+        out.push_bytes("duration=")
+        push_ms_secs(mut out, d)
+    }
+    .Ok(true)
+}
+
+priv fn push_afade_filter(mut out: std.bytes.Bytes, kind: str, start_ms: u64, duration_ms: u64) -> Result<bool, str> {
+    if start_ms > MAX_AUDIO_TIME_MS { return .Err("afade start_ms exceeds max cap") }
+    if duration_ms == 0u64 || duration_ms > MAX_AUDIO_TIME_MS {
+        return .Err("afade duration_ms must be in 1..=${MAX_AUDIO_TIME_MS}")
+    }
+    out.push_bytes("afade=t=")
+    out.push_bytes(kind)
+    out.push_bytes(":st=")
+    push_ms_secs(mut out, start_ms)
+    out.push_bytes(":d=")
+    push_ms_secs(mut out, duration_ms)
+    .Ok(true)
+}
+
+priv fn push_aformat_filter(
+    mut out: std.bytes.Bytes,
+    sample_fmt: AudioSampleFmt,
+    channels: u32,
+    sample_rate: Option<u32>,
+) -> Result<bool, str> {
+    let layout = channel_layout_name(channels)?
+    out.push_bytes("aformat=sample_fmts=")
+    out.push_bytes(sample_fmt_name(sample_fmt))
+    out.push_bytes(":channel_layouts=")
+    out.push_bytes(layout)
+    if sample_rate is .Some(sr) {
+        if !is_valid_sample_rate(sr) { return .Err("aformat sample_rate out of bounds") }
+        out.push_bytes(":sample_rates=")
+        push_u64_ascii(mut out, sr.to_u64())
+    }
+    .Ok(true)
+}
+
+priv fn push_anullsrc_filter(
+    mut out: std.bytes.Bytes,
+    sample_rate: u32,
+    channels: u32,
+    duration_ms: Option<u64>,
+) -> Result<bool, str> {
+    if !is_valid_sample_rate(sample_rate) { return .Err("anullsrc sample_rate out of bounds") }
+    let layout = channel_layout_name(channels)?
+    out.push_bytes("anullsrc=r=")
+    push_u64_ascii(mut out, sample_rate.to_u64())
+    out.push_bytes(":cl=")
+    out.push_bytes(layout)
+    if duration_ms is .Some(d) {
+        if d == 0u64 || d > MAX_AUDIO_TIME_MS { return .Err("anullsrc duration_ms out of bounds") }
+        out.push_bytes(":d=")
+        push_ms_secs(mut out, d)
+    }
+    .Ok(true)
+}
+
+priv fn push_sidechain_filter(
+    mut out: std.bytes.Bytes,
+    threshold: f64,
+    ratio: f64,
+    attack_ms: f64,
+    release_ms: f64,
+) -> Result<bool, str> {
+    if !std.f64.is_finite(threshold) || threshold < 0.001 || threshold > 1.0 {
+        return .Err("sidechaincompress threshold must be in [0.001, 1.0]")
+    }
+    if !std.f64.is_finite(ratio) || ratio < 1.0 || ratio > 20.0 {
+        return .Err("sidechaincompress ratio must be in [1.0, 20.0]")
+    }
+    if !std.f64.is_finite(attack_ms) || attack_ms < 0.01 || attack_ms > 2000.0 {
+        return .Err("sidechaincompress attack_ms must be in [0.01, 2000.0]")
+    }
+    if !std.f64.is_finite(release_ms) || release_ms < 0.01 || release_ms > 9000.0 {
+        return .Err("sidechaincompress release_ms must be in [0.01, 9000.0]")
+    }
+    out.push_bytes("sidechaincompress=threshold=")
+    push_fixed3_trimmed(mut out, threshold)
+    out.push_bytes(":ratio=")
+    push_fixed3_trimmed(mut out, ratio)
+    out.push_bytes(":attack=")
+    push_fixed3_trimmed(mut out, attack_ms)
+    out.push_bytes(":release=")
+    push_fixed3_trimmed(mut out, release_ms)
+    .Ok(true)
+}
+
+priv fn push_loudnorm_target_filter(mut out: std.bytes.Bytes, target: LoudnessTarget, measure: bool) -> Result<bool, str> {
+    let _ = validate_loudnorm_params(target.target_lufs, target.true_peak_dbtp, target.lra)?
+    out.push_bytes("loudnorm=I=")
+    push_fixed3_trimmed(mut out, target.target_lufs)
+    out.push_bytes(":TP=")
+    push_fixed3_trimmed(mut out, target.true_peak_dbtp)
+    out.push_bytes(":LRA=")
+    push_fixed3_trimmed(mut out, target.lra)
+    if measure { out.push_bytes(":print_format=json") }
+    .Ok(true)
+}
+
+priv fn push_atempo_filter(mut out: std.bytes.Bytes, speed: f64) -> Result<bool, str> {
+    if !std.f64.is_finite(speed) || speed <= 0.0 || speed > 8.0 {
+        return .Err("atempo speed must be finite and in (0.0, 8.0]")
+    }
+    let rem = speed
+    let first = true
+    let steps: u64 = 0u64
+    while rem > 2.0 && steps < 8u64 {
+        if !first { out.push_byte(',') }
+        out.push_bytes("atempo=2.0")
+        rem = rem / 2.0
+        first = false
+        steps += 1u64
+    }
+    while rem < 0.5 && steps < 16u64 {
+        if !first { out.push_byte(',') }
+        out.push_bytes("atempo=0.5")
+        rem = rem * 2.0
+        first = false
+        steps += 1u64
+    }
+    if !first { out.push_byte(',') }
+    out.push_bytes("atempo=")
+    push_fixed3_trimmed(mut out, rem)
+    .Ok(true)
+}
+
+priv fn push_freq_filter(mut out: std.bytes.Bytes, name: str, freq_hz: u32) -> Result<bool, str> {
+    if freq_hz < 20u32 || freq_hz > 20_000u32 {
+        return .Err("${name} freq_hz must be in [20, 20000]")
+    }
+    out.push_bytes(name)
+    out.push_bytes("=f=")
+    push_u64_ascii(mut out, freq_hz.to_u64())
+    .Ok(true)
+}
+
+priv fn push_amix_filter(
+    mut out: std.bytes.Bytes,
+    inputs: u64,
+    duration: AmixDuration,
+    dropout_transition_ms: u64,
+    normalize: bool,
+) -> Result<bool, str> {
+    if inputs < 2u64 || inputs > MAX_AUDIO_AMIX_INPUTS {
+        return .Err("amix inputs must be in 2..=${MAX_AUDIO_AMIX_INPUTS}")
+    }
+    if dropout_transition_ms > 60_000u64 {
+        return .Err("amix dropout_transition_ms exceeds 60000")
+    }
+    out.push_bytes("amix=inputs=")
+    push_u64_ascii(mut out, inputs)
+    out.push_bytes(":duration=")
+    out.push_bytes(amix_duration_name(duration))
+    out.push_bytes(":dropout_transition=")
+    push_ms_secs(mut out, dropout_transition_ms)
+    out.push_bytes(":normalize=")
+    out.push_byte(if normalize { '1' } else { '0' })
+    .Ok(true)
+}
+
+priv fn push_audio_filter(mut out: std.bytes.Bytes, f: AudioFilter) -> Result<bool, str> {
+    match f {
+        .Anull => { out.push_bytes("anull"); .Ok(true) }
+        .Atrim { start_ms, end_ms, duration_ms } => push_atrim_filter(mut out, start_ms, end_ms, duration_ms)
+        .AsetptsStart => { out.push_bytes("asetpts=PTS-STARTPTS"); .Ok(true) }
+        .AfadeIn { start_ms, duration_ms } => push_afade_filter(mut out, "in", start_ms, duration_ms)
+        .AfadeOut { start_ms, duration_ms } => push_afade_filter(mut out, "out", start_ms, duration_ms)
+        .VolumeDb { gain_db } => {
+            if !std.f64.is_finite(gain_db) || gain_db < -60.0 || gain_db > 24.0 {
+                return .Err("volume gain_db must be in [-60.0, 24.0]")
+            }
+            out.push_bytes("volume=")
+            push_fixed3_trimmed(mut out, gain_db)
+            out.push_bytes("dB")
+            .Ok(true)
+        }
+        .Aresample { sample_rate } => {
+            if !is_valid_sample_rate(sample_rate) { return .Err("aresample sample_rate out of bounds") }
+            out.push_bytes("aresample=")
+            push_u64_ascii(mut out, sample_rate.to_u64())
+            .Ok(true)
+        }
+        .Aformat { sample_fmt, channels, sample_rate } => push_aformat_filter(mut out, sample_fmt, channels, sample_rate)
+        .Adelay { delay_ms } => {
+            if delay_ms > MAX_AUDIO_OFFSET_MS { return .Err("adelay delay_ms exceeds max cap") }
+            out.push_bytes("adelay=")
+            push_u64_ascii(mut out, delay_ms)
+            out.push_bytes(":all=1")
+            .Ok(true)
+        }
+        .Atempo { speed } => push_atempo_filter(mut out, speed)
+        .Highpass { freq_hz } => push_freq_filter(mut out, "highpass", freq_hz)
+        .Lowpass { freq_hz } => push_freq_filter(mut out, "lowpass", freq_hz)
+        .VoiceClean { preset } => { out.push_bytes(build_voice_preset_filter(preset)); .Ok(true) }
+        .LoudnormOnePass { target } => push_loudnorm_target_filter(mut out, target, false)
+        .LoudnormMeasure { target } => push_loudnorm_target_filter(mut out, target, true)
+        .LoudnormTwoPass { target, measured } => push_loudnorm_apply_filter_text_into(mut out, target, measured)
+        .Ebur128 { framelog_verbose } => {
+            out.push_bytes(if framelog_verbose { "ebur128=framelog=verbose" } else { "ebur128=peak=true" })
+            .Ok(true)
+        }
+        .AnullSrc { sample_rate, channels, duration_ms } => push_anullsrc_filter(mut out, sample_rate, channels, duration_ms)
+        .Concat { segments } => {
+            if segments == 0u64 || segments > MAX_AUDIO_CONCAT_SEGMENTS {
+                return .Err("concat segments must be in 1..=${MAX_AUDIO_CONCAT_SEGMENTS}")
+            }
+            out.push_bytes("concat=n=")
+            push_u64_ascii(mut out, segments)
+            out.push_bytes(":v=0:a=1")
+            .Ok(true)
+        }
+        .Asplit { outputs } => {
+            if outputs < 2u64 || outputs > MAX_AUDIO_SPLIT_OUTPUTS {
+                return .Err("asplit outputs must be in 2..=${MAX_AUDIO_SPLIT_OUTPUTS}")
+            }
+            out.push_bytes("asplit=")
+            push_u64_ascii(mut out, outputs)
+            .Ok(true)
+        }
+        .Amix { inputs, duration, dropout_transition_ms, normalize } => {
+            push_amix_filter(mut out, inputs, duration, dropout_transition_ms, normalize)
+        }
+        .SidechainCompress { threshold, ratio, attack_ms, release_ms } => {
+            push_sidechain_filter(mut out, threshold, ratio, attack_ms, release_ms)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage Topology & Connectivity Validator + Single-Pass Graph Compiler
+// ---------------------------------------------------------------------------
+
+priv fn is_head_only_filter(f: AudioFilter) -> bool {
+    match f {
+        .AnullSrc { .. } | .Concat { .. } | .Amix { .. } | .SidechainCompress { .. } => true
+        _ => false
+    }
+}
+
+priv fn expected_stage_input_arity(first: AudioFilter) -> u64 {
+    match first {
+        .AnullSrc { .. } => 0u64
+        .Concat { segments } => segments
+        .Amix { inputs, .. } => inputs
+        .SidechainCompress { .. } => 2u64
+        _ => 1u64
+    }
+}
+
+priv fn expected_stage_output_arity(last: AudioFilter) -> u64 {
+    match last {
+        .Asplit { outputs } => outputs
+        _ => 1u64
+    }
+}
+
+priv fn validate_stage_shape(stage: AudioFilterStage) -> Result<bool, str> {
+    let nf = stage.filters.len()
+    if nf == 0u64 || nf > MAX_AUDIO_STAGE_FILTERS {
+        return .Err("audio stage must contain 1..=${MAX_AUDIO_STAGE_FILTERS} filters")
+    }
+    let fi: u64 = 0u64
+    while fi < nf {
+        let f = stage.filters[fi]
+        if fi > 0u64 && is_head_only_filter(f) {
+            return .Err("source/merge filter must appear first in its stage")
+        }
+        if fi + 1u64 < nf && (f is .Asplit { .. }) {
+            return .Err("asplit must appear last in its stage")
+        }
+        fi += 1u64
+    }
+    let want_in = expected_stage_input_arity(stage.filters[0u64])
+    if stage.inputs.len() != want_in {
+        return .Err("stage input pad count (${stage.inputs.len()}) does not match filter arity (${want_in})")
+    }
+    let want_out = expected_stage_output_arity(stage.filters[nf - 1u64])
+    if stage.outputs.len() != want_out {
+        return .Err("stage output pad count (${stage.outputs.len()}) does not match filter arity (${want_out})")
+    }
+    .Ok(true)
+}
+
+@derive(Copy)
+priv struct PadSlot {
+    hash: u64
+    stage_idx: u64
+    out_idx: u64
+    consumed: bool
+}
+
+priv fn find_pad_slot(stages: [AudioFilterStage], slots: [PadSlot], name: str, name_key: u64) -> Option<u64> {
+    let exact = (name_key & 0x8000_0000_0000_0000u64) != 0u64
+    let nb: [u8] = name
+    let i: u64 = 0u64
+    while i < slots.len {
+        let sl = slots[i]
+        if sl.hash == name_key {
+            if exact { return .Some(i) }
+            let cand: [u8] = stages[sl.stage_idx].outputs[sl.out_idx]
+            if cand.len == nb.len && std.bytes.eq(cand, nb) {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@inline
+priv fn push_bracketed_pad(mut out: std.bytes.Bytes, pad: str) {
+    out.push_byte('[')
+    out.push_bytes(pad)
+    out.push_byte(']')
+}
+
+priv fn compile_stage(
+    mut out: std.bytes.Bytes,
+    stages: [AudioFilterStage],
+    stage_idx: u64,
+    mut slots: Vec<PadSlot>,
+) -> Result<bool, str> {
+    let stage = stages[stage_idx]
+    let _ = validate_stage_shape(stage)?
+    for inp in stage.inputs {
+        let ib: [u8] = inp
+        if ib.len > 0u64 && is_ascii_digit(ib[0u64]) {
+            if !is_external_audio_pad(inp) {
+                return .Err("invalid audio input pad: ${inp}")
+            }
+            push_bracketed_pad(mut out, inp)
+        } else if parse_internal_pad_key(inp) is .Some(h) {
+            let .Some(idx) = find_pad_slot(stages, slots.view_of(), inp, h) else {
+                return .Err("undefined internal audio input pad: ${inp}")
+            }
+            if slots[idx].consumed {
+                return .Err("internal audio pad consumed more than once (use Asplit): ${inp}")
+            }
+            slots[idx].consumed = true
+            push_bracketed_pad(mut out, inp)
+        } else {
+            return .Err("invalid audio input pad: ${inp}")
+        }
+    }
+    let fi: u64 = 0u64
+    while fi < stage.filters.len() {
+        if fi > 0u64 { out.push_byte(',') }
+        let _ = push_audio_filter(mut out, stage.filters[fi])?
+        fi += 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < stage.outputs.len() {
+        let outp = stage.outputs[oi]
+        let .Some(h) = parse_internal_pad_key(outp) else {
+            return .Err("invalid audio output pad: ${outp}")
+        }
+        if find_pad_slot(stages, slots.view_of(), outp, h).is_some() {
+            return .Err("duplicate audio output pad: ${outp}")
+        }
+        slots.push(PadSlot { hash: h, stage_idx: stage_idx, out_idx: oi, consumed: false })
+        push_bracketed_pad(mut out, outp)
+        oi += 1u64
+    }
+    .Ok(true)
+}
+
+/// Compiles and validates a typed multi-stage `AudioFilterGraph` into a deterministic FFmpeg
+/// `-filter_complex` expression. Fails closed on invalid pads, cycles, dangling/unconsumed pads,
+/// arity mismatches, or out-of-range filter parameters.
+pub fn build_audio_filter_graph(graph: AudioFilterGraph) -> Result<str, str> {
+    let stages = graph.stages.view_of()
+    let ns = stages.len
+    if ns == 0u64 || ns > MAX_AUDIO_GRAPH_STAGES {
+        return .Err("audio graph must contain 1..=${MAX_AUDIO_GRAPH_STAGES} stages")
+    }
+    let .Some(out_h) = parse_internal_pad_key(graph.output_pad) else {
+        return .Err("invalid graph output_pad: ${graph.output_pad}")
+    }
+    let slots: Vec<PadSlot> = Vec.with_capacity(ns + 4u64)
+    let cap = if ns <= 2u64 { 128u64 } else { ns * 96u64 + 64u64 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let si: u64 = 0u64
+    while si < ns {
+        if si > 0u64 { out.push_byte(';') }
+        let _ = compile_stage(mut out, stages, si, mut slots)?
+        if out.len() > MAX_AUDIO_GRAPH_BYTES {
+            return .Err("compiled audio filtergraph exceeds max size (${MAX_AUDIO_GRAPH_BYTES} bytes)")
+        }
+        si += 1u64
+    }
+    let out_b: [u8] = graph.output_pad
+    let out_exact = (out_h & 0x8000_0000_0000_0000u64) != 0u64
+    let found_output = false
+    for sl in slots {
+        let is_out = if sl.hash == out_h {
+            if out_exact {
+                true
+            } else {
+                let pb: [u8] = stages[sl.stage_idx].outputs[sl.out_idx]
+                pb.len == out_b.len && std.bytes.eq(pb, out_b)
+            }
+        } else {
+            false
+        }
+        if is_out {
+            if sl.consumed {
+                return .Err("graph output_pad was already consumed by a later stage: ${graph.output_pad}")
+            }
+            found_output = true
+        } else if !sl.consumed {
+            let pad_name = stages[sl.stage_idx].outputs[sl.out_idx]
+            return .Err("unconsumed intermediate audio pad: ${pad_name}")
+        }
+    }
+    if !found_output {
+        return .Err("graph output_pad was never produced: ${graph.output_pad}")
+    }
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Validates a typed multi-stage `AudioFilterGraph` without executing FFmpeg.
+pub fn validate_audio_filter_graph(graph: AudioFilterGraph) -> Result<bool, str> {
+    let _ = build_audio_filter_graph(graph)?
+    .Ok(true)
+}

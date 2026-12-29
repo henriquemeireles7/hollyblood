@@ -1,0 +1,74 @@
+namespace hollyblood.motion
+
+test "p3 draft: final rgb24 x264 argv is unchanged and draft swaps only preset and crf" {
+    let fin = rgb24_x264_args(320u32, 180u32, 10u32, "/tmp/f.rgb24", "/tmp/o.mp4", hollyblood.core.RenderQuality.Final)
+    let legacy: Vec<str> = [
+        "-y", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "rgb24",
+        "-video_size", "320x180", "-framerate", "10",
+        "-i", "/tmp/f.rgb24", "-c:v", "libx264", "-preset", "veryfast",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", "/tmp/o.mp4",
+    ]
+    assert fin == legacy
+    let dr = rgb24_x264_args(160u32, 90u32, 10u32, "/tmp/f.rgb24", "/tmp/o.draft.mp4", hollyblood.core.RenderQuality.Draft)
+    assert dr.len() == legacy.len() + 2u64
+    assert dr[8u64] == "160x90" && dr[10u64] == "10"
+    assert dr[16u64] == "ultrafast" && dr[17u64] == "-crf" && dr[18u64] == "32"
+    assert dr[dr.len() - 1u64] == "/tmp/o.draft.mp4"
+
+    let tiny = draft_motion_spec(MotionSceneSpec { width: 100u32, height: 1080u32, fps: 24u32, duration_ms: 900u64 })
+    assert tiny.width == 64u32 && tiny.height == 540u32
+    assert tiny.fps == 24u32 && tiny.duration_ms == 900u64
+    let film = draft_film_spec(FilmSpec { width: 1280u32, height: 720u32, fps: 24u32, duration_ms: 900u64 })
+    assert film.width == 640u32 && film.height == 360u32
+    assert film_total_frames(film) == film_total_frames(FilmSpec { width: 1280u32, height: 720u32, fps: 24u32, duration_ms: 900u64 })
+}
+
+test "p3 draft e2e: motion render draft is half-size, same frames, own path, final untouched" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p3-motion-")?
+        defer { let _ = try td.close() }
+        let spec = MotionSceneSpec {
+            template: "product_reveal_3d", title: "DRAFT", width: 320u32, height: 180u32,
+            fps: 10u32, duration_ms: 300u64,
+        }
+        let out = std.path.join(td.path(), "reveal.mp4")
+        let .Ok(fin) = render_motion_mp4_quality(spec, out, hollyblood.core.RenderQuality.Final) else { assert false; return }
+        assert !fin.draft && fin.width == 320u32 && fin.height == 180u32
+        let final_bytes = std.sys.Fs.read(out)?
+
+        let .Ok(dr) = render_motion_mp4_quality(spec, out, hollyblood.core.RenderQuality.Draft) else { assert false; return }
+        assert dr.draft
+        assert dr.output_path == std.path.join(td.path(), "reveal.draft.mp4")
+        assert dr.width == 160u32 && dr.height == 90u32
+        assert dr.frame_count == fin.frame_count
+        assert dr.fps == fin.fps
+        assert dr.bytes_written > 0u64
+        assert std.sys.Fs.read(out)? == final_bytes
+    }
+}
+
+test "p3 draft e2e: film render and still drafts are half-size with the same frame count" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p3-film-")?
+        defer { let _ = try td.close() }
+        let spec = FilmSpec {
+            template: "openpbr_product", width: 256u32, height: 144u32, fps: 10u32,
+            duration_ms: 300u64, backend: "cpu_fallback",
+        }
+        let out = std.path.join(td.path(), "film.draft.mp4")
+        let .Ok(dr) = film_render_quality(spec, out, hollyblood.core.RenderQuality.Draft) else { assert false; return }
+        assert dr.draft
+        assert dr.output_path == out
+        assert dr.width == 128u32 && dr.height == 72u32
+        assert dr.frame_count == film_total_frames(spec)
+        assert dr.duration_ms == spec.duration_ms
+        assert dr.bytes_written > 0u64
+
+        let png = std.path.join(td.path(), "still.png")
+        let .Ok(st) = film_still_quality(spec, "f2", png, hollyblood.core.RenderQuality.Draft) else { assert false; return }
+        assert st.draft && st.frame_idx == 2u64
+        assert st.output_path == std.path.join(td.path(), "still.draft.png")
+        assert st.width == 128u32 && st.height == 72u32
+        assert st.total_frames == film_total_frames(spec)
+    }
+}

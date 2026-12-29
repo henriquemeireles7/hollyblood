@@ -1,0 +1,442 @@
+/// Comprehensive tests for Wave 1 2D code-video engine:
+/// B1 (TTF/OTF typography, pairings, kerning, vector & librsvg rendering),
+/// B2 (Remotion-style Composition/Sequence/spring/interpolate),
+/// B3 (`bloodui` HTML/CSS/SVG plates, capture backend cascade, alpha overlay & composition MP4).
+namespace hollyblood.motion
+
+test "B1: real TTF/OTF font discovery, binary magic validation, pairings, kerning, and wrapping" {
+    provide { std.sys.Host } {
+        // Binary magic checks
+        let ttf_sig: [u8; 4] = [0x00u8, 0x01u8, 0x00u8, 0x00u8]
+        let otf_sig: [u8; 4] = ['O', 'T', 'T', 'O']
+        let true_sig: [u8; 4] = ['t', 'r', 'u', 'e']
+        let ttc_sig: [u8; 4] = ['t', 't', 'c', 'f']
+        let bad_sig: [u8; 4] = ['N', 'O', 'P', 'E']
+        assert validate_font_magic(ttf_sig) == .Some("ttf")
+        assert validate_font_magic(otf_sig) == .Some("otf")
+        assert validate_font_magic(true_sig) == .Some("ttf")
+        assert validate_font_magic(ttc_sig) == .Some("ttc")
+        assert validate_font_magic(bad_sig).is_none()
+
+        // Live system font discovery must find real validated TTF/OTF/TTC fonts on Linux or macOS
+        let inv = discover_system_fonts()
+        assert inv.ok
+        assert inv.fonts.len() >= 4u64
+        assert inv.pairings.len() == 3u64
+        let has_serif_italic = false
+        for f in inv.fonts {
+            assert f.size_bytes >= 1024u64
+            if f.role == "serif_italic" { has_serif_italic = true }
+        }
+        assert has_serif_italic
+
+        // Optical kerning reduces width for classic kerning pairs
+        assert kerning_adjust_em('A', 'V') < 0.0f32
+        assert kerning_adjust_em('T', 'o') < 0.0f32
+        assert kerning_adjust_em('H', 'H') == 0.0f32
+
+        let st_kern = TextStyle { role: .CondensedDisplay, font_size_px: 64.0f32, kerning: true }
+        let st_no_kern = TextStyle { role: .CondensedDisplay, font_size_px: 64.0f32, kerning: false }
+        let (wk, _) = measure_styled_text("AVATAR To Va", st_kern)
+        let (wn, _) = measure_styled_text("AVATAR To Va", st_no_kern)
+        assert wk < wn
+
+        // Word wrapping splits long text deterministically
+        let lines = wrap_styled_text("Editorial cinema typography engine in pure Blood", st_kern, 240.0f32)
+        assert lines.len() >= 2u64
+    }
+}
+
+test "B1: pure CPU anti-aliased vector text and librsvg TTF/OTF PNG plate render cleanly" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-typo-")?
+        defer { let _ = try td.close() }
+
+        // CPU vector render with drop shadow + outline + serif italic + condensed display
+        let fb = FrameBuffer.new(320u32, 180u32, Rgba8.new(11u8, 12u8, 16u8, 255u8))
+        let st1 = TextStyle {
+            role: .CondensedDisplay,
+            font_size_px: 44.0f32,
+            fill_hex: "#F5F6FA",
+            stroke_hex: "#000000",
+            stroke_width_px: 2.0f32,
+            shadow_dx: 2.0f32,
+            shadow_dy: 3.0f32,
+            shadow_blur: 2.0f32,
+            shadow_opacity: 0.5f32,
+        }
+        let st2 = TextStyle {
+            role: .SerifItalic,
+            font_size_px: 28.0f32,
+            fill_hex: "#F59E0B",
+        }
+        draw_styled_text(mut fb, 24i32, 36i32, "HOLLYBLOOD", st1)
+        draw_styled_text(mut fb, 24i32, 98i32, "Editorial Cinema", st2)
+        // Verify non-background pixels were rasterized
+        let lit: u64 = 0u64
+        let i: u64 = 0u64
+        while i < fb.rgba.len() {
+            if fb.rgba[i] > 100u8 || fb.rgba[i + 1u64] > 100u8 { lit += 1u64 }
+            i += 4u64
+        }
+        assert lit > 200u64
+
+        // True FreeType/HarfBuzz/Fontconfig librsvg render
+        let items: Vec<PositionedText> = [
+            PositionedText { text: "HOLLYBLOOD", x: 32.0f32, y: 28.0f32, style: st1 },
+            PositionedText { text: "Editorial <Cinema> & Motion", x: 32.0f32, y: 92.0f32, style: st2 },
+        ]
+        let svg = build_typography_svg(640u32, 240u32, "#0B0C10", true, items.view_of())
+        assert svg.contains("Liberation Serif")
+        assert svg.contains("Nimbus Sans Narrow")
+        assert svg.contains("feDropShadow")
+        assert svg.contains("&lt;Cinema&gt; &amp; Motion")
+
+        let png_path = std.path.join(td.path(), "typo_plate.png")
+        let res = render_typography_plate_png(640u32, 240u32, "#0B0C10", true, items.view_of(), png_path)
+        assert res.is_ok()
+        if res is .Ok(r) {
+            assert r.width == 640u32
+            assert r.height == 240u32
+            assert r.bytes_written > 500u64
+        }
+    }
+}
+
+test "B2: spring physics (underdamped, critically damped, overdamped), interpolate, and hex lerp" {
+    // Frame <= 0 returns 0
+    let under = SpringConfig { mass: 1.0, stiffness: 120.0, damping: 8.0, overshoot_clamping: false }
+    assert spring_value(0.0, 30.0, under) == 0.0
+    assert spring_value(-5.0, 30.0, under) == 0.0
+
+    // Underdamped overshoots > 1.0 then settles near 1.0
+    let max_under = 0.0
+    let f: i32 = 1i32
+    while f <= 45i32 {
+        let v = spring_value(f.to_f64(), 30.0, under)
+        if v > max_under { max_under = v }
+        f += 1i32
+    }
+    assert max_under > 1.05
+    let settled = spring_value(180.0, 30.0, under)
+    assert (settled - 1.0).abs() < 0.01
+
+    // Overshoot clamping caps <= 1.0
+    let clamped_cfg = SpringConfig { mass: 1.0, stiffness: 120.0, damping: 8.0, overshoot_clamping: true }
+    assert spring_value(15.0, 30.0, clamped_cfg) <= 1.0
+
+    // Critically damped (zeta == 1.0 -> damping = 2*sqrt(100) = 20.0) stays monotonic in (0, 1]
+    let crit = SpringConfig { mass: 1.0, stiffness: 100.0, damping: 20.0, overshoot_clamping: false }
+    let c5 = spring_value(5.0, 30.0, crit)
+    let c15 = spring_value(15.0, 30.0, crit)
+    let c60 = spring_value(60.0, 30.0, crit)
+    assert c5 > 0.0 && c5 < c15 && c15 <= 1.0 && (c60 - 1.0).abs() < 0.01
+
+    // Overdamped (zeta > 1.0) settles smoothly without overshoot
+    let over = SpringConfig { mass: 1.0, stiffness: 100.0, damping: 32.0, overshoot_clamping: false }
+    let o10 = spring_value(10.0, 30.0, over)
+    let o90 = spring_value(90.0, 30.0, over)
+    assert o10 > 0.0 && o10 < 1.0 && o90 <= 1.0 && (o90 - 1.0).abs() < 0.05
+
+    // interpolate modes: Clamp, Extend, Identity
+    assert interpolate(-10.0, 0.0, 10.0, 100.0, 200.0, .Clamp, .Clamp) == 100.0
+    assert interpolate(20.0, 0.0, 10.0, 100.0, 200.0, .Clamp, .Clamp) == 200.0
+    assert interpolate(20.0, 0.0, 10.0, 100.0, 200.0, .Clamp, .Extend) == 300.0
+    assert interpolate(-5.0, 0.0, 10.0, 100.0, 200.0, .Identity, .Clamp) == -5.0
+    assert (interpolate(5.0, 0.0, 10.0, 100.0, 200.0, .Clamp, .Clamp) - 150.0).abs() < 1e-6
+
+    // interpolate_stops piecewise linear
+    let in_r: [f64; 3] = [0.0, 10.0, 30.0]
+    let out_r: [f64; 3] = [0.0, 1.0, 0.0]
+    let .Ok(mid1) = interpolate_stops(5.0, in_r, out_r, .Clamp, .Clamp) else { assert false; return }
+    let .Ok(mid2) = interpolate_stops(20.0, in_r, out_r, .Clamp, .Clamp) else { assert false; return }
+    assert (mid1 - 0.5).abs() < 1e-6
+    assert (mid2 - 0.5).abs() < 1e-6
+    // Unordered in_range rejected
+    let bad_in: [f64; 2] = [10.0, 5.0]
+    let bad_out: [f64; 2] = [0.0, 1.0]
+    assert interpolate_stops(7.0, bad_in, bad_out, .Clamp, .Clamp).is_err()
+
+    // Linear-light hex color interpolation
+    assert interpolate_hex_color(0.0f32, "#000000", "#FFFFFF") == .Ok("#000000")
+    assert interpolate_hex_color(1.0f32, "#000000", "#FFFFFF") == .Ok("#FFFFFF")
+    let .Ok(mid_hex) = interpolate_hex_color(0.5f32, "#000000", "#FFFFFF") else { assert false; return }
+    // Linear midpoint 0.5 encodes to ~#BCBCBC in sRGB (brighter than naive #808080)
+    assert mid_hex != "#808080" && mid_hex.starts_with("#")
+    assert interpolate_hex_color(0.5f32, "bad", "#FFFFFF").is_err()
+}
+
+test "B2+B3: CompositionSpec JSON roundtrip, bloodui HTML/SVG plates, alpha overlay, and MP4 encode" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-comp2d-")?
+        defer { let _ = try td.close() }
+
+        // 1. Composition validation, JSON roundtrip, local frames, CPU + SVG frames
+        let comp = default_editorial_composition("HOLLYBLOOD 2D", "Remotion-grade engine", "WAVE 1", 320u32, 180u32, 10u32, 10u64)
+        assert validate_composition(comp).is_ok()
+        let comp_json = composition_to_json(comp)
+        assert parse_composition_json(comp_json) == .Ok(comp.clone())
+        assert sequence_local_frame(comp.sequences[1u64], 0u64).is_none()
+        assert sequence_local_frame(comp.sequences[1u64], 2u64) == .Some(0u64)
+
+        let .Ok(cpu_fb) = evaluate_composition_frame(comp, 4u64) else { assert false; return }
+        assert cpu_fb.rgba.len() == (320u64 * 180u64 * 4u64)
+        let .Ok(svg_frame) = build_composition_frame_svg(comp, 4u64) else { assert false; return }
+        assert svg_frame.contains("HOLLYBLOOD 2D")
+        assert svg_frame.contains("Liberation Serif")
+
+        // 2. bloodui HTML/CSS + SVG plate generation & XSS escaping
+        let plate_spec = PlateSpec {
+            template: "metric_callout",
+            title: "Zero <script>alert(1)</script> Slop",
+            subtitle: "WCAG AA bloodui tokens",
+            badge: "OBSIDIAN",
+            metric_value: "160ms",
+            metric_label: "1080p Plate",
+            theme_preset: "obsidian",
+            theme_mode: "dark",
+            width: 320u32,
+            height: 180u32,
+            transparent_bg: true,
+        }
+        let .Ok(html) = build_bloodui_plate_html(plate_spec) else { assert false; return }
+        assert html.contains("--bui-accent:")
+        assert !html.contains("<script>")
+        assert html.contains("&lt;script&gt;")
+
+        let .Ok(plate_svg) = build_bloodui_plate_svg(plate_spec) else { assert false; return }
+        assert !plate_svg.contains("<script>")
+        assert plate_svg.contains("feDropShadow")
+
+        // 3. Render real straight-alpha PNG plate + verify dimensions via bloodkit.visual
+        let plate_png = std.path.join(td.path(), "plate.png")
+        let p_res = render_plate_png(plate_spec, plate_png)
+        assert p_res.is_ok()
+        if p_res is .Ok(pr) {
+            assert pr.width == 320u32 && pr.height == 180u32
+            assert pr.backend_used == "librsvg" || pr.backend_used == "cpu_vector"
+            assert pr.bytes_written > 400u64
+        }
+
+        // 4. Render real Remotion-style Composition MP4 via single FFmpeg librsvg pass
+        let comp_mp4 = std.path.join(td.path(), "comp.mp4")
+        let v_res = render_composition_mp4(comp, comp_mp4)
+        assert v_res.is_ok()
+        if v_res is .Ok(vr) {
+            assert vr.width == 320u32 && vr.height == 180u32
+            assert vr.frame_count == 10u64
+            assert vr.bytes_written > 500u64
+        }
+
+        // 5. Composite straight-alpha plate over rendered MP4 with time window
+        let overlaid_mp4 = std.path.join(td.path(), "overlaid.mp4")
+        let o_res = composite_plate_over_video(comp_mp4, plate_png, overlaid_mp4, 0i32, 0i32, 0.1, 0.8)
+        assert o_res.is_ok()
+        if o_res is .Ok(ov) {
+            assert ov.bytes_written > 500u64
+        }
+
+        // Security: unsafe paths blocked
+        assert render_plate_png(plate_spec, "../escape.png").is_err()
+        assert render_composition_mp4(comp, "-y").is_err()
+        assert composite_plate_over_video(comp_mp4, plate_png, "../bad.mp4", 0i32, 0i32, 0.0, 0.5).is_err()
+    }
+}
+
+test "B3-perf: tight bbox crop, RGB24 premultiplied compositing, dy clipping, shape bar, and identical-frame reuse" {
+    // 1. Empty transparent layer crops to 0x0 and leaves frame + dirty untouched
+    let fw: u32 = 16u32
+    let fh: u32 = 12u32
+    let empty_rgba = Vec.with_capacity<u8>(fw.to_u64() * fh.to_u64() * 4u64)
+    let zi: u64 = 0u64
+    while zi < fw.to_u64() * fh.to_u64() * 4u64 {
+        empty_rgba.push(0u8)
+        zi += 1u64
+    }
+    let empty_crop = crop_rgba_layer(empty_rgba.view_of(), fw, fh)
+    assert empty_crop.w == 0u32 && empty_crop.h == 0u32 && empty_crop.rgba.is_empty()
+
+    let backdrop = Vec.with_capacity<u8>(fw.to_u64() * fh.to_u64() * 3u64)
+    let bi: u64 = 0u64
+    while bi < fw.to_u64() * fh.to_u64() {
+        backdrop.push(20u8); backdrop.push(40u8); backdrop.push(60u8)
+        bi += 1u64
+    }
+    let frame = Vec.with_capacity<u8>(backdrop.len())
+    let ci: u64 = 0u64
+    while ci < backdrop.len() { frame.push(backdrop[ci]); ci += 1u64 }
+
+    let dirty = DirtySpan { active: false, y0: 0u32, y1: 0u32 }
+    composite_cropped_layer_rgb24(mut frame, fw, fh, empty_crop, 0i32, 255u8, mut dirty)
+    assert !dirty.active
+
+    // 2. Non-empty layer at [x=3..=6, y=2..=4] crops tightly to (3, 2, 4x3)
+    let layer_rgba = Vec.with_capacity<u8>(fw.to_u64() * fh.to_u64() * 4u64)
+    let li: u64 = 0u64
+    while li < fw.to_u64() * fh.to_u64() * 4u64 { layer_rgba.push(0u8); li += 1u64 }
+    // Opaque pixel at (3, 2): (200, 100, 50, 255)
+    let p1 = (2u64 * fw.to_u64() + 3u64) * 4u64
+    layer_rgba[p1] = 200u8; layer_rgba[p1 + 1u64] = 100u8; layer_rgba[p1 + 2u64] = 50u8; layer_rgba[p1 + 3u64] = 255u8
+    // Semi-transparent premultiplied pixel at (6, 4): (128, 64, 32, 128)
+    let p2 = (4u64 * fw.to_u64() + 6u64) * 4u64
+    layer_rgba[p2] = 128u8; layer_rgba[p2 + 1u64] = 64u8; layer_rgba[p2 + 2u64] = 32u8; layer_rgba[p2 + 3u64] = 128u8
+
+    let cropped = crop_rgba_layer(layer_rgba.view_of(), fw, fh)
+    assert cropped.x0 == 3u32 && cropped.y0 == 2u32 && cropped.w == 4u32 && cropped.h == 3u32
+    assert cropped.rgba.len() == 4u64 * 3u64 * 4u64
+
+    // 3. Zero-alpha skip leaves frame & dirty untouched
+    composite_cropped_layer_rgb24(mut frame, fw, fh, cropped, 0i32, 0u8, mut dirty)
+    assert !dirty.active
+
+    // 4. Full-opacity composite with positive dy=+3: (3,2)->(3,5) opaque, (6,4)->(6,7) semi-premul, (4,2)->(4,5) sa=0 untouched
+    composite_cropped_layer_rgb24(mut frame, fw, fh, cropped, 3i32, 255u8, mut dirty)
+    assert dirty.active && dirty.y0 == 5u32 && dirty.y1 == 7u32
+    let d1 = (5u64 * fw.to_u64() + 3u64) * 3u64
+    assert frame[d1] == 200u8 && frame[d1 + 1u64] == 100u8 && frame[d1 + 2u64] == 50u8
+    let d_skip = (5u64 * fw.to_u64() + 4u64) * 3u64
+    assert frame[d_skip] == 20u8 && frame[d_skip + 1u64] == 40u8 && frame[d_skip + 2u64] == 60u8
+    let d2 = (7u64 * fw.to_u64() + 6u64) * 3u64
+    // premul(128,64,32,a=128) over (20,40,60): r=128+10=138, g=64+20=84, b=32+30=62
+    assert frame[d2] >= 137u8 && frame[d2] <= 139u8
+    assert frame[d2 + 1u64] >= 83u8 && frame[d2 + 1u64] <= 85u8
+    assert frame[d2 + 2u64] >= 61u8 && frame[d2 + 2u64] <= 63u8
+
+    // 5. Dirty-row reset restores frame byte-for-byte to backdrop
+    reset_dirty_rows_rgb24(mut frame, backdrop.view_of(), fw, dirty)
+    let ri: u64 = 0u64
+    while ri < frame.len() {
+        assert frame[ri] == backdrop[ri]
+        ri += 1u64
+    }
+
+    // 6. Negative dy clipping (y0=2, dy=-3 => row 0 clipped, rows 1..2 land at dst y=0..1) and modulated alpha
+    dirty = DirtySpan { active: false, y0: 0u32, y1: 0u32 }
+    composite_cropped_layer_rgb24(mut frame, fw, fh, cropped, -3i32, 128u8, mut dirty)
+    assert dirty.active && dirty.y0 == 0u32 && dirty.y1 == 1u32
+    // Pixel (6, 4) had local row 2 -> dst row 2 - 3 + 2 = 1; alpha_eff = 64 -> r ~= 64 + 20*191/255 = 79
+    let d_neg = (1u64 * fw.to_u64() + 6u64) * 3u64
+    assert frame[d_neg] >= 78u8 && frame[d_neg] <= 80u8
+
+    // 7. Completely out-of-bounds dy clamping (both above and below canvas) is a safe no-op
+    reset_dirty_rows_rgb24(mut frame, backdrop.view_of(), fw, dirty)
+    dirty = DirtySpan { active: false, y0: 0u32, y1: 0u32 }
+    composite_cropped_layer_rgb24(mut frame, fw, fh, cropped, -50i32, 255u8, mut dirty)
+    composite_cropped_layer_rgb24(mut frame, fw, fh, cropped, 50i32, 255u8, mut dirty)
+    assert !dirty.active
+
+    // 8. Pure-Blood anti-aliased shape bar draws inside bounds and clamps safely off-screen
+    draw_shape_bar_rgb24(mut frame, fw, fh, 2.0, 3.0, 10.0, 245u8, 158u8, 11u8, 255u8, mut dirty)
+    assert dirty.active && dirty.y0 <= 3u32 && dirty.y1 >= 8u32
+    let d_bar = (6u64 * fw.to_u64() + 7u64) * 3u64
+    assert frame[d_bar] == 245u8 && frame[d_bar + 1u64] == 158u8 && frame[d_bar + 2u64] == 11u8
+    reset_dirty_rows_rgb24(mut frame, backdrop.view_of(), fw, dirty)
+    dirty = DirtySpan { active: false, y0: 0u32, y1: 0u32 }
+    draw_shape_bar_rgb24(mut frame, fw, fh, 100.0, 100.0, 10.0, 245u8, 158u8, 11u8, 255u8, mut dirty)
+    assert !dirty.active
+
+    // 9. Identical-frame reuse detects settled frames vs active spring-motion frames
+    let comp = default_editorial_composition("PERF", "Fast", "OK", 320u32, 180u32, 30u32, 60u64)
+    let cmds_f3: Vec<FrameLayerCmd> = []
+    let cmds_f4: Vec<FrameLayerCmd> = []
+    let cmds_f36: Vec<FrameLayerCmd> = []
+    let cmds_f37: Vec<FrameLayerCmd> = []
+    for seq in comp.sequences {
+        let .Ok(kind) = parse_sequence_layer_kind(seq.kind) else { assert false; return }
+        cmds_f3.push(eval_single_cmd(comp, seq, kind, 3u64))
+        cmds_f4.push(eval_single_cmd(comp, seq, kind, 4u64))
+        cmds_f36.push(eval_single_cmd(comp, seq, kind, 36u64))
+        cmds_f37.push(eval_single_cmd(comp, seq, kind, 37u64))
+    }
+    assert !cmds_equal(cmds_f3.view_of(), cmds_f4.view_of())
+    assert cmds_equal(cmds_f36.view_of(), cmds_f37.view_of())
+}
+
+test "B3-perf: end-to-end cached composition MP4 (Typography+Badge+Shape+PlateSvg) matches mid-frame PNG" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-comp2d-parity-")?
+        defer { let _ = try td.close() }
+
+        let comp = CompositionSpec {
+            id: "parity-4-layers",
+            width: 320u32,
+            height: 180u32,
+            fps: 30u32,
+            duration_in_frames: 40u64,
+            bg_hex: "#0B0C10",
+            accent_hex: "#F59E0B",
+            fg_hex: "#F5F6FA",
+            theme_preset: "obsidian",
+            theme_mode: "dark",
+            sequences: [
+                SequenceSpec {
+                    id: "badge-1", from_frame: 0u64, duration_in_frames: 40u64,
+                    kind: "badge", badge: "LIVE", x_pct: 0.06, y_pct: 0.08,
+                    font_size_px: 18.0, accent_hex: "#F59E0B", fg_hex: "#0B0C10",
+                    spring_enter: true, enter_frames: 10u64, exit_frames: 6u64,
+                },
+                SequenceSpec {
+                    id: "plate-1", from_frame: 2u64, duration_in_frames: 38u64,
+                    kind: "plate_svg", plate_template: "lower_third_card",
+                    title: "CACHED PLATE", subtitle: "Single librsvg batch", badge: "PRO",
+                    plate_items: ["HOLLYBLOOD", "10X", "FASTER"],
+                    spring_enter: true, enter_frames: 10u64, exit_frames: 6u64,
+                },
+                SequenceSpec {
+                    id: "typo-1", from_frame: 1u64, duration_in_frames: 39u64,
+                    kind: "typography", title: "HOLLYBLOOD", subtitle: "Cinema 2D",
+                    font_role: "condensed_display", x_pct: 0.06, y_pct: 0.34,
+                    font_size_px: 34.0, accent_hex: "#FBBF24", fg_hex: "#F5F6FA",
+                    stroke_hex: "#0B0C10", stroke_width_px: 1.5,
+                    spring_enter: true, enter_frames: 12u64, exit_frames: 6u64,
+                },
+                SequenceSpec {
+                    id: "shape-1", from_frame: 3u64, duration_in_frames: 37u64,
+                    kind: "shape", x_pct: 0.06, y_pct: 0.62,
+                    font_size_px: 18.0, accent_hex: "#F59E0B", fg_hex: "#F5F6FA",
+                    spring_enter: true, enter_frames: 12u64, exit_frames: 6u64,
+                },
+            ],
+        }
+        assert validate_composition(comp).is_ok()
+
+        let out_mp4 = std.path.join(td.path(), "parity.mp4")
+        let .Ok(vr) = render_composition_mp4(comp, out_mp4) else { assert false; return }
+        assert vr.width == 320u32 && vr.height == 180u32
+        assert vr.frame_count == 40u64
+        assert vr.bytes_written > 1000u64
+
+        let mid_frame: u64 = 24u64
+        let ref_png = std.path.join(td.path(), "mid_ref.png")
+        let .Ok(pr) = render_composition_frame_png(comp, mid_frame, ref_png) else { assert false; return }
+        assert pr.width == 320u32 && pr.height == 180u32 && pr.bytes_written > 500u64
+
+        // Decode ALL frames from MP4 and single frame from ref PNG to verify exact frame count & visual parity
+        let .Ok(ffmpeg_bin) = resolve_ffmpeg_bin() else { assert false; return }
+        let policy = comp_ffmpeg_policy(ffmpeg_bin)
+        let mp4_raw = std.path.join(td.path(), "mp4_all.rgb")
+        let png_raw = std.path.join(td.path(), "png_mid.rgb")
+        let args_mp4: [str; 10] = ["-y", "-loglevel", "error", "-i", out_mp4.clone(), "-f", "rawvideo", "-pix_fmt", "rgb24", mp4_raw.clone()]
+        let args_png: [str; 10] = ["-y", "-loglevel", "error", "-i", ref_png.clone(), "-f", "rawvideo", "-pix_fmt", "rgb24", png_raw.clone()]
+        assert bloodkit.proc.run_sandboxed(policy, ffmpeg_bin, args_mp4).ok
+        assert bloodkit.proc.run_sandboxed(policy, ffmpeg_bin, args_png).ok
+
+        let frame_bytes = 320u64 * 180u64 * 3u64
+        let .Ok(st_mp4) = (try std.sys.Fs.stat(mp4_raw)) else { assert false; return }
+        assert st_mp4.len == 40u64 * frame_bytes
+
+        let .Ok(mp4_mid) = read_layer_frame_bytes(mp4_raw, mid_frame * frame_bytes, frame_bytes) else { assert false; return }
+        let .Ok(png_mid) = read_layer_frame_bytes(png_raw, 0u64, frame_bytes) else { assert false; return }
+        let mv = mp4_mid.view_of()
+        let pv = png_mid.view_of()
+        let sum_diff: u64 = 0u64
+        let bi: u64 = 0u64
+        while bi < frame_bytes {
+            let d = if mv[bi] >= pv[bi] { (mv[bi] - pv[bi]).to_u64() } else { (pv[bi] - mv[bi]).to_u64() }
+            sum_diff += d
+            bi += 1u64
+        }
+        let mean_diff = sum_diff.to_f64() / frame_bytes.to_f64()
+        assert mean_diff < 6.0
+    }
+}

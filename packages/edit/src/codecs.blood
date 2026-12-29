@@ -1,0 +1,639 @@
+/// Codec profiles: zero-config `auto_hw` hardware encoder discovery (VideoToolbox, NVENC,
+/// VAAPI, QSV) with deterministic `libx264` fallback, plus straight-alpha ProRes 4444 and
+/// VP9 `yuva420p` export profiles.
+namespace hollyblood.edit
+
+pub const CODEC_AUTO_HW: str = "auto_hw"
+pub const HW_TRIAL_TIMEOUT_MS: u64 = 15_000u64
+pub const VAAPI_RENDER_NODE: str = "/dev/dri/renderD128"
+
+@derive(std.Json, Eq, Show)
+pub struct CodecProfile {
+    pub id: str
+    pub encoder: str
+    pub pix_fmt: str
+    pub container_ext: str
+    pub alpha: bool = false
+    pub hardware: bool = false
+    pub pre_input_args: Vec<str> = []
+    pub filter_suffix: str = ""
+    pub fallback_reason: str = ""
+}
+
+/// Encoders the local FFmpeg lists (`listed`) and the hardware ones that passed a 1-frame trial (`working`).
+@derive(std.Json, Eq, Show)
+pub struct EncoderCaps {
+    pub host_os: str = "linux"
+    pub listed: Vec<str> = []
+    pub working: Vec<str> = []
+}
+
+priv fn vec_has(items: [str], needle: str) -> bool {
+    for it in items {
+        if it == needle { return true }
+    }
+    false
+}
+
+priv fn non_empty_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in line.split(" ") {
+        let tt = t.trim()
+        if !tt.is_empty() { out.push(tt.clone()) }
+    }
+    out
+}
+
+/// Parses `ffmpeg -hide_banner -encoders` output into the list of video encoder names.
+pub fn parse_ffmpeg_encoder_list(stdout: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_body = false
+    for raw in stdout.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("------") {
+            in_body = true
+            continue
+        }
+        if !in_body || line.is_empty() { continue }
+        let toks = non_empty_tokens(line)
+        if toks.len() < 2u64 { continue }
+        let flags = toks[0u64]
+        if flags.len() != 6u64 || flags.byte(0u64) != 'V' { continue }
+        out.push(toks[1u64].clone())
+    }
+    out
+}
+
+/// Hardware encoder candidates in preference order for `family` (`h264` or `hevc`) on `host_os`.
+pub fn hw_encoder_candidates(host_os: str, family: str) -> Vec<str> {
+    if family != "h264" && family != "hevc" { return [] }
+    if host_os == "macos" { return ["${family}_videotoolbox"] }
+    ["${family}_nvenc", "${family}_vaapi", "${family}_qsv"]
+}
+
+priv fn software_encoder_for(family: str) -> str {
+    if family == "hevc" { "libx265" } else { "libx264" }
+}
+
+priv fn is_hw_encoder_name(enc: str) -> bool {
+    enc.ends_with("_videotoolbox") || enc.ends_with("_nvenc") || enc.ends_with("_vaapi") || enc.ends_with("_qsv")
+}
+
+/// Base profile for a named encoder (no availability check).
+pub fn profile_for_encoder(enc: str) -> CodecProfile {
+    let base = CodecProfile { id: enc.clone(), encoder: enc.clone(), pix_fmt: "yuv420p", container_ext: "mp4" }
+    if enc == "prores_ks" {
+        return CodecProfile { id: "prores_4444", encoder: enc.clone(), pix_fmt: "yuva444p10le", container_ext: "mov", alpha: true }
+    }
+    if enc == "libvpx-vp9" {
+        return CodecProfile { id: "vp9_alpha", encoder: enc.clone(), pix_fmt: "yuva420p", container_ext: "webm", alpha: true }
+    }
+    if enc.ends_with("_vaapi") {
+        return CodecProfile {
+            id: enc.clone(),
+            encoder: enc.clone(),
+            pix_fmt: "vaapi",
+            container_ext: "mp4",
+            hardware: true,
+            pre_input_args: ["-vaapi_device", VAAPI_RENDER_NODE],
+            filter_suffix: "format=nv12,hwupload",
+        }
+    }
+    if enc.ends_with("_qsv") {
+        return CodecProfile { id: enc.clone(), encoder: enc.clone(), pix_fmt: "nv12", container_ext: "mp4", hardware: true }
+    }
+    if is_hw_encoder_name(enc) {
+        return CodecProfile { id: enc.clone(), encoder: enc.clone(), pix_fmt: "yuv420p", container_ext: "mp4", hardware: true }
+    }
+    base
+}
+
+priv fn auto_hw_profile(family: str, caps: EncoderCaps) -> Result<CodecProfile, str> {
+    for cand in hw_encoder_candidates(caps.host_os, family) {
+        if vec_has(caps.listed.view_of(), cand) && vec_has(caps.working.view_of(), cand) {
+            let p = profile_for_encoder(cand)
+            return .Ok(CodecProfile { id: "${family}_auto_hw", ..p })
+        }
+    }
+    let sw = software_encoder_for(family)
+    let sw_enc = if vec_has(caps.listed.view_of(), sw) || caps.listed.is_empty() { sw } else { "libx264" }
+    let p = profile_for_encoder(sw_enc)
+    .Ok(CodecProfile { id: "${family}_auto_hw", fallback_reason: "no working ${family} hardware encoder on ${caps.host_os}; using ${sw_enc}", ..p })
+}
+
+priv fn require_listed(enc: str, caps: EncoderCaps) -> Result<bool, str> {
+    if !caps.listed.is_empty() && !vec_has(caps.listed.view_of(), enc) {
+        return .Err("encoder ${enc} is not available in this ffmpeg build")
+    }
+    .Ok(true)
+}
+
+/// Resolves a requested codec id (`libx264`, `auto_hw`, `hevc_auto_hw`, `prores_4444`,
+/// `vp9_alpha`, or an explicit encoder name) against probed `caps`.
+pub fn select_codec_profile(codec: str, caps: EncoderCaps) -> Result<CodecProfile, str> {
+    let c = codec.trim()
+    if c.is_empty() || c == "libx264" || c == "h264" { return .Ok(profile_for_encoder("libx264")) }
+    if c == CODEC_AUTO_HW || c == "h264_auto_hw" { return auto_hw_profile("h264", caps) }
+    if c == "hevc_auto_hw" { return auto_hw_profile("hevc", caps) }
+    if c == "prores_4444" || c == "prores" {
+        let _ = require_listed("prores_ks", caps)?
+        return .Ok(profile_for_encoder("prores_ks"))
+    }
+    if c == "vp9_alpha" || c == "vp9" {
+        let _ = require_listed("libvpx-vp9", caps)?
+        return .Ok(profile_for_encoder("libvpx-vp9"))
+    }
+    if c == "libx265" || c == "hevc" {
+        let _ = require_listed("libx265", caps)?
+        return .Ok(profile_for_encoder("libx265"))
+    }
+    if is_hw_encoder_name(c) {
+        if !vec_has(caps.working.view_of(), c) {
+            return .Err("hardware encoder ${c} did not pass a trial encode on this host")
+        }
+        return .Ok(profile_for_encoder(c))
+    }
+    .Err("unsupported codec: ${c} (expected libx264|libx265|auto_hw|hevc_auto_hw|prores_4444|vp9_alpha|<hw encoder>)")
+}
+
+priv fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// FFmpeg video encoder args for `p` honoring a CRF-style quality (0 best .. 51 worst) and x264 preset.
+pub fn codec_profile_video_args(p: CodecProfile, crf: u32, preset: str) -> Vec<str> {
+    let q = clamp_u32(crf, 0u32, 51u32)
+    let enc = p.encoder
+    if enc == "prores_ks" {
+        return ["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le", "-alpha_bits", "16", "-vendor", "apl0"]
+    }
+    if enc == "libvpx-vp9" {
+        let vq = clamp_u32(q + 8u32, 4u32, 63u32)
+        return ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", "${vq}", "-row-mt", "1", "-auto-alt-ref", "0"]
+    }
+    if enc.ends_with("_videotoolbox") {
+        let vt_q = 100u32 - clamp_u32(q * 2u32, 0u32, 99u32)
+        let args: Vec<str> = ["-c:v", enc.clone(), "-q:v", "${vt_q}", "-allow_sw", "1", "-pix_fmt", "yuv420p"]
+        if enc.starts_with("hevc") {
+            args.push("-tag:v")
+            args.push("hvc1")
+        }
+        return args
+    }
+    if enc.ends_with("_nvenc") {
+        return ["-c:v", enc.clone(), "-preset", "p4", "-rc", "vbr", "-cq", "${q}", "-b:v", "0", "-pix_fmt", "yuv420p"]
+    }
+    if enc.ends_with("_vaapi") {
+        return ["-c:v", enc.clone(), "-qp", "${q}"]
+    }
+    if enc.ends_with("_qsv") {
+        return ["-c:v", enc.clone(), "-global_quality", "${q}", "-pix_fmt", "nv12"]
+    }
+    let pr = if preset.is_empty() { "fast" } else { preset }
+    let args: Vec<str> = ["-c:v", enc.clone(), "-preset", pr.clone(), "-crf", "${q}", "-pix_fmt", "yuv420p"]
+    if enc == "libx265" {
+        args.push("-tag:v")
+        args.push("hvc1")
+    }
+    args
+}
+
+/// FFmpeg audio encoder args matching the profile container.
+pub fn codec_profile_audio_args(p: CodecProfile) -> Vec<str> {
+    if p.container_ext == "webm" { return ["-c:a", "libopus", "-b:a", "128k"] }
+    if p.container_ext == "mov" { return ["-c:a", "pcm_s16le"] }
+    ["-c:a", "aac", "-b:a", "192k"]
+}
+
+/// Container-level output flags (fast-start moov atom for MP4/MOV).
+pub fn codec_profile_container_args(p: CodecProfile) -> Vec<str> {
+    if p.container_ext == "mp4" || p.container_ext == "mov" { return ["-movflags", "+faststart"] }
+    []
+}
+
+/// Args for a 1-frame synthetic trial encode to `-f null` proving the encoder works on this host.
+pub fn build_encoder_trial_args(p: CodecProfile) -> Vec<str> {
+    let args: Vec<str> = ["-hide_banner", "-v", "error"]
+    for a in p.pre_input_args { args.push(a.clone()) }
+    for a in ["-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1:r=10"] { args.push(a.clone()) }
+    if !p.filter_suffix.is_empty() {
+        args.push("-vf")
+        args.push(p.filter_suffix.clone())
+    }
+    for a in codec_profile_video_args(p, 23u32, "ultrafast") { args.push(a.clone()) }
+    for a in ["-frames:v", "1", "-an", "-f", "null", "-"] { args.push(a.clone()) }
+    args
+}
+
+/// Detects `macos` (via the CoreServices version plist) or falls back to `linux`.
+pub fn detect_host_os() -> str needs { std.sys.Fs } {
+    if fs_path_exists("/System/Library/CoreServices/SystemVersion.plist") { "macos" } else { "linux" }
+}
+
+pub const CAPS_CACHE_VERSION: u32 = 2u32
+pub const CAPS_CACHE_FILE: str = "encoder-caps-v2.json"
+/// Set to any value but `0` to bypass the encoder-caps cache (no read, no write).
+pub const NO_CAPS_CACHE_ENV: str = "HOLLYBLOOD_NO_CAPS_CACHE"
+pub const NVIDIA_CTL_NODE: str = "/dev/nvidiactl"
+priv const CAPS_CACHE_MAX_BYTES: u64 = 262_144u64
+
+/// Stat identity of one file the resolved `ffmpeg` depends on.
+@derive(std.Json, Eq, Show)
+pub struct FileStamp {
+    pub path: str
+    pub mtime_ns: i64
+    pub ctime_ns: i64
+    pub size: u64
+}
+
+/// Identity of the FFmpeg build and the host devices a cached probe answer is valid for. When the
+/// resolved `ffmpeg` is a wrapper script, `wrapper_hash` and `targets` also pin the script body
+/// and the executables it references; a script with no resolvable target pins `version_hash`.
+@derive(std.Json, Eq, Show)
+pub struct EncoderCapsKey {
+    pub ffmpeg_path: str
+    pub mtime_ns: i64
+    pub ctime_ns: i64
+    pub size: u64
+    pub host_os: str
+    pub has_vaapi_render_node: bool
+    pub has_nvidia_node: bool
+    pub wrapper_hash: u64 = 0u64
+    pub targets: Vec<FileStamp> = []
+    pub version_hash: u64 = 0u64
+}
+
+/// On-disk encoder-caps cache: listed encoders plus trial results for `trialed_families` only.
+@derive(std.Json, Eq, Show)
+pub struct EncoderCapsCache {
+    pub version: u32
+    pub key: EncoderCapsKey
+    pub listed: Vec<str>
+    pub trialed_families: Vec<str>
+    pub working: Vec<str>
+}
+
+/// True when `HOLLYBLOOD_NO_CAPS_CACHE` is set to anything but empty or `0`.
+pub fn caps_cache_disabled() -> bool needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(NO_CAPS_CACHE_ENV) else { return false }
+    let t = v.trim()
+    !t.is_empty() && t != "0"
+}
+
+/// `$XDG_CACHE_HOME/hollyblood` (absolute only, per the XDG spec), else `$HOME/.cache/hollyblood`, else empty.
+pub fn caps_cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(x) {
+        if x.starts_with("/") { return std.path.join(x, "hollyblood") }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if h.starts_with("/") { return std.path.join(std.path.join(h, ".cache"), "hollyblood") }
+    }
+    ""
+}
+
+/// Full encoder-caps cache file path, or empty when no cache location is known.
+pub fn caps_cache_path() -> str needs { std.sys.Env } {
+    let dir = caps_cache_dir()
+    if dir.is_empty() { "" } else { std.path.join(dir, CAPS_CACHE_FILE) }
+}
+
+priv const WRAPPER_MAX_BYTES: u64 = 65_536u64
+priv const WRAPPER_MAX_TARGETS: u64 = 16u64
+
+priv fn file_stamp(path: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.stat(path) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    .Some(FileStamp { path: path.clone(), mtime_ns: st.modified.ns, ctime_ns: st.changed.ns, size: st.len })
+}
+
+/// Shell word boundary: whitespace, quotes, `=`, `;`, parens, pipes, `&`, redirects, backtick.
+priv fn is_word_sep(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 34u8 || b == 39u8 || b == 61u8 || b == 59u8 || b == 40u8 || b == 41u8 || b == 124u8 || b == 38u8 || b == 60u8 || b == 62u8 || b == 96u8
+}
+
+/// Distinct absolute-path words in a shell script body, in one pass that jumps between `/` bytes.
+pub fn wrapper_path_words(body: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let slash: [u8; 1] = [47u8]
+    let n = body.len()
+    let i = std.bytes.find(body, 0u64, n, slash)
+    while i < n {
+        let end = i
+        while end < n && !is_word_sep(body[end]) { end = end + 1u64 }
+        if i == 0u64 || is_word_sep(body[i - 1u64]) {
+            if (try std.bytes.to_str(body[i..end])) is .Ok(w) {
+                if !vec_has(out.view_of(), w) { out.push(w) }
+            }
+        }
+        i = std.bytes.find(body, end, n, slash)
+    }
+    out
+}
+
+priv fn stamp_listed(stamps: [FileStamp], path: str) -> bool {
+    for s in stamps {
+        if s.path == path { return true }
+    }
+    false
+}
+
+/// Stamp of `word` when it resolves to an executable regular file other than `script`.
+priv fn executable_stamp(script: str, word: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    let real = match try std.sys.Fs.resolve(word) {
+        .Ok(r) => r
+        .Err(_) => return .None
+    }
+    if real == script { return .None }
+    let st = match try std.sys.Fs.stat(real) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    if st.kind != .File || (st.mode & 0o111u16) == 0u16 { return .None }
+    .Some(FileStamp { path: real, mtime_ns: st.modified.ns, ctime_ns: st.changed.ns, size: st.len })
+}
+
+/// Distinct executable stamps for `words` (only `ffmpeg`-named words when `named_only`).
+priv fn stamp_words(script: str, words: [str], named_only: bool) -> Vec<FileStamp> needs { std.sys.Fs } {
+    let out: Vec<FileStamp> = []
+    for w in words {
+        if out.len() >= WRAPPER_MAX_TARGETS { break }
+        if named_only && !std.text.contains(basename_of(w), "ffmpeg") { continue }
+        let .Some(stamp) = executable_stamp(script, w) else { continue }
+        if !stamp_listed(out.view_of(), stamp.path) { out.push(stamp) }
+    }
+    out
+}
+
+/// Executables a wrapper body references (resolved, de-duplicated, never the script itself).
+/// Words named like `ffmpeg` win (and spare the stat of every other word); otherwise every
+/// referenced executable is pinned.
+priv fn wrapper_targets(script: str, body: [u8]) -> Vec<FileStamp> needs { std.sys.Fs } {
+    let words = wrapper_path_words(body)
+    let named = stamp_words(script, words.view_of(), true)
+    if !named.is_empty() { return named }
+    stamp_words(script, words.view_of(), false)
+}
+
+/// Last-resort validator: FNV-1a of the first `ffmpeg -version` line (one fork).
+priv fn ffmpeg_version_hash() -> Option<u64> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let res = run_ffmpeg_args(["-version"], DEFAULT_FFPROBE_TIMEOUT_MS)
+    if !res.ok { return .None }
+    let lines = res.stdout.split("\n")
+    if lines.is_empty() { return .None }
+    let first = lines[0u64].trim()
+    if first.is_empty() { return .None }
+    .Some(std.hash.fnv1a(std.bytes.of_str(first).view_of()))
+}
+
+/// Offset of the script body after the shebang line, or `.None` when `raw` is not a `#!` script.
+priv fn script_body_start(raw: [u8]) -> Option<u64> {
+    if raw.len() < 2u64 || raw[0u64] != 35u8 || raw[1u64] != 33u8 { return .None }
+    let newline: [u8; 1] = [10u8]
+    let nl = std.bytes.find(raw, 0u64, raw.len(), newline)
+    .Some(if nl < raw.len() { nl + 1u64 } else { raw.len() })
+}
+
+/// Pins a wrapper script's bytes and exec targets into `key`; a real binary passes through.
+priv fn pin_wrapper(move key: EncoderCapsKey) -> Option<EncoderCapsKey> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if key.size < 2u64 || key.size > WRAPPER_MAX_BYTES { return .Some(key) }
+    let raw = match try std.sys.Fs.read(key.ffmpeg_path) {
+        .Ok(r) => r
+        .Err(_) => return .None
+    }
+    let .Some(start) = script_body_start(raw.view_of()) else { return .Some(key) }
+    let targets = wrapper_targets(key.ffmpeg_path, raw.view_of()[start..raw.len()])
+    let pinned = EncoderCapsKey { wrapper_hash: std.hash.fnv1a(raw.view_of()), targets: targets, ..key }
+    if !pinned.targets.is_empty() { return .Some(pinned) }
+    let .Some(v) = ffmpeg_version_hash() else { return .None }
+    .Some(EncoderCapsKey { version_hash: v, ..pinned })
+}
+
+/// Cache key for the FFmpeg at `bin` (symlinks resolved, wrapper scripts pinned to their targets)
+/// on this host, or `.None` if it cannot be identified.
+pub fn current_caps_key(bin: str, os: str) -> Option<EncoderCapsKey> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let real = match try std.sys.Fs.resolve(bin) {
+        .Ok(r) => r
+        .Err(_) => return .None
+    }
+    let .Some(stamp) = file_stamp(real) else { return .None }
+    pin_wrapper(move EncoderCapsKey {
+        ffmpeg_path: real,
+        mtime_ns: stamp.mtime_ns,
+        ctime_ns: stamp.ctime_ns,
+        size: stamp.size,
+        host_os: os.clone(),
+        has_vaapi_render_node: fs_path_exists(VAAPI_RENDER_NODE),
+        has_nvidia_node: fs_path_exists(NVIDIA_CTL_NODE),
+    })
+}
+
+/// Drops the on-disk encoder-caps cache so the next probe re-lists and re-trials.
+pub fn invalidate_caps_cache() needs { std.sys.Fs, std.sys.Env } {
+    let path = caps_cache_path()
+    if path.is_empty() { return }
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn working_entry_valid(c: EncoderCapsCache, enc: str) -> bool {
+    if !vec_has(c.listed.view_of(), enc) { return false }
+    for family in c.trialed_families {
+        if vec_has(hw_encoder_candidates(c.key.host_os, family).view_of(), enc) { return true }
+    }
+    false
+}
+
+/// A cache entry is trusted only for this exact key, a non-empty listing, known families, and
+/// working encoders that are listed candidates of a trialed family.
+pub fn caps_cache_valid(c: EncoderCapsCache, key: EncoderCapsKey) -> bool {
+    if c.version != CAPS_CACHE_VERSION || c.key != key || c.listed.is_empty() { return false }
+    let known = hw_trial_families()
+    for family in c.trialed_families {
+        if !vec_has(known.view_of(), family) { return false }
+    }
+    for enc in c.working {
+        if !working_entry_valid(c, enc) { return false }
+    }
+    true
+}
+
+/// Reads the cache at `path`; any missing, oversized, unreadable, malformed, or mismatched file is a miss.
+pub fn read_caps_cache(path: str, key: EncoderCapsKey) -> Option<EncoderCapsCache> needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.stat(path) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    if st.len == 0u64 || st.len > CAPS_CACHE_MAX_BYTES { return .None }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else { return .None }
+    let decoded: Option<EncoderCapsCache> = try std.json.decode<EncoderCapsCache>(raw)
+    let .Some(c) = decoded else { return .None }
+    if !caps_cache_valid(c, key) { return .None }
+    .Some(c)
+}
+
+/// Folds trial results another process stored for the same key into `entry` (families it lacks).
+priv fn merge_caps_cache(entry: EncoderCapsCache, other: EncoderCapsCache) -> EncoderCapsCache {
+    let merged = entry.clone()
+    for family in other.trialed_families {
+        if vec_has(merged.trialed_families.view_of(), family) { continue }
+        merged.trialed_families.push(family.clone())
+        for cand in hw_encoder_candidates(entry.key.host_os, family) {
+            if vec_has(other.working.view_of(), cand) { merged.working.push(cand.clone()) }
+        }
+    }
+    merged
+}
+
+/// Best-effort atomic store (sibling temp file + rename); a read-only or missing cache dir just skips it.
+priv fn store_caps_cache(path: str, entry: EncoderCapsCache) needs { std.sys.Fs, std.sys.Env } {
+    let dir = caps_cache_dir()
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return }
+    let merged = match read_caps_cache(path, entry.key) {
+        .Some(other) => merge_caps_cache(entry, other)
+        .None => entry.clone()
+    }
+    let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(merged)).view_of())
+}
+
+/// Hardware encoder families that get 1-frame trials, in canonical probe order.
+pub fn hw_trial_families() -> Vec<str> {
+    ["h264", "hevc"]
+}
+
+/// Working encoders in the same order an uncached probe reports them (family, then candidate).
+priv fn canonical_working(os: str, working: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for family in hw_trial_families() {
+        for cand in hw_encoder_candidates(os, family) {
+            if vec_has(working, cand) { out.push(cand.clone()) }
+        }
+    }
+    out
+}
+
+/// Trial-encodes the listed candidates of one family. `conclusive` is false when any trial was
+/// blocked or timed out (a loaded host, not a missing encoder), so that answer is never cached.
+priv fn trial_hw_family(os: str, family: str, listed: [str]) -> (Vec<str>, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let working: Vec<str> = []
+    let conclusive = true
+    for cand in hw_encoder_candidates(os, family) {
+        if !vec_has(listed, cand) { continue }
+        if cand.ends_with("_vaapi") && !fs_path_exists(VAAPI_RENDER_NODE) { continue }
+        let trial = run_ffmpeg_args(build_encoder_trial_args(profile_for_encoder(cand)), HW_TRIAL_TIMEOUT_MS)
+        if trial.ok {
+            working.push(cand.clone())
+        } else if trial.timed_out || !trial.blocked_reason.is_empty() {
+            conclusive = false
+        }
+    }
+    (working, conclusive)
+}
+
+priv fn list_ffmpeg_encoders() -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let res = run_ffmpeg_args(["-hide_banner", "-encoders"], DEFAULT_FFPROBE_TIMEOUT_MS)
+    if !res.ok { return .None }
+    .Some(parse_ffmpeg_encoder_list(res.stdout))
+}
+
+/// Uncached probe: lists encoders via `ffmpeg -encoders` and (with `trial_hw`) trial-encodes each
+/// listed hardware candidate.
+pub fn probe_encoder_caps_uncached(trial_hw: bool) -> EncoderCaps needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let os = detect_host_os()
+    let .Some(listed) = list_ffmpeg_encoders() else { return EncoderCaps { host_os: os } }
+    let working: Vec<str> = []
+    if trial_hw {
+        for family in hw_trial_families() {
+            let (w, _) = trial_hw_family(os, family, listed.view_of())
+            for x in w { working.push(x.clone()) }
+        }
+    }
+    EncoderCaps { host_os: os, listed: listed, working: working }
+}
+
+/// Same answer as `probe_encoder_caps_uncached`, served from the validated on-disk cache when it
+/// matches this host's FFmpeg. A miss probes, then stores the listing plus every conclusive
+/// family trial; `HOLLYBLOOD_NO_CAPS_CACHE=1` bypasses the cache entirely.
+pub fn probe_encoder_caps(trial_hw: bool) -> EncoderCaps needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if caps_cache_disabled() { return probe_encoder_caps_uncached(trial_hw) }
+    let os = detect_host_os()
+    let path = caps_cache_path()
+    let bin = resolve_binary("ffmpeg", "/usr/bin/ffmpeg")
+    let key_opt: Option<EncoderCapsKey> = if path.is_empty() || bin.is_empty() { .None } else { current_caps_key(bin, os) }
+    let .Some(key) = key_opt else { return probe_encoder_caps_uncached(trial_hw) }
+    let cached = read_caps_cache(path, key)
+    let dirty = cached.is_none()
+    let entry = match cached {
+        .Some(c) => c
+        .None => {
+            let .Some(listed) = list_ffmpeg_encoders() else { return EncoderCaps { host_os: os } }
+            EncoderCapsCache { version: CAPS_CACHE_VERSION, key: key.clone(), listed: listed, trialed_families: [], working: [] }
+        }
+    }
+    if !trial_hw {
+        if dirty { store_caps_cache(path, entry) }
+        return EncoderCaps { host_os: os, listed: entry.listed.clone() }
+    }
+    let working = entry.working.clone()
+    for family in hw_trial_families() {
+        if vec_has(entry.trialed_families.view_of(), family) { continue }
+        let (w, conclusive) = trial_hw_family(os, family, entry.listed.view_of())
+        for x in w { working.push(x.clone()) }
+        if conclusive {
+            for x in w { entry.working.push(x.clone()) }
+            entry.trialed_families.push(family.clone())
+            dirty = true
+        }
+    }
+    if dirty { store_caps_cache(path, entry) }
+    EncoderCaps { host_os: os, listed: entry.listed.clone(), working: canonical_working(os, working.view_of()) }
+}
+
+/// Probes the host and resolves `codec` in one call: no probe for the always-available `libx264`,
+/// hardware trials only when the codec needs them.
+pub fn resolve_codec_profile(codec: str) -> Result<CodecProfile, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let c = codec.trim()
+    if c.is_empty() || c == "libx264" || c == "h264" { return .Ok(profile_for_encoder("libx264")) }
+    let needs_trial = c.ends_with("auto_hw") || is_hw_encoder_name(c)
+    select_codec_profile(c, probe_encoder_caps(needs_trial))
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MediaCodecReport {
+    pub toolchain: MediaToolchain
+    pub caps: EncoderCaps
+    pub auto_hw: CodecProfile
+}
+
+/// `media_doctor` plus encoder discovery and the profile `auto_hw` would pick on this host.
+pub fn media_doctor_codecs() -> MediaCodecReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let caps = probe_encoder_caps(true)
+    let auto = match select_codec_profile(CODEC_AUTO_HW, caps) {
+        .Ok(p) => p
+        .Err(_) => profile_for_encoder("libx264")
+    }
+    MediaCodecReport { toolchain: media_doctor(), caps: caps, auto_hw: auto }
+}
+
+/// Probes the first video stream `pix_fmt`, optionally forcing a decoder (e.g. `libvpx-vp9`,
+/// which is required to surface VP9 `yuva420p` alpha instead of the native `yuv420p`).
+pub fn probe_video_pix_fmt(media_path: str, decoder: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !is_safe_media_path(media_path) { return .Err("unsafe media path") }
+    if !fs_path_exists(media_path) { return .Err("media file not found: ${media_path}") }
+    let args: Vec<str> = ["-v", "error"]
+    if !decoder.is_empty() {
+        if decoder != "libvpx-vp9" && decoder != "libvpx" { return .Err("unsupported probe decoder: ${decoder}") }
+        args.push("-c:v")
+        args.push(decoder.clone())
+    }
+    for a in ["-select_streams", "v:0", "-show_entries", "stream=pix_fmt", "-of", "default=noprint_wrappers=1:nokey=1"] {
+        args.push(a.clone())
+    }
+    args.push(media_path.clone())
+    let res = run_ffprobe_args(args.view_of(), DEFAULT_FFPROBE_TIMEOUT_MS)
+    if !res.ok { return .Err("ffprobe failed: ${res.stderr.trim()} ${res.blocked_reason}") }
+    let fmt = res.stdout.trim()
+    if fmt.is_empty() { return .Err("no video stream in ${media_path}") }
+    .Ok(fmt.clone())
+}

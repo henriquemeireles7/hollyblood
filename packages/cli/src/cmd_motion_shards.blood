@@ -1,0 +1,61 @@
+/// `hollyblood motion render-range` (one frame-range shard, used by the parallel worker pool)
+/// and `hollyblood motion shards` (plan / serial / parallel sharded motion renders).
+namespace hollyblood.cli
+
+pub fn cmd_motion_render_range(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out_mp4 = flag_str(args, "--out", "")
+    if out_mp4.is_empty() {
+        return err_json("missing_out", "usage: hollyblood motion render-range --start <n> --end <n> --out <mp4> [--spec <json> | --template <name> ...]")
+    }
+    let spec = match build_motion_spec_from_flags(args) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_motion_spec", e)
+    }
+    let start_f = match flag_u64(args, "--start", 0u64) {
+        .Ok(v) => v
+        .Err(e) => return err_json("bad_flag", e)
+    }
+    let end_f = match flag_u64(args, "--end", 1u64) {
+        .Ok(v) => v
+        .Err(e) => return err_json("bad_flag", e)
+    }
+    match hollyblood.motion.render_motion_frame_range_mp4(spec, start_f, end_f, out_mp4) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("motion_shard_range_failed", e)
+    }
+}
+
+pub fn cmd_motion_shards(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out_mp4 = flag_str(args, "--out", "")
+    let shard_dir = flag_str(args, "--shard-dir", "")
+    if out_mp4.is_empty() || shard_dir.is_empty() {
+        return err_json("missing_args", "usage: hollyblood motion shards --out <mp4> --shard-dir <dir> [--shards 4] [--workers N] [--mode plan_only|local_direct|local_parallel|bloodserver_balance] [--spec <json> | --template <name> ...]")
+    }
+    let spec = match build_motion_spec_from_flags(args) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_motion_spec", e)
+    }
+    let shard_count = match flag_u64(args, "--shards", 4u64) {
+        .Ok(v) => v
+        .Err(e) => return err_json("bad_flag", e)
+    }
+    let workers = match flag_u64(args, "--workers", 0u64) {
+        .Ok(v) => v
+        .Err(e) => return err_json("bad_flag", e)
+    }
+    let mode = match hollyblood.motion.parse_shard_exec_mode(flag_str(args, "--mode", "local_parallel")) {
+        .Ok(m) => m
+        .Err(e) => return err_json("bad_flag", e)
+    }
+    let run = if mode == hollyblood.motion.ShardExecMode.LocalParallel {
+        hollyblood.motion.execute_parallel_motion_render(
+            spec, shard_count, out_mp4, shard_dir, hollyblood.motion.ShardPoolOptions { max_workers: workers },
+        )
+    } else {
+        hollyblood.motion.execute_distributed_motion_render(spec, shard_count, mode, out_mp4, shard_dir)
+    }
+    match run {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("motion_shards_failed", e)
+    }
+}

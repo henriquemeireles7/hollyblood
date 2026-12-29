@@ -1,0 +1,148 @@
+/// Headless JSON CLI for Phase 7 audio: `edit align`, `edit sfx`, `edit dialogue-mix` and `gen dialogue`
+/// ($0 dry-run default; live dialogue only with `--no-dry-run --allow-live-spend` and a BYO key).
+namespace hollyblood.cli
+
+priv fn cmd_text_arg(args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    let inline = flag_str(args, "--text", "")
+    if !inline.trim().is_empty() { return .Ok(inline) }
+    let path = flag_str(args, "--text-file", "")
+    if path.is_empty() { return .Err("provide --text or --text-file") }
+    read_safe_text_file(path, "transcript")
+}
+
+/// `hollyblood edit align --audio <path> (--text "..." | --text-file <path>) [--speaker id] [--model whisper.bin] [--captions]`
+pub fn cmd_edit_align(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let audio = flag_str(args, "--audio", "")
+    if audio.is_empty() {
+        return err_json("missing_input", "usage: hollyblood edit align --audio <path> (--text \"...\" | --text-file <path>) [--speaker id] [--model whisper.bin] [--captions]")
+    }
+    let text = match cmd_text_arg(args) {
+        .Ok(t) => t
+        .Err(e) => return err_json("missing_input", e)
+    }
+    let speaker = flag_str(args, "--speaker", "")
+    let model = flag_str(args, "--model", "")
+    let aligned = if model.is_empty() {
+        hollyblood.edit.align_audio_text(audio, text, speaker)
+    } else {
+        let spec = hollyblood.edit.TranscribeSpec {
+            input_path: audio, model_path: model, whisper_bin: flag_str(args, "--whisper-bin", ""),
+            language: flag_str(args, "--lang", "en"), cache_dir: flag_str(args, "--cache-dir", ""),
+        }
+        let doc = match hollyblood.edit.transcribe_media(spec) {
+            .Ok(d) => d
+            .Err(e) => return err_json("transcribe_failed", e)
+        }
+        hollyblood.edit.align_whisper_words(doc, text, speaker)
+    }
+    match aligned {
+        .Ok(fa) => {
+            if flag_bool(args, "--captions") {
+                return (0u8, std.json.encode(hollyblood.edit.aligned_to_word_tokens(fa.words.view_of())))
+            }
+            (0u8, std.json.encode(fa))
+        }
+        .Err(e) => err_json("align_failed", e)
+    }
+}
+
+/// `hollyblood edit sfx --preset whoosh|riser|click|impact --out <path> [--duration-ms N] [--lufs -14] [--seed N]`
+pub fn cmd_edit_sfx(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let out = flag_str(args, "--out", "")
+    if out.is_empty() {
+        return err_json("missing_output", "usage: hollyblood edit sfx --preset whoosh|riser|click|impact --out <path> [--duration-ms N] [--lufs -14] [--seed N]")
+    }
+    let .Ok(dur) = flag_u64(args, "--duration-ms", 1500u64) else { return err_json("bad_flag", "invalid --duration-ms") }
+    let .Ok(lufs) = flag_f64(args, "--lufs", -14.0) else { return err_json("bad_flag", "invalid --lufs") }
+    let .Ok(seed) = flag_u32(args, "--seed", 7u32) else { return err_json("bad_flag", "invalid --seed") }
+    let spec = hollyblood.edit.SfxSpec {
+        preset: flag_str(args, "--preset", "whoosh"),
+        duration_ms: dur,
+        target_lufs: lufs,
+        seed: seed,
+    }
+    match hollyblood.edit.synthesize_sfx(spec, out) {
+        .Ok(r) => (0u8, std.json.encode(r))
+        .Err(e) => err_json("sfx_failed", e)
+    }
+}
+
+/// `hollyblood edit dialogue-mix --report <dialogue_report.json> --out <mix.wav> [--lufs -14] [--bed room.wav]`
+pub fn cmd_edit_dialogue_mix(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let report_path = flag_str(args, "--report", "")
+    let out = flag_str(args, "--out", "")
+    if report_path.is_empty() || out.is_empty() {
+        return err_json("missing_input", "usage: hollyblood edit dialogue-mix --report <dialogue_report.json> --out <mix.wav> [--lufs -14] [--bed room.wav]")
+    }
+    let raw = match read_safe_text_file(report_path, "dialogue report") {
+        .Ok(t) => t
+        .Err(e) => return err_json("bad_report", e)
+    }
+    let report = match try std.json.decode<hollyblood.gen.DialogueRunReport>(raw) {
+        .Ok(r) => r
+        .Err(_) => return err_json("bad_report", "dialogue report is not a hollyblood.dialogue.result.v1 document")
+    }
+    let .Ok(lufs) = flag_f64(args, "--lufs", -14.0) else { return err_json("bad_flag", "invalid --lufs") }
+    if report.schema != hollyblood.gen.DIALOGUE_RESULT_SCHEMA || report.lines.len() != report.line_count {
+        return err_json("bad_report", "unexpected dialogue schema or line count")
+    }
+    let paths: Vec<str> = []
+    let offsets: Vec<u64> = []
+    for line in report.lines {
+        if line.audio_path.is_empty() {
+            return err_json("no_audio", "line ${line.index} has no audio (dry-run reports carry timings only)")
+        }
+        paths.push(line.audio_path.clone())
+        offsets.push(line.start_ms)
+    }
+    match hollyblood.edit.mix_dialogue_bed(paths.view_of(), offsets.view_of(), out, lufs, flag_str(args, "--bed", "")) {
+        .Ok(m) => (0u8, std.json.encode(m))
+        .Err(e) => err_json("mix_failed", e)
+    }
+}
+
+/// `hollyblood gen dialogue --script <script.json> [--cache <lines.sqlite>] [--out <report.json>]
+///  [--no-dry-run --allow-live-spend --max-cost-cents N --vault <path> --archive-dir <dir>]`
+pub fn cmd_gen_dialogue(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    let script_path = flag_str(args, "--script", "")
+    if script_path.is_empty() {
+        return err_json("missing_input", "usage: hollyblood gen dialogue --script <script.json> [--cache <lines.sqlite>] [--out <report.json>] [--no-dry-run --allow-live-spend --vault <path> --archive-dir <dir>]")
+    }
+    let raw = match read_safe_text_file(script_path, "dialogue script") {
+        .Ok(t) => t
+        .Err(e) => return err_json("bad_script", e)
+    }
+    let spec = match hollyblood.gen.parse_dialogue_script(raw) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_script", e)
+    }
+    let .Ok(max_cents) = flag_i64(args, "--max-cost-cents", hollyblood.gen.DEFAULT_MAX_COST_CENTS) else {
+        return err_json("bad_flag", "invalid --max-cost-cents")
+    }
+    let out = flag_str(args, "--out", "")
+    if !out.is_empty() {
+        if hollyblood.gen.validate_safe_file_path(out, "out") is .Err(e) { return err_json("bad_output", e) }
+        if out == script_path || out == flag_str(args, "--cache", "") { return err_json("bad_output", "report must differ from script and cache") }
+    }
+    if flag_bool(args, "--dry-run") && flag_bool(args, "--no-dry-run") { return err_json("bad_flag", "conflicting dry-run flags") }
+    let opts = hollyblood.gen.DialogueRunOptions {
+        cache_db_path: flag_str(args, "--cache", ":memory:"),
+        dry_run: !flag_bool(args, "--no-dry-run"),
+        allow_live_spend: flag_bool(args, "--allow-live-spend"),
+        max_cost_cents: max_cents,
+        vault_path: flag_str(args, "--vault", ""),
+        vault_passphrase: std.sys.Env.var("HOLLYBLOOD_VAULT_PASSPHRASE") ?? "",
+        transport: hollyblood.gen.LiveTransportOptions { archive_dir: flag_str(args, "--archive-dir", "") },
+    }
+    let report = match hollyblood.gen.run_dialogue(spec, opts) {
+        .Ok(r) => r
+        .Err(e) => return err_json("dialogue_failed", e)
+    }
+    let body = std.json.encode(report)
+    if !out.is_empty() {
+        if (try std.sys.Fs.write_atomic(out, std.bytes.of_str(body).view_of())) is .Err(_) {
+            return err_json("write_failed", "failed writing dialogue report: ${out}")
+        }
+    }
+    (0u8, body)
+}

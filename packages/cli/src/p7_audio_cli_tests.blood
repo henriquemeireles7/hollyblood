@@ -1,0 +1,50 @@
+/// Offline CLI tests for Phase 7 audio commands (`gen catalog --modality sfx`, `gen dialogue`, `edit sfx`, `edit align`).
+namespace hollyblood.cli
+
+test "p7 cli: sfx catalog, dry-run dialogue with line cache, sfx synth and align fail closed on bad input" {
+    provide { std.sys.Host } {
+        let (c_cat, out_cat) = run_cli(["gen", "catalog", "--modality", "sfx"])
+        assert c_cat == 0u8
+        assert out_cat.contains("eleven_text_to_sound_v2")
+
+        let td = std.r#test.TempDir.with_prefix("hb-p7-cli-")?
+        defer { let _ = try td.close() }
+        let script_path = std.path.join(td.path(), "script.json")
+        let cache_path = std.path.join(td.path(), "lines.sqlite")
+        let report_path = std.path.join(td.path(), "report.json")
+        let script = "{\"schema\":\"hollyblood.dialogue.v1\",\"turns\":[{\"speaker_id\":\"ana\",\"text\":\"Hello there friend\"},{\"speaker_id\":\"ben\",\"text\":\"Hi Ana\"}]}"
+        let _ = try std.sys.Fs.write_atomic(script_path, std.bytes.of_str(script).view_of())
+
+        let (c_d1, out_d1) = run_cli(["gen", "dialogue", "--script", script_path.clone(), "--cache", cache_path.clone(), "--out", report_path.clone()])
+        assert c_d1 == 0u8
+        assert out_d1.contains("\"schema\":\"hollyblood.dialogue.result.v1\"")
+        assert out_d1.contains("\"cache_misses\":2")
+        assert out_d1.contains("\"spent_cents\":0")
+        assert std.sys.Fs.read_text(report_path)?.contains("\"line_count\":2")
+
+        let (c_d2, out_d2) = run_cli(["gen", "dialogue", "--script", script_path.clone(), "--cache", cache_path.clone()])
+        assert c_d2 == 0u8
+        assert out_d2.contains("\"cache_hits\":2")
+
+        // Live without the explicit spend opt-in fails closed
+        let (c_blk, _) = run_cli(["gen", "dialogue", "--script", script_path.clone(), "--no-dry-run"])
+        assert c_blk == 1u8
+
+        // Dry-run reports carry timings only, so mixing them fails closed
+        let mix_path = std.path.join(td.path(), "mix.wav")
+        let (c_mix, out_mix) = run_cli(["edit", "dialogue-mix", "--report", report_path.clone(), "--out", mix_path])
+        assert c_mix == 1u8
+        assert out_mix.contains("no_audio")
+
+        let sfx_path = std.path.join(td.path(), "click.wav")
+        let (c_sfx, out_sfx) = run_cli(["edit", "sfx", "--preset", "click", "--duration-ms", "300", "--out", sfx_path.clone()])
+        assert c_sfx == 0u8
+        assert out_sfx.contains("\"preset\":\"click\"")
+        assert std.sys.Fs.exists(sfx_path)?
+
+        let (c_bad, _) = run_cli(["edit", "sfx", "--preset", "laser", "--out", std.path.join(td.path(), "x.wav")])
+        assert c_bad == 1u8
+        let (c_noin, _) = run_cli(["edit", "align", "--audio", sfx_path.clone()])
+        assert c_noin == 1u8
+    }
+}

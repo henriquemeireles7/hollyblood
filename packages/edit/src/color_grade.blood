@@ -1,0 +1,595 @@
+/// `.cube` 3D LUT parsing, trilinear sampling and primary color grade (exposure, contrast,
+/// saturation, temperature) compiled to a safe FFmpeg `lut3d` / `exposure` / `eq` / `colortemperature` chain.
+namespace hollyblood.edit
+
+pub const MAX_CUBE_LUT_SIZE: u32 = 65u32
+pub const MAX_CUBE_FILE_BYTES: u64 = 16_777_216u64
+
+@derive(std.Json, Eq, Show)
+pub struct CubeLut {
+    pub title: str = ""
+    pub size: u32
+    pub domain_min: Vec<f64> = [0.0, 0.0, 0.0]
+    pub domain_max: Vec<f64> = [1.0, 1.0, 1.0]
+    /// `size^3` RGB triplets, red index fastest (Adobe/IRIDAS order).
+    pub data: Vec<f64> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ColorGradeSpec {
+    pub lut_cube_path: str = ""
+    pub lut_interp: str = "tetrahedral"
+    /// Exposure in photographic stops, `[-4.0, 4.0]`.
+    pub exposure: f64 = 0.0
+    /// Contrast multiplier, `[0.0, 3.0]` (1.0 = neutral).
+    pub contrast: f64 = 1.0
+    /// Saturation multiplier, `[0.0, 3.0]` (1.0 = neutral).
+    pub saturation: f64 = 1.0
+    /// White-balance temperature in Kelvin, `[1000, 40000]` (6500 = neutral).
+    pub temperature: f64 = 6500.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GradeExportRequest {
+    pub input_path: str
+    pub output_path: str
+    pub codec: str = "libx264"
+    pub crf: u32 = 20u32
+    pub preset: str = "fast"
+    pub grade: ColorGradeSpec = ColorGradeSpec {}
+    pub timeout_ms: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GradeExportResult {
+    pub ok: bool
+    pub output_path: str
+    pub profile: CodecProfile
+    pub filter: str
+    pub elapsed_ms: u64
+    pub error: str = ""
+}
+
+priv const CUBE_POW10_F64: [f64; 23] = [
+    1.0, 10.0, 100.0, 1_000.0, 10_000.0, 100_000.0,
+    1_000_000.0, 10_000_000.0, 100_000_000.0, 1_000_000_000.0,
+    10_000_000_000.0, 100_000_000_000.0, 1_000_000_000_000.0,
+    10_000_000_000_000.0, 100_000_000_000_000.0, 1_000_000_000_000_000.0,
+    10_000_000_000_000_000.0, 100_000_000_000_000_000.0, 1_000_000_000_000_000_000.0,
+    10_000_000_000_000_000_000.0, 100_000_000_000_000_000_000.0,
+    1_000_000_000_000_000_000_000.0, 10_000_000_000_000_000_000_000.0,
+]
+
+priv fn parse_f64_tok(tok: str, what: str) -> Result<f64, str> {
+    let v = try { std.num.parse_f64(tok)? } catch { std.Malformed { .. } => return .Err("invalid ${what} number: ${tok}") }
+    if !std.f64.is_finite(v) { return .Err("non-finite ${what} value") }
+    .Ok(v)
+}
+
+@inline
+priv fn is_cube_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+/// Fast-path decimal mantissa scan in Clinger exact range (<= 15 sig digits, <= 22 frac digits).
+/// Returns `(ok_fast, mantissa, frac_digits, end_pos)`.
+@inline
+priv fn scan_cube_decimal(bs: [u8], i0: u64, r: u64) -> (bool, u64, u64, u64) {
+    let i = i0
+    let mant: u64 = 0u64
+    let sig: u64 = 0u64
+    let frac: u64 = 0u64
+    let seen_dot = false
+    let has_digit = false
+    while i < r {
+        let b = bs[i]
+        if is_cube_ws(b) { break }
+        if b == 46u8 && !seen_dot {
+            seen_dot = true
+            i += 1u64
+            continue
+        }
+        if b < 48u8 || b > 57u8 { return (false, 0u64, 0u64, i) }
+        has_digit = true
+        let d = (b - 48u8).to_u64()
+        if sig > 0u64 || d != 0u64 {
+            sig += 1u64
+            if sig > 15u64 { return (false, 0u64, 0u64, i) }
+            mant = mant * 10u64 + d
+        }
+        if seen_dot {
+            frac += 1u64
+            if frac > 22u64 { return (false, 0u64, 0u64, i) }
+        }
+        i += 1u64
+    }
+    (has_digit, mant, frac, i)
+}
+
+/// Exact zero-alloc single-pass IEEE-754 decimal token parser (Clinger exact range: <= 15 sig
+/// digits, <= 22 frac digits -> single exact division); falls back to `std.num.parse_f64`.
+@inline
+priv fn parse_one_cube_f64(bs: [u8], pos0: u64, r: u64) -> Result<(f64, u64), str> {
+    let s = pos0
+    while s < r && is_cube_ws(bs[s]) { s += 1u64 }
+    if s >= r { return .Err("LUT row needs exactly 3 values") }
+    let i = s
+    let neg = bs[i] == 45u8
+    if neg || bs[i] == 43u8 { i += 1u64 }
+    let (ok_fast, mant, frac, end_pos) = scan_cube_decimal(bs, i, r)
+    if ok_fast {
+        let val = if frac == 0u64 { mant.to_f64() } else { mant.to_f64() / CUBE_POW10_F64[frac] }
+        return .Ok((if neg { -val } else { val }, end_pos))
+    }
+    let e = end_pos
+    while e < r && !is_cube_ws(bs[e]) { e += 1u64 }
+    let v = parse_f64_tok(std.text.from_utf8_lossy(bs[s..e]), "LUT row")?
+    .Ok((v, e))
+}
+
+@inline
+priv fn parse_row_triplet_span(bs: [u8], l: u64, r: u64) -> Result<(f64, f64, f64), str> {
+    let (v0, p1) = parse_one_cube_f64(bs, l, r)?
+    let (v1, p2) = parse_one_cube_f64(bs, p1, r)?
+    let (v2, p3) = parse_one_cube_f64(bs, p2, r)?
+    let rem = p3
+    while rem < r && is_cube_ws(bs[rem]) { rem += 1u64 }
+    if rem < r { return .Err("LUT row needs exactly 3 values") }
+    .Ok((v0, v1, v2))
+}
+
+priv fn split_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in line.replace("\t", " ").split(" ") {
+        let tt = t.trim()
+        if !tt.is_empty() { out.push(tt.clone()) }
+    }
+    out
+}
+
+priv fn parse_triplet(toks: [str], what: str) -> Result<Vec<f64>, str> {
+    if toks.len() != 3u64 { return .Err("${what} needs exactly 3 values") }
+    .Ok([parse_f64_tok(toks[0u64], what)?, parse_f64_tok(toks[1u64], what)?, parse_f64_tok(toks[2u64], what)?])
+}
+
+priv fn apply_cube_keyword(mut lut: CubeLut, toks: [str]) -> Result<bool, str> {
+    let kw = toks[0u64]
+    if kw == "TITLE" {
+        let rest: Vec<str> = []
+        let i: u64 = 1u64
+        while i < toks.len() {
+            rest.push(toks[i].clone())
+            i += 1u64
+        }
+        lut.title = join_strs(rest.view_of(), " ").replace("\"", "")
+        return .Ok(true)
+    }
+    if kw == "LUT_1D_SIZE" { return .Err("1D LUTs are not supported (expected LUT_3D_SIZE)") }
+    if kw == "LUT_3D_SIZE" {
+        if toks.len() != 2u64 { return .Err("LUT_3D_SIZE needs one value") }
+        let n = try { std.num.parse_u64(toks[1u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid LUT_3D_SIZE") }
+        if n < 2u64 || n > MAX_CUBE_LUT_SIZE.to_u64() { return .Err("LUT_3D_SIZE must be in 2..=${MAX_CUBE_LUT_SIZE}") }
+        lut.size = n.to_u32()
+        return .Ok(true)
+    }
+    let rest: Vec<str> = []
+    let i: u64 = 1u64
+    while i < toks.len() {
+        rest.push(toks[i].clone())
+        i += 1u64
+    }
+    if kw == "DOMAIN_MIN" {
+        lut.domain_min = parse_triplet(rest.view_of(), "DOMAIN_MIN")?
+        return .Ok(true)
+    }
+    if kw == "DOMAIN_MAX" {
+        lut.domain_max = parse_triplet(rest.view_of(), "DOMAIN_MAX")?
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+priv fn is_keyword_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+@inline
+priv fn trim_cube_line(bs: [u8], s: u64, e: u64) -> (u64, u64) {
+    let l = s
+    let r = e
+    while l < r && is_cube_ws(bs[l]) { l += 1u64 }
+    while r > l && is_cube_ws(bs[r - 1u64]) { r -= 1u64 }
+    (l, r)
+}
+
+priv fn validate_parsed_lut(lut: CubeLut, values_len: u64) -> Result<bool, str> {
+    if lut.size == 0u32 { return .Err("missing LUT_3D_SIZE") }
+    let n = lut.size.to_u64()
+    if values_len != n * n * n * 3u64 {
+        return .Err("LUT row count mismatch: expected ${n * n * n} rows, got ${values_len / 3u64}")
+    }
+    let k: u64 = 0u64
+    while k < 3u64 {
+        if !(lut.domain_max[k] > lut.domain_min[k]) { return .Err("DOMAIN_MAX must exceed DOMAIN_MIN") }
+        k += 1u64
+    }
+    .Ok(true)
+}
+
+/// Parses an Adobe/IRIDAS `.cube` 3D LUT (TITLE, LUT_3D_SIZE, DOMAIN_MIN/MAX, `#` comments).
+pub fn parse_cube_lut(text: str) -> Result<CubeLut, str> {
+    let lut = CubeLut { size: 0u32 }
+    let values: Vec<f64> = []
+    let reserved = false
+    let bs: [u8] = text
+    let total = bs.len
+    let pos: u64 = 0u64
+    while pos < total {
+        let nl = std.bytes.find_byte(bs, pos, total, 10u8)
+        let (l, r) = trim_cube_line(bs, pos, nl)
+        pos = if nl < total { nl + 1u64 } else { total }
+        if l >= r || bs[l] == '#' { continue }
+        if is_keyword_start(bs[l]) {
+            let toks = split_ws(std.text.from_utf8_lossy(bs[l..r]))
+            let known = apply_cube_keyword(mut lut, toks.view_of())?
+            if !known { return .Err("unknown .cube keyword: ${toks[0u64]}") }
+            if !reserved && lut.size != 0u32 {
+                let n = lut.size.to_u64()
+                values = Vec.with_capacity(n * n * n * 3u64)
+                reserved = true
+            }
+            continue
+        }
+        if lut.size == 0u32 { return .Err("LUT data before LUT_3D_SIZE") }
+        let (v0, v1, v2) = parse_row_triplet_span(bs, l, r)?
+        values.push(v0)
+        values.push(v1)
+        values.push(v2)
+    }
+    let _ = validate_parsed_lut(lut, values.len())?
+    lut.data = values
+    .Ok(lut)
+}
+
+/// Identity `size^3` LUT (useful for tests and neutral round trips).
+pub fn identity_cube_lut(size: u32) -> CubeLut {
+    let n = size.to_u64()
+    let data: Vec<f64> = Vec.with_capacity(n * n * n * 3u64)
+    let denom = (n - 1u64).to_f64()
+    let b: u64 = 0u64
+    while b < n {
+        let g: u64 = 0u64
+        while g < n {
+            let r: u64 = 0u64
+            while r < n {
+                data.push(r.to_f64() / denom)
+                data.push(g.to_f64() / denom)
+                data.push(b.to_f64() / denom)
+                r += 1u64
+            }
+            g += 1u64
+        }
+        b += 1u64
+    }
+    CubeLut { title: "identity", size: size, data: data }
+}
+
+priv const CUBE_DIGIT_PAIRS: [u8; 200] = [
+    48u8, 48u8, 48u8, 49u8, 48u8, 50u8, 48u8, 51u8, 48u8, 52u8, 48u8, 53u8, 48u8, 54u8, 48u8, 55u8, 48u8, 56u8, 48u8, 57u8,
+    49u8, 48u8, 49u8, 49u8, 49u8, 50u8, 49u8, 51u8, 49u8, 52u8, 49u8, 53u8, 49u8, 54u8, 49u8, 55u8, 49u8, 56u8, 49u8, 57u8,
+    50u8, 48u8, 50u8, 49u8, 50u8, 50u8, 50u8, 51u8, 50u8, 52u8, 50u8, 53u8, 50u8, 54u8, 50u8, 55u8, 50u8, 56u8, 50u8, 57u8,
+    51u8, 48u8, 51u8, 49u8, 51u8, 50u8, 51u8, 51u8, 51u8, 52u8, 51u8, 53u8, 51u8, 54u8, 51u8, 55u8, 51u8, 56u8, 51u8, 57u8,
+    52u8, 48u8, 52u8, 49u8, 52u8, 50u8, 52u8, 51u8, 52u8, 52u8, 52u8, 53u8, 52u8, 54u8, 52u8, 55u8, 52u8, 56u8, 52u8, 57u8,
+    53u8, 48u8, 53u8, 49u8, 53u8, 50u8, 53u8, 51u8, 53u8, 52u8, 53u8, 53u8, 53u8, 54u8, 53u8, 55u8, 53u8, 56u8, 53u8, 57u8,
+    54u8, 48u8, 54u8, 49u8, 54u8, 50u8, 54u8, 51u8, 54u8, 52u8, 54u8, 53u8, 54u8, 54u8, 54u8, 55u8, 54u8, 56u8, 54u8, 57u8,
+    55u8, 48u8, 55u8, 49u8, 55u8, 50u8, 55u8, 51u8, 55u8, 52u8, 55u8, 53u8, 55u8, 54u8, 55u8, 55u8, 55u8, 56u8, 55u8, 57u8,
+    56u8, 48u8, 56u8, 49u8, 56u8, 50u8, 56u8, 51u8, 56u8, 52u8, 56u8, 53u8, 56u8, 54u8, 56u8, 55u8, 56u8, 56u8, 56u8, 57u8,
+    57u8, 48u8, 57u8, 49u8, 57u8, 50u8, 57u8, 51u8, 57u8, 52u8, 57u8, 53u8, 57u8, 54u8, 57u8, 55u8, 57u8, 56u8, 57u8, 57u8,
+]
+
+/// Serializes a LUT back to `.cube` text (6 decimal places).
+pub fn write_cube_lut(lut: CubeLut) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64 + lut.title.len() + lut.data.len() * 10u64)
+    if !lut.title.is_empty() {
+        out.push_str("TITLE \"")
+        out.push_str(lut.title)
+        out.push_str("\"\n")
+    }
+    out.push_str("LUT_3D_SIZE ")
+    out.push_u64(lut.size.to_u64())
+    out.push_byte(10u8)
+    out.push_str("DOMAIN_MIN ")
+    push_fmt6_triplet_line(mut out, lut.domain_min[0u64], lut.domain_min[1u64], lut.domain_min[2u64])
+    out.push_str("DOMAIN_MAX ")
+    push_fmt6_triplet_line(mut out, lut.domain_max[0u64], lut.domain_max[1u64], lut.domain_max[2u64])
+    let data = lut.data.view_of()
+    let len = data.len
+    let i: u64 = 0u64
+    while i + 2u64 < len {
+        push_fmt6_triplet_line(mut out, data[i], data[i + 1u64], data[i + 2u64])
+        i += 3u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+@inline
+priv fn push_fmt6(mut out: std.bytes.Bytes, v: f64) {
+    let neg = v < 0.0
+    let scaled = std.f64.round(std.f64.abs(v) * 1000000.0).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    let p0 = (frac / 10000u64) * 2u64
+    let rem = frac % 10000u64
+    let p1 = (rem / 100u64) * 2u64
+    let p2 = (rem % 100u64) * 2u64
+    if whole < 10u64 {
+        let w0 = (48u64 + whole).to_u8()
+        if neg && scaled > 0u64 {
+            let buf: [u8; 9] = [
+                45u8, w0, 46u8,
+                CUBE_DIGIT_PAIRS[p0], CUBE_DIGIT_PAIRS[p0 + 1u64],
+                CUBE_DIGIT_PAIRS[p1], CUBE_DIGIT_PAIRS[p1 + 1u64],
+                CUBE_DIGIT_PAIRS[p2], CUBE_DIGIT_PAIRS[p2 + 1u64],
+            ]
+            out.push_bytes(buf)
+        } else {
+            let buf: [u8; 8] = [
+                w0, 46u8,
+                CUBE_DIGIT_PAIRS[p0], CUBE_DIGIT_PAIRS[p0 + 1u64],
+                CUBE_DIGIT_PAIRS[p1], CUBE_DIGIT_PAIRS[p1 + 1u64],
+                CUBE_DIGIT_PAIRS[p2], CUBE_DIGIT_PAIRS[p2 + 1u64],
+            ]
+            out.push_bytes(buf)
+        }
+    } else {
+        if neg && scaled > 0u64 { out.push_byte(45u8) }
+        out.push_u64(whole)
+        let buf: [u8; 7] = [
+            46u8,
+            CUBE_DIGIT_PAIRS[p0], CUBE_DIGIT_PAIRS[p0 + 1u64],
+            CUBE_DIGIT_PAIRS[p1], CUBE_DIGIT_PAIRS[p1 + 1u64],
+            CUBE_DIGIT_PAIRS[p2], CUBE_DIGIT_PAIRS[p2 + 1u64],
+        ]
+        out.push_bytes(buf)
+    }
+}
+
+@inline
+priv fn push_fmt6_triplet_line(mut out: std.bytes.Bytes, v0: f64, v1: f64, v2: f64) {
+    if v0 >= 0.0 && v1 >= 0.0 && v2 >= 0.0 {
+        let s0 = std.f64.round(v0 * 1000000.0).to_u64()
+        let s1 = std.f64.round(v1 * 1000000.0).to_u64()
+        let s2 = std.f64.round(v2 * 1000000.0).to_u64()
+        if s0 < 10_000_000u64 && s1 < 10_000_000u64 && s2 < 10_000_000u64 {
+            let w0 = (48u64 + s0 / 1000000u64).to_u8()
+            let f0 = s0 % 1000000u64
+            let a0 = (f0 / 10000u64) * 2u64
+            let r0 = f0 % 10000u64
+            let a1 = (r0 / 100u64) * 2u64
+            let a2 = (r0 % 100u64) * 2u64
+            let w1 = (48u64 + s1 / 1000000u64).to_u8()
+            let f1 = s1 % 1000000u64
+            let b0 = (f1 / 10000u64) * 2u64
+            let r1 = f1 % 10000u64
+            let b1 = (r1 / 100u64) * 2u64
+            let b2 = (r1 % 100u64) * 2u64
+            let w2 = (48u64 + s2 / 1000000u64).to_u8()
+            let f2 = s2 % 1000000u64
+            let c0 = (f2 / 10000u64) * 2u64
+            let r2 = f2 % 10000u64
+            let c1 = (r2 / 100u64) * 2u64
+            let c2 = (r2 % 100u64) * 2u64
+            let row: [u8; 27] = [
+                w0, 46u8, CUBE_DIGIT_PAIRS[a0], CUBE_DIGIT_PAIRS[a0 + 1u64], CUBE_DIGIT_PAIRS[a1], CUBE_DIGIT_PAIRS[a1 + 1u64], CUBE_DIGIT_PAIRS[a2], CUBE_DIGIT_PAIRS[a2 + 1u64], 32u8,
+                w1, 46u8, CUBE_DIGIT_PAIRS[b0], CUBE_DIGIT_PAIRS[b0 + 1u64], CUBE_DIGIT_PAIRS[b1], CUBE_DIGIT_PAIRS[b1 + 1u64], CUBE_DIGIT_PAIRS[b2], CUBE_DIGIT_PAIRS[b2 + 1u64], 32u8,
+                w2, 46u8, CUBE_DIGIT_PAIRS[c0], CUBE_DIGIT_PAIRS[c0 + 1u64], CUBE_DIGIT_PAIRS[c1], CUBE_DIGIT_PAIRS[c1 + 1u64], CUBE_DIGIT_PAIRS[c2], CUBE_DIGIT_PAIRS[c2 + 1u64], 10u8,
+            ]
+            out.push_bytes(row)
+            return
+        }
+    }
+    push_fmt6(mut out, v0)
+    out.push_byte(32u8)
+    push_fmt6(mut out, v1)
+    out.push_byte(32u8)
+    push_fmt6(mut out, v2)
+    out.push_byte(10u8)
+}
+
+@inline
+priv fn clamp01(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+@inline
+priv fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+@inline
+priv fn axis_coord(v: f64, lo: f64, hi: f64, n: u64, n_m1_f: f64) -> (u64, u64, f64) {
+    let norm = if lo == 0.0 && hi == 1.0 { clamp01(v) } else { clamp01((v - lo) / (hi - lo)) }
+    let x = norm * n_m1_f
+    let i0 = x.to_u64()
+    let i1 = if i0 + 1u64 < n { i0 + 1u64 } else { i0 }
+    (i0, i1, x - i0.to_f64())
+}
+
+/// Samples the LUT at `(r, g, b)` with trilinear interpolation (inputs clamped to the domain).
+@inline @budget(max_heap_allocs: 0)
+pub fn apply_cube_lut_rgb(lut: CubeLut, r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let n = lut.size.to_u64()
+    let n_m1_f = (n - 1u64).to_f64()
+    let dmin = lut.domain_min.view_of()
+    let dmax = lut.domain_max.view_of()
+    let (r0, r1, tr) = axis_coord(r, dmin[0u64], dmax[0u64], n, n_m1_f)
+    let (g0, g1, tg) = axis_coord(g, dmin[1u64], dmax[1u64], n, n_m1_f)
+    let (b0, b1, tb) = axis_coord(b, dmin[2u64], dmax[2u64], n, n_m1_f)
+    let data = lut.data.view_of()
+    let i000 = ((b0 * n + g0) * n + r0) * 3u64
+    let dr = if r1 != r0 { 3u64 } else { 0u64 }
+    let dg = if g1 != g0 { n * 3u64 } else { 0u64 }
+    let db = if b1 != b0 { n * n * 3u64 } else { 0u64 }
+    let i100 = i000 + dr
+    let i010 = i000 + dg
+    let i110 = i010 + dr
+    let i001 = i000 + db
+    let i101 = i001 + dr
+    let i011 = i001 + dg
+    let i111 = i011 + dr
+    let r_out = lerp(
+        lerp(lerp(data[i000], data[i100], tr), lerp(data[i010], data[i110], tr), tg),
+        lerp(lerp(data[i001], data[i101], tr), lerp(data[i011], data[i111], tr), tg),
+        tb,
+    )
+    let g_out = lerp(
+        lerp(lerp(data[i000 + 1u64], data[i100 + 1u64], tr), lerp(data[i010 + 1u64], data[i110 + 1u64], tr), tg),
+        lerp(lerp(data[i001 + 1u64], data[i101 + 1u64], tr), lerp(data[i011 + 1u64], data[i111 + 1u64], tr), tg),
+        tb,
+    )
+    let b_out = lerp(
+        lerp(lerp(data[i000 + 2u64], data[i100 + 2u64], tr), lerp(data[i010 + 2u64], data[i110 + 2u64], tr), tg),
+        lerp(lerp(data[i001 + 2u64], data[i101 + 2u64], tr), lerp(data[i011 + 2u64], data[i111 + 2u64], tr), tg),
+        tb,
+    )
+    (r_out, g_out, b_out)
+}
+
+priv fn check_range(v: f64, lo: f64, hi: f64, name: str) -> Result<bool, str> {
+    if !std.f64.is_finite(v) || v < lo || v > hi { return .Err("${name} must be in [${lo}, ${hi}]") }
+    .Ok(true)
+}
+
+/// Validates grade ranges and the LUT path (must be a filter-safe `.cube` path).
+pub fn validate_color_grade(spec: ColorGradeSpec) -> Result<bool, str> {
+    let _ = check_range(spec.exposure, -4.0, 4.0, "exposure")?
+    let _ = check_range(spec.contrast, 0.0, 3.0, "contrast")?
+    let _ = check_range(spec.saturation, 0.0, 3.0, "saturation")?
+    let _ = check_range(spec.temperature, 1000.0, 40000.0, "temperature")?
+    let interp = spec.lut_interp
+    if interp != "tetrahedral" && interp != "trilinear" && interp != "nearest" && interp != "pyramid" && interp != "prism" {
+        return .Err("unsupported lut_interp: ${interp}")
+    }
+    if !spec.lut_cube_path.is_empty() {
+        if !is_safe_ffmpeg_filter_path(spec.lut_cube_path) { return .Err("unsafe lut_cube_path") }
+        if !spec.lut_cube_path.lower().ends_with(".cube") { return .Err("lut_cube_path must end with .cube") }
+    }
+    .Ok(true)
+}
+
+priv fn is_neutral(v: f64, n: f64) -> bool {
+    std.f64.abs(v - n) < 0.000001
+}
+
+/// Builds the FFmpeg grade chain (LUT first, then exposure, contrast/saturation, temperature).
+/// Returns `""` for a fully neutral grade.
+pub fn build_color_grade_filter(spec: ColorGradeSpec) -> Result<str, str> {
+    let _ = validate_color_grade(spec)?
+    let parts: Vec<str> = []
+    if !spec.lut_cube_path.is_empty() {
+        parts.push("lut3d=file=${spec.lut_cube_path}:interp=${spec.lut_interp}")
+    }
+    if !is_neutral(spec.exposure, 0.0) { parts.push("exposure=exposure=${spec.exposure}") }
+    if !is_neutral(spec.contrast, 1.0) || !is_neutral(spec.saturation, 1.0) {
+        parts.push("eq=contrast=${spec.contrast}:saturation=${spec.saturation}")
+    }
+    if !is_neutral(spec.temperature, 6500.0) {
+        parts.push("colortemperature=temperature=${spec.temperature}")
+    }
+    .Ok(join_strs(parts.view_of(), ","))
+}
+
+/// Reads and fully validates a `.cube` file on disk (size cap + parse) before FFmpeg sees it.
+pub fn load_cube_lut_file(path: str) -> Result<CubeLut, str> needs { std.sys.Fs } {
+    if !is_safe_ffmpeg_filter_path(path) { return .Err("unsafe lut_cube_path") }
+    if !fs_path_exists(path) { return .Err("LUT file not found: ${path}") }
+    if fs_file_size(path) > MAX_CUBE_FILE_BYTES { return .Err("LUT file exceeds 16 MiB cap") }
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .Err("failed reading LUT file") }
+    parse_cube_lut(text)
+}
+
+/// Joins `parts` with `sep`.
+pub fn join_strs(parts: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 { out.push_str(sep) }
+        out.push_str(parts[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn grade_fail(output_path: str, msg: str) -> GradeExportResult {
+    GradeExportResult { ok: false, output_path: output_path.clone(), profile: profile_for_encoder("libx264"), filter: "", elapsed_ms: 0u64, error: msg.clone() }
+}
+
+priv fn join_filters(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    "${a},${b}"
+}
+
+/// Builds the full transcode argv for a graded export with a resolved codec profile.
+pub fn build_grade_export_args(req: GradeExportRequest, profile: CodecProfile) -> Result<(Vec<str>, str), str> {
+    if !is_safe_media_path(req.input_path) { return .Err("unsafe input_path") }
+    if !is_safe_media_path(req.output_path) { return .Err("unsafe output_path") }
+    if !req.output_path.lower().ends_with(".${profile.container_ext}") {
+        return .Err("output_path must end with .${profile.container_ext} for codec ${profile.id}")
+    }
+    let grade = build_color_grade_filter(req.grade)?
+    let alpha_fmt = if profile.alpha { "format=${profile.pix_fmt}" } else { "" }
+    let vf = join_filters(join_filters(grade, alpha_fmt), profile.filter_suffix)
+    let args: Vec<str> = ["-hide_banner", "-y", "-v", "error"]
+    for a in profile.pre_input_args { args.push(a.clone()) }
+    args.push("-i")
+    args.push(req.input_path.clone())
+    if !vf.is_empty() {
+        args.push("-vf")
+        args.push(vf.clone())
+    }
+    for a in codec_profile_video_args(profile, req.crf, req.preset) { args.push(a.clone()) }
+    for a in codec_profile_audio_args(profile) { args.push(a.clone()) }
+    for a in codec_profile_container_args(profile) { args.push(a.clone()) }
+    args.push(req.output_path.clone())
+    .Ok((args, vf))
+}
+
+/// Resolves the codec, validates the LUT on disk, and runs the graded export via sandboxed FFmpeg.
+/// A failed encode with a probe-derived encoder drops the encoder-caps cache, re-probes once, and
+/// retries only when the fresh probe picks a different profile.
+pub fn export_graded(req: GradeExportRequest) -> GradeExportResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let profile = match resolve_codec_profile(req.codec) {
+        .Ok(p) => p
+        .Err(e) => return grade_fail(req.output_path, e)
+    }
+    if !req.grade.lut_cube_path.is_empty() {
+        if load_cube_lut_file(req.grade.lut_cube_path) is .Err(e) { return grade_fail(req.output_path, e) }
+    }
+    if !fs_path_exists(req.input_path) { return grade_fail(req.output_path, "input not found: ${req.input_path}") }
+    let first = run_graded_export(req, profile)
+    if first.ok || profile.encoder == "libx264" || caps_cache_disabled() { return first }
+    invalidate_caps_cache()
+    let fresh = match resolve_codec_profile(req.codec) {
+        .Ok(p) => p
+        .Err(_) => return first
+    }
+    if fresh == profile { return first }
+    run_graded_export(req, fresh)
+}
+
+priv fn run_graded_export(req: GradeExportRequest, profile: CodecProfile) -> GradeExportResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (args, vf) = match build_grade_export_args(req, profile) {
+        .Ok(t) => t
+        .Err(e) => return grade_fail(req.output_path, e)
+    }
+    let res = run_ffmpeg_args(args.view_of(), req.timeout_ms)
+    GradeExportResult {
+        ok: res.ok,
+        output_path: req.output_path.clone(),
+        profile: profile.clone(),
+        filter: vf,
+        elapsed_ms: res.elapsed_ms,
+        error: if res.ok { "" } else { "ffmpeg failed: ${res.stderr.trim()} ${res.blocked_reason}" },
+    }
+}

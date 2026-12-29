@@ -1,0 +1,50 @@
+namespace hollyblood.cli
+
+@derive(std.Json, Eq, Show)
+pub struct SegmentRender {
+    pub output_path: str
+    pub frame_count: u64
+    pub segment_count: u64
+    pub cache_hits: u64
+    pub bytes_written: u64
+    pub elapsed_ms: u64
+}
+
+priv fn render_cached_segments(comp: hollyblood.motion.CompositionSpec, dir: str, out: str) -> Result<SegmentRender, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    if !out.ends_with(".mp4") || !hollyblood.edit.is_safe_media_path(out) || out.contains("'") {
+        return .Err("expected safe MP4 output")
+    }
+    let ranges = hollyblood.motion.motion_segments(comp)?
+    let (artifacts, db_path) = ensure_cache_dirs(dir)?
+    let db = open_graph_cache(db_path)?
+    defer close_graph_cache(move db)
+    let hits = 0u64
+    let paths: Vec<str> = []
+    for segment in ranges {
+        let path = std.path.join(artifacts, "${segment.digest}.mp4")
+        if path == out { return .Err("output collides with cache artifact") }
+        let cached = cache_lookup(mut db, segment.digest)
+        if cached is .Some(row) && row.artifact_path == path && row.kind == "motion_segment" {
+            hits += 1u64
+        } else {
+            let _ = hollyblood.motion.render_motion_segment(comp, segment, path)?
+            let now = graph_now_ms()
+            let size = hollyblood.edit.fs_file_size(path)
+            if size == 0u64 { return .Err("empty segment") }
+            let id = "segment-${segment.first}-${segment.end}"
+            let _ = cache_put(mut db, CacheEntry {
+                node_hash: segment.digest.clone(), node_id: id.clone(), kind: "motion_segment",
+                artifact_path: path.clone(), bytes: size, created_ms: now, last_hit_ms: now,
+                provenance_json: build_provenance_comment(comp.id, id, segment.digest),
+            })?
+        }
+        paths.push(path)
+    }
+    let stitched = hollyblood.motion.stitch_shard_mp4s(paths.view_of(), out)?
+    .Ok(SegmentRender {
+        output_path: stitched.output_path, bytes_written: stitched.bytes_written,
+        frame_count: comp.duration_in_frames, segment_count: ranges.len(), cache_hits: hits,
+        elapsed_ms: (std.sys.Clock.now() - start) / 1000000u64,
+    })
+}

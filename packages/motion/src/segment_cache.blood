@@ -1,0 +1,66 @@
+namespace hollyblood.motion
+
+/// Half-open ranges exclude layers that end exactly where the next segment starts.
+@derive(std.Json, Eq, Show)
+pub struct MotionSegment {
+    pub first: u64
+    pub end: u64
+    pub digest: str
+}
+
+priv fn segment_digest(comp: CompositionSpec, first: u64, end: u64) -> str {
+    let source = CompositionSpec {
+        width: comp.width, height: comp.height, fps: comp.fps, duration_in_frames: end - first,
+        bg_hex: comp.bg_hex.clone(), fg_hex: comp.fg_hex.clone(), accent_hex: comp.accent_hex.clone(),
+        theme_mode: comp.theme_mode.clone(), theme_preset: comp.theme_preset.clone(),
+    }
+    let reactive = false
+    for s in comp.sequences {
+        if s.from_frame < end && s.from_frame + s.duration_in_frames > first {
+            source.sequences.push(s.clone())
+            if s.rms_gain > 0.0 { reactive = true }
+        }
+    }
+    if reactive {
+        let i = first
+        while i < end && i < comp.rms.len() {
+            source.rms.push(comp.rms[i])
+            i += 1u64
+        }
+    }
+    let body = composition_to_json(source)
+    hollyblood.core.sha256_hex("hb-svg-segment-v1:${first}:${end}:${body}")
+}
+
+pub fn motion_segments(comp: CompositionSpec) -> Result<Vec<MotionSegment>, str> {
+    let _ = validate_composition(comp)?
+    let first = 0u64
+    let ranges: Vec<MotionSegment> = []
+    while first < comp.duration_in_frames {
+        if ranges.len() >= MAX_DISTRIBUTED_SHARDS { return .Err("segment cache supports up to 64 ranges") }
+        let end = comp.duration_in_frames
+        for seq in comp.sequences {
+            if seq.from_frame > first && seq.from_frame < end { end = seq.from_frame }
+            let stop = seq.from_frame + seq.duration_in_frames
+            if stop > first && stop < end { end = stop }
+        }
+        let digest = segment_digest(comp, first, end)
+        ranges.push(MotionSegment { first: first, end: end, digest: digest })
+        first = end
+    }
+    .Ok(ranges)
+}
+
+pub fn render_motion_segment(comp: CompositionSpec, segment: MotionSegment, path: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let _ = validate_composition(comp)?
+    if segment.end > comp.duration_in_frames || segment.first >= segment.end { return .Err("invalid segment range") }
+    let safe = validate_safe_output_path(path)?
+    let ffmpeg = resolve_ffmpeg_bin()?
+    let tmp = "${temp_root_dir()}/hb-segment-${std.sys.Clock.now()}"
+    if (try std.sys.Fs.make_dir_all(tmp)) is .Err(_) { return .Err("cannot create segment render dir") }
+    defer {
+        let _ = try { std.sys.Fs.remove_tree(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let _ = render_svg_stream(comp, ffmpeg, tmp, safe, segment.first, segment.end - segment.first)?
+    .Ok(true)
+}

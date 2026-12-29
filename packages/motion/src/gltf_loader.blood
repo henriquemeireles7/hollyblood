@@ -1,0 +1,200 @@
+/// Bounded glTF 2.0 mesh importer. Handles a selected triangle primitive, indexed
+/// or linear, with FLOAT position / UV accessors and interleaved buffer views.
+namespace hollyblood.motion
+
+priv const SCENE_MAX_BYTES: u64 = 33_554_432u64
+priv const SCENE_MAX_VERTS: u64 = 262_144u64
+priv const SCENE_MAX_INDICES: u64 = 786_432u64
+
+@derive(Copy)
+pub struct SceneVertex {
+    pub point: Vec3
+    pub u: f64 = 0.0
+    pub v: f64 = 0.0
+}
+
+pub struct SceneGeometry {
+    pub vertices: Vec<SceneVertex> = []
+    pub indices: Vec<u64> = []
+    pub has_uv: bool = false
+}
+
+@derive(Copy)
+priv struct SceneAccessor {
+    offset: u64 = 0u64
+    stride: u64 = 0u64
+    count: u64 = 0u64
+    width: u64 = 0u64
+}
+
+priv fn scene_read_asset(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let safe = validate_safe_output_path(path)?
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(safe, SCENE_MAX_BYTES)? } catch {
+        std.sys.IoError { .. } => return .Err("cannot read scene asset up to 32 MiB: ${safe}")
+    }
+    .Ok(std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn scene_component_size(kind: u64, shape: str) -> u64 {
+    if kind == 5126u64 && shape == "VEC3" { return 12u64 }
+    if kind == 5126u64 && shape == "VEC2" { return 8u64 }
+    if shape != "SCALAR" { return 0u64 }
+    match kind {
+        5121u64 => 1u64
+        5123u64 => 2u64
+        5125u64 => 4u64
+        _ => 0u64
+    }
+}
+
+priv fn scene_accessor(
+    doc: std.json.Cursor, id: u64, shape: str, available: u64,
+) -> Result<SceneAccessor, str> fails { std.json.Bad } {
+    let a = doc.field("accessors")?.index(id)?
+    if a.field("type")?.as_str()? != shape || a.opt_field("sparse")? is .Some(_) {
+        return .Err("unexpected glTF accessor type or sparse data")
+    }
+    let width = scene_component_size(a.field("componentType")?.as_u64()?, shape)
+    if width == 0u64 { return .Err("unsupported glTF componentType") }
+    let count = a.field("count")?.as_u64()?
+    let cap = if shape == "SCALAR" { SCENE_MAX_INDICES } else { SCENE_MAX_VERTS }
+    if count == 0u64 || count > cap { return .Err("invalid glTF element count") }
+    let view_id = a.field("bufferView")?.as_u64()?
+    let bv = doc.field("bufferViews")?.index(view_id)?
+    if bv.field("buffer")?.as_u64()? != 0u64 { return .Err("only buffer 0 supported") }
+    let stride = bv.u64_or("byteStride", width)?
+    if stride < width || stride > 252u64 { return .Err("invalid glTF stride") }
+    let base = bv.u64_or("byteOffset", 0u64)?
+    let size = bv.field("byteLength")?.as_u64()?
+    if base > available || size > available - base { return .Err("glTF view exceeds buffer") }
+    let off = a.u64_or("byteOffset", 0u64)?
+    if off > size || (count - 1u64) * stride + width > size - off {
+        return .Err("glTF accessor exceeds view")
+    }
+    .Ok(SceneAccessor { offset: base + off, stride, count, width })
+}
+
+@inline
+priv fn scene_float(bin: [u8], at: u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(bin, at)).to_f64()
+}
+
+priv fn scene_vertex_ok(v: SceneVertex) -> bool {
+    v.point.finite() && v.point.x.abs() <= 10000.0 && v.point.y.abs() <= 10000.0 && v.point.z.abs() <= 10000.0 &&
+        std.f64.is_finite(v.u) && std.f64.is_finite(v.v)
+}
+
+priv fn scene_vertices(pos: SceneAccessor, uv: SceneAccessor, bin: [u8]) -> Result<Vec<SceneVertex>, str> {
+    let vertices: Vec<SceneVertex> = Vec.with_capacity(pos.count)
+    for i in 0..pos.count {
+        let p = pos.offset + i * pos.stride
+        let point = Vec3.new(scene_float(bin, p), scene_float(bin, p + 4u64), scene_float(bin, p + 8u64))
+        let v = SceneVertex { point }
+        if uv.count > 0u64 {
+            let at = uv.offset + i * uv.stride
+            v.u = scene_float(bin, at)
+            v.v = scene_float(bin, at + 4u64)
+        }
+        if !scene_vertex_ok(v) { return .Err("invalid scene vertex") }
+        vertices.push(v)
+    }
+    .Ok(move vertices)
+}
+
+priv fn scene_indices(ix: SceneAccessor, n: u64, bin: [u8]) -> Result<Vec<u64>, str> {
+    if ix.count % 3u64 != 0u64 { return .Err("incomplete glTF triangle") }
+    let indices: Vec<u64> = Vec.with_capacity(ix.count)
+    for i in 0..ix.count {
+        let at = ix.offset + i * ix.stride
+        let id = match ix.width {
+            1u64 => bin[at].to_u64()
+            2u64 => bin[at].to_u64() + bin[at + 1u64].to_u64() * 256u64
+            4u64 => std.bytes.load_u32_le(bin, at).to_u64()
+            _ => i
+        }
+        if id >= n { return .Err("glTF index exceeds vertex count") }
+        indices.push(id)
+    }
+    .Ok(move indices)
+}
+
+priv fn scene_primitive(
+    doc: std.json.Cursor, bin: [u8], mesh_idx: u64, primitive_idx: u64,
+) -> Result<SceneGeometry, str> fails { std.json.Bad } {
+    if doc.field("asset")?.field("version")?.as_str()? != "2.0" { return .Err("expected glTF 2.0") }
+    let available = doc.field("buffers")?.index(0u64)?.field("byteLength")?.as_u64()?
+    if available > bin.len { return .Err("truncated glTF buffer") }
+    let prim = doc.field("meshes")?.index(mesh_idx)?.field("primitives")?.index(primitive_idx)?
+    if prim.u64_or("mode", 4u64)? != 4u64 { return .Err("expected glTF TRIANGLES") }
+    let attrs = prim.field("attributes")?
+    let p = (scene_accessor(doc, attrs.field("POSITION")?.as_u64()?, "VEC3", available)?)?
+    let uv = SceneAccessor {}
+    if attrs.opt_u64("TEXCOORD_0")? is .Some(id) {
+        uv = (scene_accessor(doc, id, "VEC2", available)?)?
+        if uv.count != p.count { return .Err("glTF UV count mismatch") }
+    }
+    let ix = SceneAccessor { count: p.count }
+    if prim.opt_u64("indices")? is .Some(id) {
+        ix = (scene_accessor(doc, id, "SCALAR", available)?)?
+    }
+    .Ok(SceneGeometry {
+        vertices: scene_vertices(p, uv, bin)?, indices: scene_indices(ix, p.count, bin)?, has_uv: uv.count > 0u64,
+    })
+}
+
+pub fn decode_gltf_primitive(json: [u8], bin: [u8], mesh: u64, primitive: u64) -> Result<SceneGeometry, str> {
+    if json.len > SCENE_MAX_BYTES || bin.len > SCENE_MAX_BYTES { return .Err("glTF exceeds asset size limit") }
+    let doc = std.json.Cursor.new(json)
+    try { scene_primitive(doc, bin, mesh, primitive)? } catch {
+        std.json.Bad { at, .. } => .Err("invalid glTF field near byte ${at}")
+    }
+}
+
+pub fn decode_glb_primitive(bytes: [u8], mesh: u64, primitive: u64) -> Result<SceneGeometry, str> {
+    if bytes.len < 28u64 || bytes.len > SCENE_MAX_BYTES { return .Err("invalid GLB size") }
+    if std.bytes.load_u32_le(bytes, 0u64) != 0x46546C67u32 || std.bytes.load_u32_le(bytes, 4u64) != 2u32 {
+        return .Err("invalid GLB 2.0 header")
+    }
+    if std.bytes.load_u32_le(bytes, 8u64).to_u64() != bytes.len { return .Err("GLB length mismatch") }
+    let jlen = std.bytes.load_u32_le(bytes, 12u64).to_u64()
+    let next = 20u64 + jlen
+    if next + 8u64 > bytes.len || jlen % 4u64 != 0u64 { return .Err("invalid GLB JSON length") }
+    if std.bytes.load_u32_le(bytes, 16u64) != 0x4E4F534Au32 { return .Err("GLB missing JSON chunk") }
+    if std.bytes.load_u32_le(bytes, next + 4u64) != 0x004E4942u32 { return .Err("GLB missing BIN chunk") }
+    let blen = std.bytes.load_u32_le(bytes, next).to_u64()
+    let start = next + 8u64
+    if start + blen > bytes.len || blen % 4u64 != 0u64 { return .Err("invalid GLB BIN length") }
+    decode_gltf_primitive(bytes[20u64..next], bytes[start..start + blen], mesh, primitive)
+}
+
+priv fn scene_external_buffer(json: [u8], path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let doc = std.json.Cursor.new(json)
+    let uri = try { doc.field("buffers")?.index(0u64)?.field("uri")?.as_str()? } catch {
+        std.json.Bad { .. } => return .Err("missing glTF buffer URI")
+    }
+    if uri.starts_with("data:application/octet-stream;base64,") || uri.starts_with("data:application/gltf-buffer;base64,") {
+        let parts = uri.split(",")
+        if parts.len() != 2u64 { return .Err("malformed data URI") }
+        return try { .Ok(std.enc.base64_decode_vec(parts[1u64], .Standard)?) } catch {
+            std.Malformed { .. } => .Err("invalid base64 glTF buffer")
+        }
+    }
+    let name = validate_safe_output_path(uri)?
+    if name.contains("/") || !name.lower().ends_with(".bin") { return .Err("glTF buffer must be a sibling .bin file") }
+    scene_read_asset(std.path.join(parent_dir_of(path), name))
+}
+
+pub fn load_scene_mesh(path: str, mesh: u64, primitive: u64) -> Result<SceneGeometry, str> needs { std.sys.Fs } {
+    let bytes = scene_read_asset(path)?
+    let name = path.lower()
+    if name.ends_with(".glb") { return decode_glb_primitive(bytes.view_of(), mesh, primitive) }
+    if name.ends_with(".gltf") {
+        let bin = scene_external_buffer(bytes.view_of(), path)?
+        return decode_gltf_primitive(bytes.view_of(), bin.view_of(), mesh, primitive)
+    }
+    if name.ends_with(".obj") {
+        let raw = try { bytes.to_str()? } catch { std.Malformed { .. } => return .Err("invalid OBJ text") }
+        return decode_obj_mesh(raw)
+    }
+    .Err("expected .glb, .gltf or .obj mesh")
+}

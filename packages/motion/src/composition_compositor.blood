@@ -1,0 +1,592 @@
+/// Pure-Blood tight-bbox RGBA layer cropping, dirty-row RGB24 reset, premultiplied alpha
+/// compositing, anti-aliased shape bars, and frame-delta change detection for `CompositionSpec`.
+namespace hollyblood.motion
+
+pub const DEFAULT_LAYER_CACHE_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+priv enum LayerCacheState {
+    Procedural
+    Unloaded
+    Resident
+    Evicted
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LayerCacheStats {
+    pub max_bytes: u64 = 0u64
+    pub peak_resident_bytes: u64 = 0u64
+    pub evictions: u64 = 0u64
+    pub reloads: u64 = 0u64
+    pub streaming_bypasses: u64 = 0u64
+}
+
+priv struct CroppedLayer {
+    x0: u32
+    y0: u32
+    w: u32
+    h: u32
+    rgba: Vec<u8>
+}
+
+priv struct CompiledSeqLayer {
+    seq_idx: u64
+    kind: SequenceLayerKind
+    svg_layer_idx: u64
+    state: LayerCacheState
+    last_used_frame: u64
+    layer: CroppedLayer
+    accent_r: u8
+    accent_g: u8
+    accent_b: u8
+}
+
+priv struct LayerCacheController {
+    slot_rgba_bytes: u64
+    layer_w: u32
+    layer_h: u32
+    y_origin_offset: i32
+    max_bytes: u64
+    resident_bytes: u64
+    peak_resident_bytes: u64
+    evictions: u64
+    reloads: u64
+    streaming_bypasses: u64
+}
+
+priv fn empty_cropped_layer() -> CroppedLayer {
+    CroppedLayer { x0: 0u32, y0: 0u32, w: 0u32, h: 0u32, rgba: [] }
+}
+
+priv fn layer_cache_stats(cache: LayerCacheController) -> LayerCacheStats {
+    LayerCacheStats {
+        max_bytes: cache.max_bytes,
+        peak_resident_bytes: cache.peak_resident_bytes,
+        evictions: cache.evictions,
+        reloads: cache.reloads,
+        streaming_bypasses: cache.streaming_bypasses,
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct DirtySpan {
+    active: bool
+    y0: u32
+    y1: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct FrameLayerCmd {
+    active: bool
+    dy_px: i32
+    alpha_u8: u8
+    shape_w_q: i32
+    shape_y_q: i32
+    shape_x: f64
+    shape_y: f64
+    shape_w: f64
+}
+
+@inline
+priv fn round_f64_to_i32(v: f64) -> i32 {
+    if v >= 0.0 { (v + 0.5).to_i32() } else { (v - 0.5).to_i32() }
+}
+
+@inline
+priv fn floor_f64_to_i32(v: f64) -> i32 {
+    let i = v.to_i32()
+    if i.to_f64() > v { i - 1i32 } else { i }
+}
+
+@inline
+priv fn ceil_f64_to_i32(v: f64) -> i32 {
+    let i = v.to_i32()
+    if i.to_f64() < v { i + 1i32 } else { i }
+}
+
+priv fn parse_hex_rgb8(hex: str, fb_r: u8, fb_g: u8, fb_b: u8) -> (u8, u8, u8) {
+    try {
+        let c = bloodkit.visual.parse_hex_rgb(hex)?
+        (c.r, c.g, c.b)
+    } catch {
+        bloodkit.visual.VisualError { .. } => (fb_r, fb_g, fb_b)
+    }
+}
+
+@inline
+priv fn blend_premul_full(pr: u8, dst: u8, inv: u32) -> u8 {
+    let t = dst.to_u32() * inv + 128u32
+    let v = pr.to_u32() + ((t + (t >> 8u32)) >> 8u32)
+    if v > 255u32 { 255u8 } else { v.to_u8() }
+}
+
+@inline
+priv fn blend_premul_mod(pr: u8, m: u32, dst: u8, inv: u32) -> u8 {
+    let t = pr.to_u32() * m + dst.to_u32() * inv + 128u32
+    let v = (t + (t >> 8u32)) >> 8u32
+    if v > 255u32 { 255u8 } else { v.to_u8() }
+}
+
+@inline
+priv fn blend_straight_u8(src: u8, dst: u8, alpha: u32) -> u8 {
+    let inv = 255u32 - alpha
+    let t = src.to_u32() * alpha + dst.to_u32() * inv + 128u32
+    ((t + (t >> 8u32)) >> 8u32).to_u8()
+}
+
+priv fn dirty_expand(mut dirty: DirtySpan, y0: u32, y1: u32) {
+    if !dirty.active {
+        dirty.active = true
+        dirty.y0 = y0
+        dirty.y1 = y1
+        return
+    }
+    if y0 < dirty.y0 { dirty.y0 = y0 }
+    if y1 > dirty.y1 { dirty.y1 = y1 }
+}
+
+priv fn rgba_to_rgb24_vec(rgba: [u8]) -> Vec<u8> {
+    let pixels = rgba.len / 4u64
+    let rgb = Vec.with_capacity<u8>(pixels * 3u64)
+    let src: u64 = 0u64
+    let p: u64 = 0u64
+    while p < pixels {
+        rgb.push(rgba[src])
+        rgb.push(rgba[src + 1u64])
+        rgb.push(rgba[src + 2u64])
+        src += 4u64
+        p += 1u64
+    }
+    move rgb
+}
+
+priv fn reset_dirty_rows_rgb24(mut frame: Vec<u8>, backdrop: [u8], width: u32, dirty: DirtySpan) {
+    if !dirty.active { return }
+    let row_bytes = width.to_u64() * 3u64
+    let i = dirty.y0.to_u64() * row_bytes
+    let end = (dirty.y1.to_u64() + 1u64) * row_bytes
+    frame.copy_from_slice(i, backdrop, i, end - i)
+}
+
+priv fn find_row_alpha_span(rgba: [u8], row_off: u64, width: u32) -> Option<(u32, u32)> {
+    let w = width.to_u64()
+    let x: u64 = 0u64
+    let p = row_off + 3u64
+    while x + 4u64 <= w {
+        if (rgba[p] | rgba[p + 4u64] | rgba[p + 8u64] | rgba[p + 12u64]) != 0u8 { break }
+        x += 4u64
+        p += 16u64
+    }
+    while x < w && rgba[row_off + x * 4u64 + 3u64] == 0u8 {
+        x += 1u64
+    }
+    if x >= w { return .None }
+    let rx = w - 1u64
+    while rx > x && rgba[row_off + rx * 4u64 + 3u64] == 0u8 {
+        rx -= 1u64
+    }
+    .Some((x.to_u32(), rx.to_u32()))
+}
+
+/// Scans an RGBA frame buffer and extracts the tight non-transparent bounding rectangle.
+priv fn crop_rgba_layer(rgba: [u8], width: u32, height: u32) -> CroppedLayer {
+    let found = false
+    let min_x = width
+    let min_y = height
+    let max_x: u32 = 0u32
+    let max_y: u32 = 0u32
+    let row_stride = width.to_u64() * 4u64
+    let y: u32 = 0u32
+    while y < height {
+        if find_row_alpha_span(rgba, y.to_u64() * row_stride, width) is .Some((lx, rx)) {
+            if !found {
+                found = true
+                min_x = lx; max_x = rx
+                min_y = y; max_y = y
+            } else {
+                if lx < min_x { min_x = lx }
+                if rx > max_x { max_x = rx }
+                max_y = y
+            }
+        }
+        y += 1u32
+    }
+    if !found {
+        return CroppedLayer { x0: 0u32, y0: 0u32, w: 0u32, h: 0u32, rgba: [] }
+    }
+    let cw = max_x - min_x + 1u32
+    let ch = max_y - min_y + 1u32
+    let cw_bytes = cw.to_u64() * 4u64
+    let out = Vec.with_capacity<u8>(cw_bytes * ch.to_u64())
+    let cy: u32 = 0u32
+    while cy < ch {
+        let src_start = (min_y + cy).to_u64() * row_stride + min_x.to_u64() * 4u64
+        let bi: u64 = 0u64
+        while bi < cw_bytes {
+            out.push(rgba[src_start + bi])
+            bi += 1u64
+        }
+        cy += 1u32
+    }
+    CroppedLayer { x0: min_x, y0: min_y, w: cw, h: ch, rgba: move out }
+}
+
+priv fn composite_layer_row_full(mut frame: Vec<u8>, dst_row: u64, src: [u8], src_row: u64, vis_w: u32) {
+    let si = src_row
+    let di = dst_row
+    let end = src_row + vis_w.to_u64() * 4u64
+    while si < end {
+        let sa = src[si + 3u64]
+        if sa == 255u8 {
+            frame[di] = src[si]
+            frame[di + 1u64] = src[si + 1u64]
+            frame[di + 2u64] = src[si + 2u64]
+        } else if sa != 0u8 {
+            let inv = 255u32 - sa.to_u32()
+            frame[di] = blend_premul_full(src[si], frame[di], inv)
+            frame[di + 1u64] = blend_premul_full(src[si + 1u64], frame[di + 1u64], inv)
+            frame[di + 2u64] = blend_premul_full(src[si + 2u64], frame[di + 2u64], inv)
+        }
+        si += 4u64
+        di += 3u64
+    }
+}
+
+priv fn composite_layer_row_mod(mut frame: Vec<u8>, dst_row: u64, src: [u8], src_row: u64, vis_w: u32, m: u32) {
+    let si = src_row
+    let di = dst_row
+    let end = src_row + vis_w.to_u64() * 4u64
+    while si < end {
+        let sa = src[si + 3u64]
+        if sa != 0u8 {
+            let a_num = sa.to_u32() * m + 128u32
+            let a_eff = (a_num + (a_num >> 8u32)) >> 8u32
+            let inv = 255u32 - a_eff
+            frame[di] = blend_premul_mod(src[si], m, frame[di], inv)
+            frame[di + 1u64] = blend_premul_mod(src[si + 1u64], m, frame[di + 1u64], inv)
+            frame[di + 2u64] = blend_premul_mod(src[si + 2u64], m, frame[di + 2u64], inv)
+        }
+        si += 4u64
+        di += 3u64
+    }
+}
+
+/// Alpha-composites a premultiplied cropped RGBA layer onto `frame` shifted vertically by `dy_px`.
+priv fn composite_cropped_layer_rgb24(
+    mut frame: Vec<u8>,
+    fw: u32,
+    fh: u32,
+    layer: CroppedLayer,
+    dy_px: i32,
+    alpha_u8: u8,
+    mut dirty: DirtySpan,
+) {
+    if layer.w == 0u32 || layer.h == 0u32 || alpha_u8 == 0u8 || layer.x0 >= fw { return }
+    let dst_y_start = layer.y0.to_i32() + dy_px
+    let dst_y_end = dst_y_start + layer.h.to_i32()
+    if dst_y_end <= 0i32 || dst_y_start >= fh.to_i32() { return }
+    let clip_top = if dst_y_start < 0i32 { (-dst_y_start).to_u32() } else { 0u32 }
+    let dst_y0 = if dst_y_start < 0i32 { 0u32 } else { dst_y_start.to_u32() }
+    let dst_y1 = if dst_y_end > fh.to_i32() { fh } else { dst_y_end.to_u32() }
+    let vis_h = dst_y1 - dst_y0
+    let max_w = fw - layer.x0
+    let vis_w = if layer.w > max_w { max_w } else { layer.w }
+    if vis_w == 0u32 || vis_h == 0u32 { return }
+    dirty_expand(mut dirty, dst_y0, dst_y1 - 1u32)
+
+    let dst_stride = fw.to_u64() * 3u64
+    let src_stride = layer.w.to_u64() * 4u64
+    let x_off_dst = layer.x0.to_u64() * 3u64
+    let src_view = layer.rgba.view_of()
+    let m = alpha_u8.to_u32()
+    let row: u32 = 0u32
+    while row < vis_h {
+        let d_off = (dst_y0 + row).to_u64() * dst_stride + x_off_dst
+        let s_off = (clip_top + row).to_u64() * src_stride
+        if alpha_u8 == 255u8 {
+            composite_layer_row_full(mut frame, d_off, src_view, s_off, vis_w)
+        } else {
+            composite_layer_row_mod(mut frame, d_off, src_view, s_off, vis_w, m)
+        }
+        row += 1u32
+    }
+}
+
+@inline
+priv fn rounded_bar_coverage(px: i32, py: i32, cx: f64, cy: f64, bx: f64, by: f64, r: f64) -> f64 {
+    let qx = (px.to_f64() + 0.5 - cx).abs() - bx
+    let qy = (py.to_f64() + 0.5 - cy).abs() - by
+    let sd = if qx <= 0.0 && qy <= 0.0 {
+        (if qx > qy { qx } else { qy }) - r
+    } else {
+        let mx = if qx > 0.0 { qx } else { 0.0 }
+        let my = if qy > 0.0 { qy } else { 0.0 }
+        std.f64.sqrt(mx * mx + my * my) - r
+    }
+    std.num.clamp<f64>(0.5 - sd, 0.0, 1.0)
+}
+
+/// Draws an anti-aliased rounded accent bar (`height = 6, rx = 3`) directly into `frame`.
+priv fn draw_shape_bar_rgb24(
+    mut frame: Vec<u8>,
+    fw: u32,
+    fh: u32,
+    x: f64,
+    y: f64,
+    w_bar: f64,
+    r_col: u8,
+    g_col: u8,
+    b_col: u8,
+    alpha_u8: u8,
+    mut dirty: DirtySpan,
+) {
+    if w_bar <= 0.05 || alpha_u8 == 0u8 { return }
+    let h_bar = 6.0
+    let rx = if w_bar * 0.5 < 3.0 { w_bar * 0.5 } else { 3.0 }
+    let cx = x + w_bar * 0.5
+    let cy = y + h_bar * 0.5
+    let bx = w_bar * 0.5 - rx
+    let by = h_bar * 0.5 - rx
+    let x0_i = floor_f64_to_i32(x) - 1i32
+    let y0_i = floor_f64_to_i32(y) - 1i32
+    let x1_i = ceil_f64_to_i32(x + w_bar) + 1i32
+    let y1_i = ceil_f64_to_i32(y + h_bar) + 1i32
+    let x0 = if x0_i < 0i32 { 0i32 } else { x0_i }
+    let y0 = if y0_i < 0i32 { 0i32 } else { y0_i }
+    let x1 = if x1_i > fw.to_i32() { fw.to_i32() } else { x1_i }
+    let y1 = if y1_i > fh.to_i32() { fh.to_i32() } else { y1_i }
+    if x0 >= x1 || y0 >= y1 { return }
+    dirty_expand(mut dirty, y0.to_u32(), (y1 - 1i32).to_u32())
+
+    let stride = fw.to_u64() * 3u64
+    let a_scale = alpha_u8.to_f64()
+    let py = y0
+    while py < y1 {
+        let di = py.to_u64() * stride + x0.to_u64() * 3u64
+        let px = x0
+        while px < x1 {
+            let cov = rounded_bar_coverage(px, py, cx, cy, bx, by, rx)
+            if cov > 0.002 {
+                let ae = (cov * a_scale + 0.5).to_u32()
+                if ae >= 255u32 {
+                    frame[di] = r_col; frame[di + 1u64] = g_col; frame[di + 2u64] = b_col
+                } else if ae > 0u32 {
+                    frame[di] = blend_straight_u8(r_col, frame[di], ae)
+                    frame[di + 1u64] = blend_straight_u8(g_col, frame[di + 1u64], ae)
+                    frame[di + 2u64] = blend_straight_u8(b_col, frame[di + 2u64], ae)
+                }
+            }
+            di += 3u64
+            px += 1i32
+        }
+        py += 1i32
+    }
+}
+
+priv fn make_empty_cmd() -> FrameLayerCmd {
+    FrameLayerCmd {
+        active: false,
+        dy_px: 0i32,
+        alpha_u8: 0u8,
+        shape_w_q: 0i32,
+        shape_y_q: 0i32,
+        shape_x: 0.0,
+        shape_y: 0.0,
+        shape_w: 0.0,
+    }
+}
+
+priv fn eval_single_cmd(comp: CompositionSpec, seq: SequenceSpec, kind: SequenceLayerKind, frame_idx: u64) -> FrameLayerCmd {
+    let .Some(local) = sequence_local_frame(seq, frame_idx) else { return make_empty_cmd() }
+    let .Some((_, enter, alpha)) = prepare_sequence_layer(seq, local, comp.fps) else { return make_empty_cmd() }
+    let alpha_u8 = (clamp01(alpha) * 255.0 + 0.5).to_u8()
+    if alpha_u8 == 0u8 { return make_empty_cmd() }
+    let dy_f = (1.0 - std.num.clamp<f64>(enter, 0.0, 1.15)) * 36.0
+    match kind {
+        .Backdrop => FrameLayerCmd {
+            active: true, dy_px: 0i32, alpha_u8: alpha_u8,
+            shape_w_q: 0i32, shape_y_q: 0i32, shape_x: 0.0, shape_y: 0.0, shape_w: 0.0,
+        }
+        .Shape => {
+            let sx = seq.x_pct * comp.width.to_f64()
+            let sy = seq.y_pct * comp.height.to_f64() + dy_f
+            let sw = comp.width.to_f64() * 0.28 * std.num.clamp<f64>(enter, 0.0, 1.0)
+            FrameLayerCmd {
+                active: true, dy_px: 0i32, alpha_u8: alpha_u8,
+                shape_w_q: round_f64_to_i32(sw * 16.0),
+                shape_y_q: round_f64_to_i32(sy * 16.0),
+                shape_x: sx, shape_y: sy, shape_w: sw,
+            }
+        }
+        _ => FrameLayerCmd {
+            active: true, dy_px: round_f64_to_i32(dy_f), alpha_u8: alpha_u8,
+            shape_w_q: 0i32, shape_y_q: 0i32, shape_x: 0.0, shape_y: 0.0, shape_w: 0.0,
+        }
+    }
+}
+
+priv fn cmds_equal(a: [FrameLayerCmd], b: [FrameLayerCmd]) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        let ca = a[i]
+        let cb = b[i]
+        if ca.active != cb.active { return false }
+        if ca.active {
+            if ca.dy_px != cb.dy_px || ca.alpha_u8 != cb.alpha_u8 || ca.shape_w_q != cb.shape_w_q || ca.shape_y_q != cb.shape_y_q {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_eviction_candidate(
+    cl: CompiledSeqLayer,
+    active: bool,
+    idx: u64,
+    current_ci: u64,
+    pass: u32,
+) -> bool {
+    if !(cl.state is .Resident) || idx == current_ci { return false }
+    if pass == 0u32 { return !active }
+    if pass == 1u32 { return idx < current_ci }
+    true
+}
+
+priv fn find_lru_victim_pass(
+    compiled: [CompiledSeqLayer],
+    cmds: [FrameLayerCmd],
+    current_ci: u64,
+    pass: u32,
+) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_frame: u64 = 0u64
+    let i: u64 = 0u64
+    while i < compiled.len {
+        if is_eviction_candidate(compiled[i], cmds[i].active, i, current_ci, pass) {
+            let lu = compiled[i].last_used_frame
+            if best.is_none() || lu < best_frame {
+                best = .Some(i)
+                best_frame = lu
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn pick_eviction_victim(
+    compiled: [CompiledSeqLayer],
+    cmds: [FrameLayerCmd],
+    current_ci: u64,
+) -> Option<u64> {
+    if find_lru_victim_pass(compiled, cmds, current_ci, 0u32) is .Some(v) { return .Some(v) }
+    if find_lru_victim_pass(compiled, cmds, current_ci, 1u32) is .Some(v) { return .Some(v) }
+    find_lru_victim_pass(compiled, cmds, current_ci, 2u32)
+}
+
+priv fn evict_layer_slot(mut compiled: Vec<CompiledSeqLayer>, mut cache: LayerCacheController, victim: u64) {
+    let freed = compiled[victim].layer.rgba.len()
+    compiled[victim].layer = empty_cropped_layer()
+    compiled[victim].state = .Evicted
+    cache.resident_bytes = if cache.resident_bytes >= freed { cache.resident_bytes - freed } else { 0u64 }
+    cache.evictions += 1u64
+}
+
+priv fn evict_until_fits(
+    mut compiled: Vec<CompiledSeqLayer>,
+    cmds: [FrameLayerCmd],
+    current_ci: u64,
+    needed: u64,
+    mut cache: LayerCacheController,
+) {
+    while cache.resident_bytes + needed > cache.max_bytes {
+        let .Some(victim) = pick_eviction_victim(compiled.view_of(), cmds, current_ci) else { break }
+        evict_layer_slot(mut compiled, mut cache, victim)
+    }
+}
+
+priv fn composite_svg_seq_cached(
+    mut frame_rgb: Vec<u8>,
+    comp: CompositionSpec,
+    mut compiled: Vec<CompiledSeqLayer>,
+    cmds: [FrameLayerCmd],
+    ci: u64,
+    frame_idx: u64,
+    layers_fd: std.os.Fd,
+    mut cache: LayerCacheController,
+    mut dirty: DirtySpan,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let cmd = cmds[ci]
+    let dy_adj = cmd.dy_px - cache.y_origin_offset
+    if compiled[ci].state is .Resident {
+        compiled[ci].last_used_frame = frame_idx
+        composite_cropped_layer_rgb24(
+            mut frame_rgb, comp.width, comp.height,
+            compiled[ci].layer, dy_adj, cmd.alpha_u8, mut dirty,
+        )
+        return .Ok(true)
+    }
+    if compiled[ci].state is .Evicted {
+        cache.reloads += 1u64
+    }
+    let off = compiled[ci].svg_layer_idx * cache.slot_rgba_bytes
+    let raw = read_layer_frame_bytes_fd(layers_fd, off, cache.slot_rgba_bytes)?
+    let cropped = crop_rgba_layer(raw.view_of(), cache.layer_w, cache.layer_h)
+    let layer_bytes = cropped.rgba.len()
+    if layer_bytes > cache.max_bytes {
+        composite_cropped_layer_rgb24(
+            mut frame_rgb, comp.width, comp.height,
+            cropped, dy_adj, cmd.alpha_u8, mut dirty,
+        )
+        compiled[ci].state = .Evicted
+        cache.streaming_bypasses += 1u64
+        return .Ok(true)
+    }
+    evict_until_fits(mut compiled, cmds, ci, layer_bytes, mut cache)
+    compiled[ci].layer = move cropped
+    compiled[ci].state = .Resident
+    compiled[ci].last_used_frame = frame_idx
+    cache.resident_bytes += layer_bytes
+    if cache.resident_bytes > cache.peak_resident_bytes {
+        cache.peak_resident_bytes = cache.resident_bytes
+    }
+    composite_cropped_layer_rgb24(
+        mut frame_rgb, comp.width, comp.height,
+        compiled[ci].layer, dy_adj, cmd.alpha_u8, mut dirty,
+    )
+    .Ok(true)
+}
+
+priv fn apply_frame_cmds_cached(
+    mut frame_rgb: Vec<u8>,
+    comp: CompositionSpec,
+    mut compiled: Vec<CompiledSeqLayer>,
+    cmds: [FrameLayerCmd],
+    frame_idx: u64,
+    layers_fd: std.os.Fd,
+    mut cache: LayerCacheController,
+    mut dirty: DirtySpan,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < compiled.len() {
+        let cmd = cmds[i]
+        if cmd.active {
+            if compiled[i].state is .Procedural {
+                draw_shape_bar_rgb24(
+                    mut frame_rgb, comp.width, comp.height,
+                    cmd.shape_x, cmd.shape_y, cmd.shape_w,
+                    compiled[i].accent_r, compiled[i].accent_g, compiled[i].accent_b, cmd.alpha_u8, mut dirty,
+                )
+            } else {
+                let _ = composite_svg_seq_cached(
+                    mut frame_rgb, comp, mut compiled, cmds, i, frame_idx, layers_fd, mut cache, mut dirty,
+                )?
+            }
+        }
+        i += 1u64
+    }
+    .Ok(true)
+}

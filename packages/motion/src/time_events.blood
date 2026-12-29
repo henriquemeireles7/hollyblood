@@ -1,0 +1,104 @@
+namespace hollyblood.motion
+
+@derive(std.Json, Eq, Show)
+pub struct TimeEvent {
+    pub name: str
+    pub ms: u64
+}
+
+priv fn cue_index(token: str, prefix: str, times: [u64]) -> Result<u64, str> {
+    let n: Option<u64> = try std.num.parse_u64(token[prefix.len()..token.len()])
+    let .Some(idx) = n else { return .Err("invalid cue index: ${token}") }
+    if idx >= times.len { return .Err("missing cue: ${token}") }
+    .Ok(times[idx])
+}
+
+priv fn cue_ms(comp: CompositionSpec, token: str) -> Result<u64, str> {
+    if token.starts_with("@word:") { return cue_index(token, "@word:", comp.words_ms.view_of()) }
+    if token.starts_with("@beat_") { return cue_index(token, "@beat_", comp.beats_ms.view_of()) }
+    if !token.starts_with("@") { return .Err("expected @event: ${token}") }
+    for event in comp.events {
+        if token == "@${event.name}" { return .Ok(event.ms) }
+    }
+    .Err("unresolved cue: ${token}")
+}
+
+/// Cue indices are zero-based. Apply the signed time adjustment before frame rounding.
+pub fn time_event_frame(comp: CompositionSpec, token: str, offset_ms: i64) -> Result<u64, str> {
+    let ms = cue_ms(comp, token)?
+    if ms > 86_400_000u64 || offset_ms < -86_400_000i64 || offset_ms > 86_400_000i64 {
+        return .Err("cue time exceeds one day")
+    }
+    let at = ms.to_i64() + offset_ms
+    if at < 0i64 || comp.fps < 1u32 || comp.fps > MAX_MOTION_FPS { return .Err("negative cue time or invalid fps") }
+    .Ok((at.to_u64() * comp.fps.to_u64() + 500u64) / 1000u64)
+}
+
+priv fn validate_cue_sources(comp: CompositionSpec) -> Result<bool, str> {
+    if comp.events.len() > 256u64 || comp.beats_ms.len() > 65536u64 || comp.words_ms.len() > 65536u64 {
+        return .Err("too many event anchors")
+    }
+    let names: Vec<str> = []
+    for e in comp.events {
+        if e.name.is_empty() || e.name.starts_with("@") || e.name.starts_with("beat_") || e.name.starts_with("word:") {
+            return .Err("empty or reserved event name")
+        }
+        if e.name.len() > 64u64 || names.contains(e.name) { return .Err("duplicate or oversized event name") }
+        names.push(e.name.clone())
+    }
+    if comp.rms.len() > MAX_MOTION_TOTAL_FRAMES { return .Err("too many RMS samples") }
+    for sample in comp.rms {
+        if !std.f64.is_finite(sample) || sample < 0.0 || sample > 1.0 { return .Err("RMS must be normalized in [0,1]") }
+    }
+    .Ok(true)
+}
+
+priv fn compile_code_steps(comp: CompositionSpec, idx: u64) -> Result<Vec<CodeDiffStep>, str> {
+    let seq = comp.sequences[idx]
+    if seq.steps.len() > 64u64 { return .Err("too many code snapshots") }
+    let steps: Vec<CodeDiffStep> = []
+    for step in seq.steps {
+        let copy = step.clone()
+        if !step.at.is_empty() {
+            let frame = time_event_frame(comp, step.at, step.offset_ms)?
+            if frame < seq.from_frame { return .Err("code cue precedes sequence") }
+            copy.frame = frame - seq.from_frame
+        }
+        steps.push(copy)
+    }
+    .Ok(steps)
+}
+
+/// Resolve named event anchors and prior-layer dependencies once, outside the render loop.
+pub fn compile_composition(move comp: CompositionSpec) -> Result<CompositionSpec, str> {
+    let _ = validate_cue_sources(comp)?
+    if comp.sequences.len() > MAX_COMPOSITION_SEQUENCES { return .Err("too many sequences") }
+    let i = 0u64
+    while i < comp.sequences.len() {
+        if hollyblood.core.ascii_lower_trim(comp.sequences[i].kind) == "morph" {
+            let (src, dst) = normalize_morph(comp.sequences[i].morph_from.clone(), comp.sequences[i].morph_to.clone())?
+            comp.sequences[i].morph_from = move src
+            comp.sequences[i].morph_to = move dst
+        }
+        let token = comp.sequences[i].at.clone()
+        if !token.is_empty() {
+            let start = time_event_frame(comp, token, comp.sequences[i].offset_ms)?
+            if start >= comp.duration_in_frames { return .Err("event outside composition") }
+            comp.sequences[i].from_frame = start
+        }
+        if !comp.sequences[i].steps.is_empty() {
+            let steps = compile_code_steps(comp, i)?
+            comp.sequences[i].steps = move steps
+        }
+        if !comp.sequences[i].x_signal.is_empty() {
+            let x = resolve_position(comp, i, comp.sequences[i].x_signal)?
+            comp.sequences[i].x_pct = x / comp.width.to_f64()
+        }
+        if !comp.sequences[i].y_signal.is_empty() {
+            let y = resolve_position(comp, i, comp.sequences[i].y_signal)?
+            comp.sequences[i].y_pct = y / comp.height.to_f64()
+        }
+        i += 1u64
+    }
+    .Ok(move comp)
+}

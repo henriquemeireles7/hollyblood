@@ -1,0 +1,110 @@
+/// Hand-written JSON Schema (draft 2020-12) for the `composition` spec kind consumed by
+/// `motion compose|render --spec`, plus a decode-compile-validate check that renders nothing.
+/// Parity tests in `spec_schema_tests.blood` prove schema and decoder agree.
+namespace hollyblood.motion
+
+priv const COMPOSITION_SPEC_SCHEMA_DEF: str = r##""CompositionSpec": {"type": "object", "properties": {
+      "events": {"type": "array", "items": {"$ref": "#/$defs/TimeEvent"}},
+      "beats_ms": {"type": "array", "items": {"$ref": "#/$defs/u64"}},
+      "words_ms": {"type": "array", "items": {"$ref": "#/$defs/u64"}},
+      "rms": {"type": "array", "items": {"type": "number"}},
+      "id": {"type": "string"},
+      "width": {"$ref": "#/$defs/u32"},
+      "height": {"$ref": "#/$defs/u32"},
+      "fps": {"$ref": "#/$defs/u32"},
+      "duration_in_frames": {"$ref": "#/$defs/u64"},
+      "bg_hex": {"type": "string"},
+      "accent_hex": {"type": "string"},
+      "fg_hex": {"type": "string"},
+      "theme_preset": {"type": "string"},
+      "theme_mode": {"type": "string"},
+      "sequences": {"type": "array", "items": {"$ref": "#/$defs/SequenceSpec"}}
+    }}"##
+
+priv const SEQUENCE_SPEC_SCHEMA_DEF: str = r##""SequenceSpec": {"type": "object", "properties": {
+      "at": {"type": "string"},
+      "offset_ms": {"$ref": "#/$defs/i64"},
+      "steps": {"type": "array", "items": {"$ref": "#/$defs/CodeDiffStep"}},
+      "morph_from": {"type": "array", "items": {"$ref": "#/$defs/CubicKnot"}},
+      "morph_to": {"type": "array", "items": {"$ref": "#/$defs/CubicKnot"}},
+      "chart": {"$ref": "#/$defs/ChartLayerSpec"},
+      "x_signal": {"type": "string"},
+      "y_signal": {"type": "string"},
+      "width_px": {"type": "number"},
+      "height_px": {"type": "number"},
+      "rms_gain": {"type": "number"},
+      "id": {"type": "string"},
+      "from_frame": {"$ref": "#/$defs/u64"},
+      "duration_in_frames": {"$ref": "#/$defs/u64"},
+      "kind": {"type": "string"},
+      "title": {"type": "string"},
+      "subtitle": {"type": "string"},
+      "badge": {"type": "string"},
+      "font_role": {"type": "string"},
+      "x_pct": {"type": "number"},
+      "y_pct": {"type": "number"},
+      "font_size_px": {"type": "number"},
+      "accent_hex": {"type": "string"},
+      "fg_hex": {"type": "string"},
+      "stroke_hex": {"type": "string"},
+      "stroke_width_px": {"type": "number"},
+      "spring_enter": {"type": "boolean"},
+      "enter_frames": {"$ref": "#/$defs/u64"},
+      "exit_frames": {"$ref": "#/$defs/u64"},
+      "theme_preset": {"type": "string"},
+      "theme_mode": {"type": "string"},
+      "plate_template": {"type": "string"},
+      "plate_items": {"type": "array", "items": {"type": "string"}}
+    }}"##
+
+priv const TIME_EVENT_SCHEMA_DEF: str = r##""TimeEvent": {"type": "object", "required": ["name", "ms"], "properties": {
+      "name": {"type": "string"},
+      "ms": {"$ref": "#/$defs/u64"}
+    }}"##
+
+priv const CODE_DIFF_STEP_SCHEMA_DEF: str = r##""CodeDiffStep": {"type": "object", "properties": {
+      "frame": {"$ref": "#/$defs/u64"},
+      "at": {"type": "string"},
+      "offset_ms": {"$ref": "#/$defs/i64"},
+      "lines": {"type": "array", "items": {"type": "string"}},
+      "highlight": {"$ref": "#/$defs/u64"},
+      "scroll": {"$ref": "#/$defs/u64"}
+    }}"##
+
+priv const CUBIC_KNOT_SCHEMA_DEF: str = r##""CubicKnot": {"type": "object", "required": ["p"], "properties": {
+      "p": {"$ref": "#/$defs/PathPoint"},
+      "a": {"anyOf": [{"$ref": "#/$defs/PathPoint"}, {"type": "null"}]},
+      "b": {"anyOf": [{"$ref": "#/$defs/PathPoint"}, {"type": "null"}]}
+    }}"##
+
+priv const PATH_POINT_SCHEMA_DEF: str = r##""PathPoint": {"type": "object", "required": ["x", "y"], "properties": {
+      "x": {"type": "number"},
+      "y": {"type": "number"}
+    }}"##
+
+priv const CHART_LAYER_SCHEMA_DEF: str = r##""ChartLayerSpec": {"type": "object", "properties": {
+      "style": {"type": "string"},
+      "points": {"type": "array", "items": {"$ref": "#/$defs/ChartPoint"}}
+    }}"##
+
+priv const CHART_POINT_SCHEMA_DEF: str = r##""ChartPoint": {"type": "object", "required": ["label", "value"], "properties": {
+      "label": {"type": "string"},
+      "value": {"type": "number"}
+    }}"##
+
+/// JSON Schema for a `CompositionSpec` (`motion compose|render --spec`).
+pub fn composition_json_schema() -> str {
+    let defs = [
+        COMPOSITION_SPEC_SCHEMA_DEF, SEQUENCE_SPEC_SCHEMA_DEF, TIME_EVENT_SCHEMA_DEF, CODE_DIFF_STEP_SCHEMA_DEF,
+        CUBIC_KNOT_SCHEMA_DEF, PATH_POINT_SCHEMA_DEF, CHART_LAYER_SCHEMA_DEF, CHART_POINT_SCHEMA_DEF,
+    ]
+    hollyblood.core.spec_schema_doc("composition", "motion composition (motion compose|render --spec)", "CompositionSpec", defs)
+}
+
+/// Decodes, compiles (events, morphs, signals) and validates a composition as `motion compose --spec`
+/// does before its first frame, without rendering.
+pub fn check_composition_spec(raw: str) -> Result<bool, str> {
+    let spec = hollyblood.core.decode_spec<CompositionSpec>(raw)?
+    let compiled = compile_composition(move spec)?
+    validate_composition(compiled)
+}

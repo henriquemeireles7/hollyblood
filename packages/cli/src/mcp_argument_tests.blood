@@ -1,0 +1,62 @@
+namespace hollyblood.cli
+
+priv fn argument_call(server: bloodkit.mcp.McpServer, tool: str, args: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":${args}}}"
+    handle_hollyblood_mcp_line(server, line) ?? ""
+}
+
+test "MCP rejects unknown fields before missing arguments and uses JSON names" {
+    provide { std.sys.Host } {
+        let server = build_hollyblood_mcp_server()
+        let typo = argument_call(server, "hollyblood_validate_spec", r#"{"kind":"timeline","spec_path":"a.json"}"#)
+        assert typo.contains("-32602") && typo.contains("\"id\":21")
+        assert typo.contains("unknown_argument") && typo.contains("spec_path")
+        assert typo.contains("\"did_you_mean\":\"spec\"") && !typo.contains("--spec")
+        let missing = argument_call(server, "hollyblood_validate_spec", r#"{"kind":"series"}"#)
+        assert missing.contains("missing_argument") && missing.contains("spec")
+        assert !missing.contains("did_you_mean") && !missing.contains("--spec")
+        let dashed = argument_call(server, "hollyblood_render_motion", r#"{"shard-dir":"foo"}"#)
+        assert dashed.contains("\"did_you_mean\":\"shard_dir\"")
+    }
+}
+
+test "MCP checks every declared tool before dispatch" {
+    provide { std.sys.Host } {
+        let server = build_hollyblood_mcp_server()
+        for tool in server.tools {
+            assert tool.input_schema_json.contains("\"additionalProperties\":false")
+            let reply = argument_call(server, tool.name, r#"{"allow_live_spend":true}"#)
+            assert reply.contains("unknown_argument") && reply.contains("allow_live_spend")
+            assert !reply.contains("did_you_mean")
+        }
+        let good = argument_call(server, "hollyblood_gen_estimate", r#"{"modality":"video","prompt":"Hi","provider":"google","model":"veo-3","duration_sec":4}"#)
+        assert good.contains("\"isError\":false") && good.contains("estimated_cents")
+    }
+}
+
+test "MCP rejects duplicate, null, ambiguous, flag-like and invalid typed inputs" {
+    provide { std.sys.Host } {
+        let server = build_hollyblood_mcp_server()
+        let tool = "hollyblood_validate_spec"
+        assert argument_call(server, tool, r#"{"kind":"series","spec":"a","sp\u0065c":"b"}"#).contains("duplicate_argument")
+        assert argument_call(server, tool, r#"{"kind":"series","spec":null}"#).contains("invalid_argument")
+        assert argument_call(server, tool, r#"{"kind":"series","spec":" "}"#).contains("missing_argument")
+        assert argument_call(server, tool, r#"{"kind":"bogus","spec":"a"}"#).contains("invalid_argument")
+        assert argument_call(server, "hollyblood_probe", r#"{"path":"--help"}"#).contains("invalid_argument")
+        assert argument_call(server, "hollyblood_qa", r#"{"path":"clip.mp4","samples":2}"#).contains("invalid_argument")
+        assert argument_call(server, "hollyblood_render_plate", r#"{"width":"128","out":"x"}"#).contains("invalid_argument")
+    }
+}
+
+test "MCP reports missing estimate prompts before CLI parsing and keeps invalid call IDs" {
+    provide { std.sys.Host } {
+        let server = build_hollyblood_mcp_server()
+        let no_prompt = argument_call(server, "hollyblood_gen_estimate", r#"{"modality":"video"}"#)
+        assert no_prompt.contains("missing_argument") && no_prompt.contains("prompt")
+        assert !no_prompt.contains("did_you_mean") && !no_prompt.contains("--prompt")
+        let incompatible = argument_call(server, "hollyblood_render_motion", "[]")
+        assert incompatible.contains("\"id\":21") && incompatible.contains("-32602")
+        let line = r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"hollyblood_probe","arguments":[]}}"#
+        assert handle_hollyblood_mcp_line(server, line) is .None
+    }
+}

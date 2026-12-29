@@ -1,0 +1,226 @@
+/// Phase 8 velocity speed ramps: piecewise smooth `SpeedRampSpec` curves (e.g. `1x -> 3x -> 0.5x`)
+/// compiled into one shared source->output time map. Video follows it through a single
+/// `setpts` clip-sum expression + `fps`; audio follows the exact same segments through
+/// pitch-preserving chained `atempo`, so both streams stay frame-locked.
+namespace hollyblood.edit
+
+pub const MIN_RAMP_SPEED: f64 = 0.25
+pub const MAX_RAMP_SPEED: f64 = 4.0
+pub const MAX_RAMP_POINTS: u64 = 64u64
+pub const MAX_RAMP_SEGMENTS: u64 = 240u64
+
+@derive(std.Json, Eq, Show)
+pub struct SpeedRampPoint {
+    pub at_ms: u64
+    pub speed: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SpeedRampSpec {
+    pub points: Vec<SpeedRampPoint> = []
+    pub step_ms: u64 = 250u64
+    pub curve: str = "smooth"
+}
+
+/// One constant-speed piece of the compiled ramp (`src_end_ms == 0` means open-ended tail).
+@derive(std.Json, Eq, Show)
+pub struct RampSegment {
+    pub src_start_ms: u64
+    pub src_end_ms: u64
+    pub speed_milli: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SpeedRampResult {
+    pub output_path: str
+    pub segments: u64
+    pub source_ms: u64
+    pub expected_ms: u64
+    pub video_ms: u64
+    pub audio_ms: u64
+    pub av_drift_ms: u64
+    pub fps: u32
+    pub elapsed_ms: u64
+}
+
+/// Validates ramp points (1..=64, strictly ascending `at_ms`, speeds in 0.25..=4.0) and step size.
+pub fn validate_speed_ramp(spec: SpeedRampSpec) -> Result<bool, str> {
+    let n = spec.points.len()
+    if n == 0u64 || n > MAX_RAMP_POINTS { return .Err("speed ramp needs 1..=${MAX_RAMP_POINTS} points") }
+    if spec.step_ms < 40u64 || spec.step_ms > 10_000u64 { return .Err("step_ms must be in 40..=10000") }
+    if spec.curve != "smooth" && spec.curve != "linear" { return .Err("curve must be smooth|linear") }
+    let i: u64 = 0u64
+    while i < n {
+        let p = spec.points[i]
+        if !(p.speed >= MIN_RAMP_SPEED && p.speed <= MAX_RAMP_SPEED) { return .Err("ramp speed ${p.speed} outside 0.25..=4.0") }
+        if i > 0u64 && p.at_ms <= spec.points[i - 1u64].at_ms { return .Err("ramp points must have strictly ascending at_ms") }
+        i += 1u64
+    }
+    .Ok(true)
+}
+
+priv fn to_milli(speed: f64) -> u64 {
+    std.f64.round(std.num.clamp<f64>(speed, MIN_RAMP_SPEED, MAX_RAMP_SPEED) * 1000.0).to_u64()
+}
+
+priv fn ease(curve: str, u: f64) -> f64 {
+    if curve == "linear" { return u }
+    u * u * (3.0 - 2.0 * u)
+}
+
+priv fn push_segment(mut out: Vec<RampSegment>, a: u64, b: u64, milli: u64) {
+    if out.len() > 0u64 {
+        let li = out.len() - 1u64
+        if out[li].speed_milli == milli && out[li].src_end_ms == a {
+            out[li].src_end_ms = b
+            return
+        }
+    }
+    out.push(RampSegment { src_start_ms: a, src_end_ms: b, speed_milli: milli })
+}
+
+/// Compiles ramp points into constant-speed segments: a lead-in at the first speed, eased
+/// sub-steps between points (speed sampled at each sub-step midpoint), and an open tail.
+pub fn compile_speed_ramp(spec: SpeedRampSpec) -> Result<Vec<RampSegment>, str> {
+    let _ = validate_speed_ramp(spec)?
+    let pts = spec.points
+    let out: Vec<RampSegment> = []
+    if pts[0u64].at_ms > 0u64 { push_segment(mut out, 0u64, pts[0u64].at_ms, to_milli(pts[0u64].speed)) }
+    let i: u64 = 0u64
+    while i + 1u64 < pts.len() {
+        let a = pts[i]
+        let b = pts[i + 1u64]
+        let span = b.at_ms - a.at_ms
+        let steps = std.num.max<u64>((span + spec.step_ms - 1u64) / spec.step_ms, 1u64)
+        let k: u64 = 0u64
+        while k < steps {
+            let s0 = a.at_ms + (span * k) / steps
+            let s1 = a.at_ms + (span * (k + 1u64)) / steps
+            let u = ((k.to_f64() + 0.5) / steps.to_f64())
+            let sp = a.speed + (b.speed - a.speed) * ease(spec.curve, u)
+            push_segment(mut out, s0, s1, to_milli(sp))
+            k += 1u64
+        }
+        i += 1u64
+    }
+    out.push(RampSegment { src_start_ms: pts[pts.len() - 1u64].at_ms, src_end_ms: 0u64, speed_milli: to_milli(pts[pts.len() - 1u64].speed) })
+    if out.len() > MAX_RAMP_SEGMENTS { return .Err("ramp compiles to ${out.len()} segments (max ${MAX_RAMP_SEGMENTS}); raise step_ms") }
+    .Ok(out)
+}
+
+/// Output duration (ms) of `source_ms` of media played through the compiled ramp.
+pub fn ramp_output_duration_ms(segs: [RampSegment], source_ms: u64) -> u64 {
+    let total_us: u64 = 0u64
+    for s in segs {
+        if s.src_start_ms >= source_ms { continue }
+        let end = if s.src_end_ms == 0u64 || s.src_end_ms > source_ms { source_ms } else { s.src_end_ms }
+        total_us += ((end - s.src_start_ms) * 1_000_000u64) / s.speed_milli
+    }
+    (total_us + 500u64) / 1000u64
+}
+
+priv fn fmt_milli(v: u64) -> str {
+    let frac = v % 1000u64
+    let pad = if frac < 10u64 { "00" } else if frac < 100u64 { "0" } else { "" }
+    "${v / 1000u64}.${pad}${frac}"
+}
+
+/// Video `setpts` expression (seconds -> TB) implementing the ramp's time map as a clip-sum.
+pub fn build_ramp_setpts_expr(segs: [RampSegment]) -> str {
+    let out = std.bytes.Bytes.with_capacity(segs.len * 48u64 + 32u64)
+    out.push_str("setpts='(")
+    let i: u64 = 0u64
+    while i < segs.len {
+        let s = segs[i]
+        if i > 0u64 { out.push_byte(43u8) }
+        let a = fmt_milli(s.src_start_ms)
+        let sp = fmt_milli(s.speed_milli)
+        if s.src_end_ms == 0u64 {
+            out.push_str("max(T-${a},0)/${sp}")
+        } else {
+            out.push_str("clip(T-${a},0,${fmt_milli(s.src_end_ms - s.src_start_ms)})/${sp}")
+        }
+        i += 1u64
+    }
+    out.push_str(")/TB'")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Shared pitch-preserving `build_atempo_chain` (0.5..=2.0 stages), `anull` at unit speed.
+priv fn ramp_atempo(speed_milli: u64) -> str {
+    let chain = build_atempo_chain(speed_milli.to_f64() / 1000.0)
+    if chain.is_empty() { "anull" } else { chain }
+}
+
+/// Full `-filter_complex` graph for a ramp: `[vout]` from `setpts`+`fps`, `[aout]` from the same
+/// segments via `atrim`+`atempo` and `concat` (audio omitted when `has_audio == false`).
+pub fn build_speed_ramp_filtergraph(segs: [RampSegment], fps: u32, has_audio: bool) -> str {
+    let g = std.bytes.Bytes.with_capacity(segs.len * 96u64 + 256u64)
+    g.push_str("[0:v]${build_ramp_setpts_expr(segs)},fps=${fps}[vout]")
+    if !has_audio { return std.text.from_utf8_lossy(g.view_of()) }
+    g.push_str(";[0:a]asplit=${segs.len}")
+    let i: u64 = 0u64
+    while i < segs.len { g.push_str("[ra${i}]"); i += 1u64 }
+    i = 0u64
+    while i < segs.len {
+        let s = segs[i]
+        let trim = if s.src_end_ms == 0u64 { "atrim=start=${fmt_milli(s.src_start_ms)}" } else { "atrim=start=${fmt_milli(s.src_start_ms)}:end=${fmt_milli(s.src_end_ms)}" }
+        g.push_str(";[ra${i}]${trim},asetpts=PTS-STARTPTS,${ramp_atempo(s.speed_milli)}[rb${i}]")
+        i += 1u64
+    }
+    g.push_byte(59u8)
+    i = 0u64
+    while i < segs.len { g.push_str("[rb${i}]"); i += 1u64 }
+    g.push_str("concat=n=${segs.len}:v=0:a=1[aout]")
+    std.text.from_utf8_lossy(g.view_of())
+}
+
+priv fn probe_stream_ms(path: str, stream: str) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let res = run_ffprobe_args(["-v", "error", "-select_streams", stream.clone(), "-show_entries", "stream=duration", "-of", "default=noprint_wrappers=1:nokey=1", path.clone()], DEFAULT_FFPROBE_TIMEOUT_MS)
+    if !res.ok { return 0u64 }
+    let v: Option<f64> = try std.num.parse_f64(res.stdout.trim())
+    match v {
+        .Some(s) => if s >= 0.0 && s < 864000.0 { std.f64.round(s * 1000.0).to_u64() } else { 0u64 }
+        .None => 0u64
+    }
+}
+
+/// Probes per-stream durations (`v:0`, `a:0`) in ms; 0 when a stream is absent.
+pub fn probe_av_stream_ms(path: str) -> (u64, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    (probe_stream_ms(path, "v:0"), probe_stream_ms(path, "a:0"))
+}
+
+/// Applies a speed ramp to `input` in one FFmpeg pass and verifies A/V stream durations.
+pub fn apply_speed_ramp(
+    input: str,
+    spec: SpeedRampSpec,
+    output: str,
+    crf: u32,
+) -> Result<SpeedRampResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    if !is_safe_media_path(input) || !is_safe_media_path(output) || input == output { return .Err("input/output must be distinct safe paths") }
+    if crf > 51u32 { return .Err("crf must be <= 51") }
+    let segs = compile_speed_ramp(spec)?
+    let info = probe_media_info(input)?
+    if !info.has_video { return .Err("speed ramp input has no video stream") }
+    let fps = if info.fps >= 1.0 && info.fps <= 240.0 { std.f64.round(info.fps).to_u32() } else { 30u32 }
+    let fc = build_speed_ramp_filtergraph(segs.view_of(), fps, info.has_audio)
+    let post: Vec<str> = ["-map", "[vout]"]
+    if info.has_audio { post.push("-map"); post.push("[aout]"); post.push("-c:a"); post.push("aac"); post.push("-b:a"); post.push("192k") }
+    for a in ["-c:v", "libx264", "-preset", "fast", "-crf", "${crf}", "-pix_fmt", "yuv420p", "-movflags", "+faststart", output.clone()] { post.push(a.clone()) }
+    let res = run_ffmpeg_with_script(["-y", "-loglevel", "error", "-i", input.clone()], "-/filter_complex", fc, post.view_of(), DEFAULT_FFMPEG_TIMEOUT_MS)
+    if !res.ok { return .Err("ffmpeg speed ramp failed: ${res.stderr.trim()} ${res.blocked_reason}") }
+    let (v_ms, a_ms) = probe_av_stream_ms(output)
+    let drift = if !info.has_audio { 0u64 } else if v_ms > a_ms { v_ms - a_ms } else { a_ms - v_ms }
+    .Ok(SpeedRampResult {
+        output_path: output.clone(),
+        segments: segs.len(),
+        source_ms: info.duration_ms,
+        expected_ms: ramp_output_duration_ms(segs.view_of(), info.duration_ms),
+        video_ms: v_ms,
+        audio_ms: a_ms,
+        av_drift_ms: drift,
+        fps: fps,
+        elapsed_ms: (std.sys.Clock.now() - t0) / 1_000_000u64,
+    })
+}

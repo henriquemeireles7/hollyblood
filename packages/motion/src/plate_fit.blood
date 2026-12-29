@@ -1,0 +1,190 @@
+/// Auto-fit plate titles: measures the title with the exact display face (sfnt advances), then
+/// wraps / shrinks / ellipsizes it into the template's title box and emits multi-line `<tspan>`s.
+/// Base plate chrome comes from `push_plate_svg_elements`, so themes and templates stay shared.
+namespace hollyblood.motion
+
+pub const MAX_FIT_TITLE_BYTES: u64 = 1024u64
+/// Kerning and stroke slack: lay out against 98% of the box so rasterized ink stays inside.
+priv const FIT_WIDTH_SLACK: f32 = 0.98f32
+
+@derive(Eq, Show)
+pub struct PlateTitleBox {
+    pub x: f32 = 0.0f32
+    pub top: f32 = 0.0f32
+    pub max_width_px: f32 = 0.0f32
+    pub max_height_px: f32 = 0.0f32
+    pub font_size_px: f32 = 84.0f32
+    pub card_right_px: f32 = 0.0f32
+}
+
+pub struct FittedTitleFont {
+    pub family: str
+    pub path: str
+    pub measurer: TextMeasurer
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FittedPlateResult {
+    pub ok: bool = true
+    pub output_path: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub template: str = ""
+    pub font_family: str = ""
+    pub font_path: str = ""
+    pub font_size_px: f64 = 0.0
+    pub line_count: u64 = 0u64
+    pub lines: Vec<str> = []
+    pub measured_width_px: f64 = 0.0
+    pub max_width_px: f64 = 0.0
+    pub truncated: bool = false
+    pub backend_used: str = ""
+    pub bytes_written: u64 = 0u64
+    pub elapsed_ms: u64 = 0u64
+}
+
+/// Title box (top-left, max size) and base font size for each template, scaled from 1280x720.
+pub fn plate_title_box(spec: PlateSpec) -> Result<PlateTitleBox, str> {
+    let tmpl = parse_plate_template(spec.template)?
+    let w = spec.width.to_f32()
+    let h = spec.height.to_f32()
+    let sx = w / 1280.0f32
+    let sy = h / 720.0f32
+    let (x, top, bottom, right, size) = match tmpl {
+        .TitleCard => {
+            let cx = 88.0f32 * sx
+            let cy = 176.0f32 * sy
+            let cw = 1104.0f32 * sx
+            (cx + 46.0f32 * sx, cy + 92.0f32 * sy, cy + 258.0f32 * sy - 44.0f32 * sx, cx + cw - 46.0f32 * sx, 84.0f32 * sx)
+        }
+        .LowerThirdCard => {
+            let cx = 64.0f32 * sx
+            let ch = 156.0f32 * sy
+            let cy = h - ch - 54.0f32 * sy
+            let cw = 740.0f32 * sx
+            (cx + 30.0f32 * sx, cy + 56.0f32 * sy, cy + 132.0f32 * sy - 28.0f32 * sx, cx + cw - 30.0f32 * sx, 44.0f32 * sx)
+        }
+        .MetricCallout => {
+            let cx = 140.0f32 * sx
+            let cy = 150.0f32 * sy
+            let cw = 1000.0f32 * sx
+            (cx + 48.0f32 * sx, cy + 236.0f32 * sy, cy + 344.0f32 * sy - 34.0f32 * sx, cx + cw - 48.0f32 * sx, 44.0f32 * sx)
+        }
+        .CodeCard => {
+            let cx = 104.0f32 * sx
+            let cy = 136.0f32 * sy
+            let cw = 1072.0f32 * sx
+            (cx + 42.0f32 * sx, cy + 64.0f32 * sy, cy + 180.0f32 * sy, cx + cw - 42.0f32 * sx, 54.0f32 * sx)
+        }
+        .SplitHero => {
+            let pad = 64.0f32 * sx
+            let left_w = 660.0f32 * sx
+            (pad + 42.0f32 * sx, pad + 96.0f32 * sy, pad + 292.0f32 * sy - 38.0f32 * sx, pad + left_w - 42.0f32 * sx, 72.0f32 * sx)
+        }
+    }
+    let max_w = right - x
+    let max_h = bottom - top
+    if max_w < 8.0f32 || max_h < 8.0f32 { return .Err("plate title box collapsed at ${spec.width}x${spec.height}") }
+    .Ok(PlateTitleBox { x, top, max_width_px: max_w, max_height_px: max_h, font_size_px: size, card_right_px: right })
+}
+
+/// Loads the display face used for plate titles (Nimbus Sans Narrow Bold, then Liberation/DejaVu
+/// Sans Bold); falls back to the deterministic heuristic measurer when no font file is present.
+pub fn resolve_plate_title_font() -> FittedTitleFont needs { std.sys.Fs, std.sys.Env } {
+    let inv = discover_system_fonts()
+    let prefs: [str; 3] = ["Nimbus Sans Narrow", "Liberation Sans", "DejaVu Sans"]
+    for fam in prefs {
+        for f in inv.fonts {
+            if f.family == fam && f.weight == 700u32 {
+                if load_ttf_metrics(f.path) is .Ok(m) {
+                    let name = if m.family.is_empty() { fam.clone() } else { m.family.clone() }
+                    return FittedTitleFont { family: name, path: f.path.clone(), measurer: TextMeasurer.Ttf { m: move m } }
+                }
+            }
+        }
+    }
+    FittedTitleFont { family: "sans-serif", path: "", measurer: TextMeasurer.Heuristic { role: .CondensedDisplay } }
+}
+
+priv fn plate_without_title(spec: PlateSpec) -> PlateSpec {
+    PlateSpec {
+        template: spec.template.clone(), title: "", subtitle: spec.subtitle.clone(), badge: spec.badge.clone(),
+        kicker: spec.kicker.clone(), metric_value: spec.metric_value.clone(), metric_label: spec.metric_label.clone(),
+        theme_preset: spec.theme_preset.clone(), theme_mode: spec.theme_mode.clone(), width: spec.width,
+        height: spec.height, transparent_bg: spec.transparent_bg, capture_backend: spec.capture_backend.clone(),
+    }
+}
+
+/// Measures and lays out the plate title inside its template box.
+pub fn layout_plate_title(spec: PlateSpec, font: FittedTitleFont, mode: TextFitMode) -> Result<(MeasuredLines, PlateTitleBox), str> {
+    if spec.title.len() > MAX_FIT_TITLE_BYTES { return .Err("fitted plate title exceeds ${MAX_FIT_TITLE_BYTES} bytes") }
+    if has_xml_ctrl_byte(spec.title) { return .Err("plate title contains control bytes") }
+    let bx = plate_title_box(spec)?
+    let layout = TextBoxLayout {
+        max_width_px: bx.max_width_px * FIT_WIDTH_SLACK,
+        max_height_px: bx.max_height_px,
+        max_lines: 0u32,
+        fit_mode: mode,
+        font_size_px: bx.font_size_px,
+        min_font_size_px: std.num.max<f32>(bx.font_size_px * 0.3f32, 12.0f32),
+        line_height_mult: 1.06f32,
+    }
+    let lines = layout_text_box(spec.title, font.measurer, layout)?
+    .Ok((lines, bx))
+}
+
+/// Builds the plate SVG with an auto-fitted multi-line title; returns the SVG and its layout.
+pub fn build_fitted_plate_svg(spec: PlateSpec, font: FittedTitleFont, mode: TextFitMode) -> Result<(str, MeasuredLines, PlateTitleBox), str> {
+    let base_spec = plate_without_title(spec)
+    let _ = validate_plate_spec(base_spec)?
+    let (lines, bx) = layout_plate_title(spec, font, mode)?
+    let (_, pal, _) = resolve_plate_theme(spec.theme_preset, spec.theme_mode)?
+    let out = plate_svg_header(spec, pal)
+    push_plate_svg_elements(mut out, base_spec, 0u64)
+    let n = lines.lines.len()
+    if n > 0u64 {
+        let block_h = lines.measured_height
+        let top = bx.top + std.num.max<f32>((bx.max_height_px - block_h) * 0.5f32, 0.0f32)
+        let fam = font.family
+        out.push_str("<text font-family=\"'${fam}', Liberation Sans, sans-serif\" font-weight=\"700\" font-size=\"${lines.font_size_px}\" fill=\"${pal.text}\" stroke=\"${pal.bg}\" stroke-width=\"2\" paint-order=\"stroke fill\" data-fit-lines=\"${n}\">")
+        let i: u64 = 0u64
+        while i < n {
+            let baseline = top + lines.ascent_px + i.to_f32() * lines.line_height_px
+            out.push_str("<tspan x=\"${bx.x}\" y=\"${baseline}\">")
+            push_safe_xml_text(mut out, lines.lines[i])
+            out.push_str("</tspan>")
+            i += 1u64
+        }
+        out.push_str("</text>\n")
+    }
+    out.push_str("</svg>\n")
+    let svg = try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+    if svg.is_empty() { return .Err("fitted plate SVG is not valid UTF-8") }
+    .Ok((svg, lines, bx))
+}
+
+/// Renders an auto-fitted plate PNG via librsvg.
+pub fn render_fitted_plate_png(
+    spec: PlateSpec,
+    mode: TextFitMode,
+    out_png_path: str,
+) -> Result<FittedPlateResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let safe_path = validate_safe_output_path(out_png_path)?
+    let _ = ensure_parent_dir(safe_path)?
+    let font = resolve_plate_title_font()
+    let (svg, lines, bx) = build_fitted_plate_svg(spec, font, mode)?
+    let _ = rasterize_svg_to_png_via_librsvg(svg, spec.width, spec.height, safe_path)?
+    let backend = "librsvg"
+    let sz = try { std.sys.Fs.stat(safe_path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    if sz == 0u64 { return .Err("fitted plate PNG is empty: ${safe_path}") }
+    let lines_out: Vec<str> = []
+    for l in lines.lines { lines_out.push(l.clone()) }
+    .Ok(FittedPlateResult {
+        ok: true, output_path: safe_path, width: spec.width, height: spec.height, template: spec.template.clone(),
+        font_family: font.family.clone(), font_path: font.path.clone(), font_size_px: lines.font_size_px.to_f64(),
+        line_count: lines.lines.len(), lines: move lines_out, measured_width_px: lines.measured_width.to_f64(),
+        max_width_px: bx.max_width_px.to_f64(), truncated: lines.truncated, backend_used: backend,
+        bytes_written: sz, elapsed_ms: (std.sys.Clock.now() - t0) / 1_000_000u64,
+    })
+}

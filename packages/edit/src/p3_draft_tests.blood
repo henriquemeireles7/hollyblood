@@ -1,0 +1,97 @@
+namespace hollyblood.edit
+
+priv fn p3_overlay_spec(base: str, badge: str, out_mp4: str) -> TimelineV2Spec {
+    TimelineV2Spec {
+        id: "p3-draft",
+        width: 640u32,
+        height: 360u32,
+        fps: 15u32,
+        tracks: [
+            VideoTrack { id: "base", clips: [TrackClip { id: "a", source_path: base.clone(), duration_ms: 1200u64 }] },
+            VideoTrack {
+                id: "badge",
+                z_index: 1i32,
+                clips: [
+                    TrackClip {
+                        id: "b", source_path: badge.clone(), kind: "image", timeline_start_ms: 200u64,
+                        duration_ms: 800u64, x: 41i32, y: 20i32, width: 128u32, height: 64u32,
+                        fit_mode: "fill", mute: true,
+                    },
+                ],
+            },
+        ],
+        captions: CaptionTrackSpec {
+            enabled: true,
+            words: [WordToken { text: "Draft", start_ms: 0u64, end_ms: 600u64, confidence: 0.99, is_filler: false }],
+        },
+        export: ExportSpec { output_path: out_mp4.clone(), aspect_ratio: "16:9", fps: 15u32, normalize_loudness: false },
+    }
+}
+
+test "p3 draft: timeline v2 twin halves geometry, keeps timing, swaps encoder and output path" {
+    let spec = p3_overlay_spec("/tmp/base.mp4", "/tmp/badge.png", "/tmp/out/cut.mp4")
+    let d = draft_timeline_v2_spec(spec)
+    assert d.width == 320u32 && d.height == 180u32
+    assert d.fps == spec.fps
+    let ov = d.tracks[1u64].clips[0u64]
+    assert ov.x == 20i32 && ov.y == 10i32 && ov.width == 64u32 && ov.height == 32u32
+    assert ov.timeline_start_ms == 200u64 && ov.duration_ms == 800u64
+    assert d.tracks[0u64].clips[0u64].duration_ms == 1200u64
+    assert d.export.preset == "ultrafast"
+    assert d.export.crf == 32u32
+    assert d.export.output_path == "/tmp/out/cut.draft.mp4"
+    assert validate_timeline_v2(d).is_ok()
+    let draft_flags = hollyblood.core.scale_flags_for(hollyblood.core.RenderQuality.Draft)
+    let .Ok((_p, fc_d, _v, _a)) = build_timeline_v2_filtergraph(d, [], "", "", false, draft_flags) else { assert false; return }
+    assert fc_d.contains("scale=320:180:") && fc_d.contains("flags=bilinear") && !fc_d.contains("lanczos")
+    let final_flags = hollyblood.core.scale_flags_for(hollyblood.core.RenderQuality.Final)
+    let .Ok((_pf, fc_f, _vf, _af)) = build_timeline_v2_filtergraph(spec, [], "", "", false, final_flags) else { assert false; return }
+    assert fc_f.contains("scale=640:360:") && fc_f.contains("flags=lanczos") && !fc_f.contains("bilinear")
+
+    // Odd halves round down to even; a caller CRF above the draft floor is kept.
+    spec.width = 1090u32
+    spec.export.crf = 40u32
+    let d2 = draft_timeline_v2_spec(spec)
+    assert d2.width == 544u32
+    assert d2.export.crf == 40u32
+}
+
+test "p3 draft e2e: export-v2 draft is half-size with the same duration and never touches the final" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p3-draft-")?
+        defer { let _ = try td.close() }
+        let base = std.path.join(td.path(), "base.mp4")
+        let badge = std.path.join(td.path(), "badge.png")
+        let out_mp4 = std.path.join(td.path(), "cut.mp4")
+        assert run_ffmpeg_args([
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=15:duration=1.2",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.2",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", base.clone(),
+        ], 30_000u64).ok
+        assert run_ffmpeg_args([
+            "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=yellow:size=128x64:d=0.1",
+            "-frames:v", "1", badge.clone(),
+        ], 30_000u64).ok
+        let spec = p3_overlay_spec(base, badge, out_mp4)
+
+        let .Ok(fin) = render_timeline_v2_quality(spec, hollyblood.core.RenderQuality.Final) else { assert false; return }
+        assert !fin.draft
+        assert fin.output_path == out_mp4
+        assert fin.width == 640u32 && fin.height == 360u32
+        let final_bytes = std.sys.Fs.read(out_mp4)?
+
+        let .Ok(dr) = render_timeline_v2_quality(spec, hollyblood.core.RenderQuality.Draft) else { assert false; return }
+        assert dr.draft
+        assert dr.output_path == std.path.join(td.path(), "cut.draft.mp4")
+        assert dr.width == 320u32 && dr.height == 180u32
+        assert dr.duration_ms == fin.duration_ms
+        assert dr.captions_burned
+
+        let .Ok(fin_probe) = probe_media_info(out_mp4) else { assert false; return }
+        let .Ok(dr_probe) = probe_media_info(dr.output_path) else { assert false; return }
+        assert dr_probe.width == 320u32 && dr_probe.height == 180u32
+        assert dr_probe.duration_ms == fin_probe.duration_ms
+        assert std.sys.Fs.read(out_mp4)? == final_bytes
+    }
+}

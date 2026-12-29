@@ -1,0 +1,388 @@
+/// Transcript-diff editing: explainable filler/retake detection, `TranscriptPatch` -> `KeepRange`
+/// EDL with breath-preserving pads, and a single-pass FFmpeg graph whose audio joins use short
+/// `acrossfade` handles (taken from the cut material) so cuts never click and A/V stays in sync.
+namespace hollyblood.edit
+
+pub const DEFAULT_CROSSFADE_MS: u64 = 20u64
+pub const MAX_CROSSFADE_MS: u64 = 200u64
+pub const DEFAULT_BREATH_PAD_MS: u64 = 60u64
+pub const MAX_BREATH_PAD_MS: u64 = 500u64
+pub const MAX_RETAKE_SPAN_WORDS: u64 = 4u64
+pub const MAX_TRANSCRIPT_CUT_RANGES: u64 = 512u64
+
+@derive(std.Json, Eq, Show)
+pub struct TranscriptPatch {
+    pub delete_word_ids: Vec<u64> = []
+    pub remove_fillers: bool = false
+    pub remove_retakes: bool = false
+    pub crossfade_ms: u64 = 20u64
+    pub breath_pad_ms: u64 = 60u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DisfluencyHit {
+    pub word_id: u64
+    pub kind: str
+    pub reason: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TranscriptCutResult {
+    pub ok: bool = true
+    pub output_path: str = ""
+    pub ranges: Vec<KeepRange> = []
+    pub words: Vec<WordToken> = []
+    pub deleted_word_count: u64 = 0u64
+    pub kept_ms: u64 = 0u64
+    pub crossfade_ms: u64 = 0u64
+    pub file_bytes: u64 = 0u64
+}
+
+priv fn norm_word(text: str) -> str {
+    let bs: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        let l = hollyblood.core.lower_ascii(b)
+        if (l >= 'a' && l <= 'z') || (l >= '0' && l <= '9') || l == '\'' || l >= 128u8 { out.push_byte(l) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn ends_with_comma(text: str) -> bool {
+    let t = text.trim()
+    t.ends_with(",") || t.ends_with("...") || t.ends_with("-")
+}
+
+priv fn pause_after(words: [WordToken], idx: u64, min_gap: u64) -> bool {
+    if idx + 1u64 >= words.len { return true }
+    words[idx + 1u64].start_ms >= words[idx].end_ms + min_gap
+}
+
+priv fn pause_before(words: [WordToken], idx: u64, min_gap: u64) -> bool {
+    if idx == 0u64 { return true }
+    let prev = words[idx - 1u64]
+    ends_with_comma(prev.text) || prev.text.trim().ends_with(".") || words[idx].start_ms >= prev.end_ms + min_gap
+}
+
+priv fn is_two_word_filler(a: str, b: str) -> bool {
+    (a == "you" && b == "know") || (a == "i" && b == "mean") || (a == "sort" && b == "of") || (a == "kind" && b == "of")
+}
+
+priv fn push_hit(mut out: Vec<DisfluencyHit>, mut marked: Vec<bool>, id: u64, kind: str, reason: str) {
+    if marked[id] { return }
+    marked[id] = true
+    out.push(DisfluencyHit { word_id: id, kind: kind.clone(), reason: reason.clone() })
+}
+
+priv fn detect_single_fillers(words: [WordToken], mut out: Vec<DisfluencyHit>, mut marked: Vec<bool>) {
+    let i: u64 = 0u64
+    while i < words.len {
+        if words[i].is_filler || detect_filler_word(words[i].text) {
+            push_hit(mut out, mut marked, i, "filler", "filler word '${words[i].text}'")
+        }
+        i += 1u64
+    }
+}
+
+/// Multi-word fillers ("you know", "i mean", "sort of", "kind of") are flagged only when set off by
+/// a comma or a >= 250 ms pause on both sides, so meaningful uses ("I mean it") are kept.
+priv fn detect_phrase_fillers(words: [WordToken], mut out: Vec<DisfluencyHit>, mut marked: Vec<bool>) {
+    let i: u64 = 0u64
+    while i + 1u64 < words.len {
+        let a = norm_word(words[i].text)
+        let b = norm_word(words[i + 1u64].text)
+        let set_off = pause_before(words, i, 250u64) && (ends_with_comma(words[i + 1u64].text) || pause_after(words, i + 1u64, 250u64))
+        if is_two_word_filler(a, b) && set_off {
+            push_hit(mut out, mut marked, i, "filler", "set-off phrase '${a} ${b}'")
+            push_hit(mut out, mut marked, i + 1u64, "filler", "set-off phrase '${a} ${b}'")
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+}
+
+priv fn spans_equal(words: [WordToken], a: u64, b: u64, n: u64) -> bool {
+    let k: u64 = 0u64
+    while k < n {
+        let wa = norm_word(words[a + k].text)
+        if wa.is_empty() || wa != norm_word(words[b + k].text) { return false }
+        k += 1u64
+    }
+    true
+}
+
+/// Retakes: an immediately repeated 1-4 word span ("the the", "I think I think") marks the first
+/// take; a truncated false start ending in `-` ("th-") is also marked. The later take is kept.
+priv fn detect_retakes(words: [WordToken], mut out: Vec<DisfluencyHit>, mut marked: Vec<bool>) {
+    let i: u64 = 0u64
+    while i < words.len {
+        let t = words[i].text.trim()
+        if t.len() >= 2u64 && t.ends_with("-") && !t.ends_with("--") {
+            push_hit(mut out, mut marked, i, "retake", "false start '${t}'")
+            i += 1u64
+            continue
+        }
+        let n = MAX_RETAKE_SPAN_WORDS
+        let matched = false
+        while n >= 1u64 {
+            if i + 2u64 * n <= words.len && spans_equal(words, i, i + n, n) {
+                let k: u64 = 0u64
+                while k < n {
+                    push_hit(mut out, mut marked, i + k, "retake", "repeated ${n}-word span")
+                    k += 1u64
+                }
+                matched = true
+                break
+            }
+            n -= 1u64
+        }
+        i += if matched { n } else { 1u64 }
+    }
+}
+
+/// Explainable filler + retake detection over a transcript; each hit names its rule.
+pub fn detect_disfluencies(words: [WordToken], fillers: bool, retakes: bool) -> Vec<DisfluencyHit> {
+    let out: Vec<DisfluencyHit> = []
+    let marked: Vec<bool> = Vec.with_capacity(words.len)
+    let z: u64 = 0u64
+    while z < words.len {
+        marked.push(false)
+        z += 1u64
+    }
+    if fillers {
+        detect_single_fillers(words, mut out, mut marked)
+        detect_phrase_fillers(words, mut out, mut marked)
+    }
+    if retakes { detect_retakes(words, mut out, mut marked) }
+    out
+}
+
+/// Validates patch knobs and word ids against `word_count`.
+pub fn validate_transcript_patch(patch: TranscriptPatch, word_count: u64) -> Result<bool, str> {
+    if patch.crossfade_ms > MAX_CROSSFADE_MS { return .Err("crossfade_ms must be <= ${MAX_CROSSFADE_MS}") }
+    if patch.breath_pad_ms > MAX_BREATH_PAD_MS { return .Err("breath_pad_ms must be <= ${MAX_BREATH_PAD_MS}") }
+    for id in patch.delete_word_ids {
+        if id >= word_count { return .Err("delete_word_ids contains out-of-range id ${id}") }
+    }
+    .Ok(true)
+}
+
+/// Deletion mask: explicit ids plus optional detected fillers/retakes.
+pub fn resolve_deleted_mask(words: [WordToken], patch: TranscriptPatch) -> Result<Vec<bool>, str> {
+    let _ = validate_transcript_patch(patch, words.len)?
+    let mask: Vec<bool> = Vec.with_capacity(words.len)
+    let z: u64 = 0u64
+    while z < words.len {
+        mask.push(false)
+        z += 1u64
+    }
+    for id in patch.delete_word_ids { mask[id] = true }
+    if patch.remove_fillers || patch.remove_retakes {
+        for hit in detect_disfluencies(words, patch.remove_fillers, patch.remove_retakes) {
+            mask[hit.word_id] = true
+        }
+    }
+    .Ok(mask)
+}
+
+priv fn push_run_range(
+    mut out: Vec<KeepRange>,
+    words: [WordToken],
+    first: u64,
+    last: u64,
+    lo_limit: u64,
+    hi_limit: u64,
+    pad: u64,
+) {
+    let s_raw = words[first].start_ms
+    let e_raw = if words[last].end_ms < s_raw { s_raw } else { words[last].end_ms }
+    let s_pad = if s_raw > pad { s_raw - pad } else { 0u64 }
+    let s = if s_pad < lo_limit { (if lo_limit < s_raw { lo_limit } else { s_raw }) } else { s_pad }
+    let e_pad = e_raw + pad
+    let e = if e_pad > hi_limit { (if hi_limit > e_raw { hi_limit } else { e_raw }) } else { e_pad }
+    if e <= s { return }
+    let n = out.len()
+    if n > 0u64 && s <= out[n - 1u64].end_ms {
+        if e > out[n - 1u64].end_ms { out[n - 1u64] = KeepRange { start_ms: out[n - 1u64].start_ms, end_ms: e } }
+        return
+    }
+    out.push(KeepRange { start_ms: s, end_ms: e })
+}
+
+/// Builds kept ranges from runs of non-deleted words. Each run is padded by `breath_pad_ms`
+/// (keeping natural breaths) but never into a deleted neighbour or beyond `total_ms`.
+pub fn build_transcript_edl(words: [WordToken], patch: TranscriptPatch, total_ms: u64) -> Result<Vec<KeepRange>, str> {
+    let mask = resolve_deleted_mask(words, patch)?
+    let out: Vec<KeepRange> = []
+    let limit_total = if total_ms == 0u64 { U64_MAX_MS } else { total_ms }
+    let i: u64 = 0u64
+    while i < words.len {
+        if mask[i] {
+            i += 1u64
+            continue
+        }
+        let first = i
+        while i + 1u64 < words.len && !mask[i + 1u64] { i += 1u64 }
+        let last = i
+        let lo = if first > 0u64 { words[first - 1u64].end_ms } else { 0u64 }
+        let hi = if last + 1u64 < words.len { words[last + 1u64].start_ms } else { limit_total }
+        push_run_range(mut out, words, first, last, lo, hi, patch.breath_pad_ms)
+        i += 1u64
+    }
+    if out.is_empty() { return .Err("transcript patch deletes every word; nothing to keep") }
+    if out.len() > MAX_TRANSCRIPT_CUT_RANGES { return .Err("transcript cut exceeds ${MAX_TRANSCRIPT_CUT_RANGES} ranges") }
+    .Ok(out)
+}
+
+priv const U64_MAX_MS: u64 = 864_000_000u64
+
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// Per-join crossfade lengths: `crossfade_ms`, clamped to the cut material available after each
+/// range (handle) and to half of each adjacent range so `acrossfade` never underflows.
+pub fn plan_crossfade_handles(ranges: [KeepRange], crossfade_ms: u64, total_ms: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if ranges.len < 2u64 { return out }
+    let total = if total_ms == 0u64 { U64_MAX_MS } else { total_ms }
+    let i: u64 = 0u64
+    while i + 1u64 < ranges.len {
+        let r = ranges[i]
+        let nx = ranges[i + 1u64]
+        let handle = if total > r.end_ms { total - r.end_ms } else { 0u64 }
+        let d = min_u64(min_u64(crossfade_ms, handle), min_u64((r.end_ms - r.start_ms) / 2u64, (nx.end_ms - nx.start_ms) / 2u64))
+        out.push(d)
+        i += 1u64
+    }
+    out
+}
+
+priv fn push_audio_chain(mut fc: str, n: u64, handles: [u64]) {
+    if n == 1u64 {
+        fc.push("[a0]anull[aout]")
+        return
+    }
+    let prev = "a0"
+    let j: u64 = 1u64
+    while j < n {
+        let label = if j + 1u64 == n { "aout" } else { "x${j}" }
+        let d = handles[j - 1u64]
+        if d == 0u64 {
+            fc.push("[${prev}][a${j}]concat=n=2:v=0:a=1[${label}]")
+        } else {
+            fc.push("[${prev}][a${j}]acrossfade=d=${format_ms_seconds(d)}:c1=tri:c2=tri[${label}]")
+        }
+        if j + 1u64 < n { fc.push(";") }
+        prev = label
+        j += 1u64
+    }
+}
+
+/// Builds the single-pass `-filter_complex` graph: hard video cuts (`trim`+`concat`) and audio
+/// segments extended by their crossfade handle then chained with `acrossfade`, so the audio length
+/// equals the video length exactly. `crossfade_ms = 0` yields plain hard-cut concat.
+pub fn build_crossfade_cut_graph(
+    ranges: [KeepRange],
+    has_video: bool,
+    has_audio: bool,
+    crossfade_ms: u64,
+    total_ms: u64,
+) -> Result<str, str> {
+    if ranges.is_empty() { return .Err("ranges must not be empty") }
+    if !has_video && !has_audio { return .Err("media has neither video nor audio") }
+    let handles = plan_crossfade_handles(ranges, crossfade_ms, total_ms)
+    let fc = ""
+    let i: u64 = 0u64
+    for r in ranges {
+        if r.end_ms <= r.start_ms { return .Err("invalid keep range: end_ms <= start_ms") }
+        let s = format_ms_seconds(r.start_ms)
+        if has_video {
+            fc.push("[0:v]trim=start=${s}:end=${format_ms_seconds(r.end_ms)},setpts=PTS-STARTPTS[v${i}];")
+        }
+        if has_audio {
+            let ext = if i < handles.len() { handles[i] } else { 0u64 }
+            fc.push("[0:a]atrim=start=${s}:end=${format_ms_seconds(r.end_ms + ext)},asetpts=PTS-STARTPTS[a${i}];")
+        }
+        i += 1u64
+    }
+    if has_video {
+        let k: u64 = 0u64
+        while k < i {
+            fc.push("[v${k}]")
+            k += 1u64
+        }
+        fc.push("concat=n=${i}:v=1:a=0[vout]")
+        if has_audio { fc.push(";") }
+    }
+    if has_audio { push_audio_chain(mut fc, i, handles.view_of()) }
+    .Ok(fc)
+}
+
+priv fn sum_kept_ms(ranges: [KeepRange]) -> u64 {
+    let acc: u64 = 0u64
+    for r in ranges { acc += r.end_ms - r.start_ms }
+    acc
+}
+
+priv fn cut_post_args(has_video: bool, has_audio: bool, output: str) -> Vec<str> {
+    let post: Vec<str> = []
+    if has_video {
+        post.push("-map")
+        post.push("[vout]")
+        post.push("-c:v")
+        post.push("libx264")
+        post.push("-preset")
+        post.push("fast")
+        post.push("-pix_fmt")
+        post.push("yuv420p")
+    }
+    if has_audio {
+        post.push("-map")
+        post.push("[aout]")
+        post.push("-c:a")
+        post.push("aac")
+        post.push("-ar")
+        post.push("48000")
+    }
+    post.push("-movflags")
+    post.push("+faststart")
+    post.push(output.clone())
+    post
+}
+
+/// Applies a `TranscriptPatch` to `input` in one FFmpeg pass and returns the EDL plus captions
+/// remapped onto the edited timeline (`remap_words_to_edl`).
+pub fn transcript_cut_media(
+    input: str,
+    words: [WordToken],
+    patch: TranscriptPatch,
+    output: str,
+) -> Result<TranscriptCutResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !is_safe_media_path(input) || !is_safe_media_path(output) { return .Err("unsafe path in transcript_cut_media") }
+    if input == output { return .Err("output must differ from input") }
+    if words.is_empty() { return .Err("transcript has no words") }
+    let info = probe_media_info(input)?
+    let ranges = build_transcript_edl(words, patch, info.duration_ms)?
+    let fc = build_crossfade_cut_graph(ranges.view_of(), info.has_video, info.has_audio, patch.crossfade_ms, info.duration_ms)?
+    let post = cut_post_args(info.has_video, info.has_audio, output)
+    let res = run_ffmpeg_with_script(["-y", "-loglevel", "error", "-i", input.clone()], "-/filter_complex", fc, post.view_of(), DEFAULT_FFMPEG_TIMEOUT_MS)
+    if !res.ok { return .Err("ffmpeg transcript_cut failed: ${res.stderr.trim()} ${res.blocked_reason}") }
+    let mask = resolve_deleted_mask(words, patch)?
+    let kept_words: Vec<WordToken> = []
+    let deleted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < words.len {
+        if mask[i] { deleted += 1u64 } else { kept_words.push(words[i].clone()) }
+        i += 1u64
+    }
+    .Ok(TranscriptCutResult {
+        ok: true,
+        output_path: output.clone(),
+        words: remap_words_to_edl(kept_words.view_of(), ranges.view_of()),
+        deleted_word_count: deleted,
+        kept_ms: sum_kept_ms(ranges.view_of()),
+        crossfade_ms: patch.crossfade_ms,
+        file_bytes: fs_file_size(output),
+        ranges: ranges,
+    })
+}

@@ -1,0 +1,72 @@
+/// `--draft` previews for `edit export-v2`: the same fused filtergraph on a half-scale twin of
+/// the timeline (canvas and overlay geometry halved, bilinear source scaling), `ultrafast` x264
+/// at CRF >= 32, written to the `.draft` output path. fps, clip times and durations are untouched.
+namespace hollyblood.edit
+
+priv fn halve_box(v: u32) -> u32 {
+    if v == 0u32 { 0u32 } else if v < 2u32 { 1u32 } else { v / 2u32 }
+}
+
+priv fn draft_track(t: VideoTrack) -> VideoTrack {
+    let clips: Vec<TrackClip> = []
+    for c in t.clips {
+        let dc = c.clone()
+        dc.x = c.x / 2i32
+        dc.y = c.y / 2i32
+        dc.width = halve_box(c.width)
+        dc.height = halve_box(c.height)
+        clips.push(move dc)
+    }
+    let out = t.clone()
+    out.clips = move clips
+    out
+}
+
+/// Half-scale twin of `spec` for a draft export: even canvas dims, halved overlay boxes and
+/// offsets, draft x264 preset/CRF and the `.draft` output path.
+pub fn draft_timeline_v2_spec(spec: TimelineV2Spec) -> TimelineV2Spec {
+    let out = spec.clone()
+    out.width = hollyblood.core.draft_dim(spec.width, 2u32)
+    out.height = hollyblood.core.draft_dim(spec.height, 2u32)
+    let tracks: Vec<VideoTrack> = []
+    for t in spec.tracks { tracks.push(draft_track(t)) }
+    out.tracks = move tracks
+    out.export.preset = hollyblood.core.DRAFT_X264_PRESET
+    out.export.crf = hollyblood.core.draft_crf(spec.export.crf)
+    out.export.output_path = hollyblood.core.draft_output_path(spec.export.output_path)
+    out
+}
+
+priv fn write_final_canvas_ass(spec: TimelineV2Spec, path: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let preset = parse_caption_preset(spec.captions.preset)?
+    write_ass_subtitles(spec.captions.words.view_of(), preset, spec.width, spec.height, path)
+}
+
+/// `render_timeline_v2` at a `RenderQuality`. `Final` is the unchanged final render. `Draft`
+/// validates the caller's spec, then renders its half-scale twin; generated captions are laid
+/// out at the final canvas size so libass scales them exactly like the final.
+pub fn render_timeline_v2_quality(
+    spec: TimelineV2Spec,
+    q: hollyblood.core.RenderQuality,
+) -> Result<ExportResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !hollyblood.core.is_draft(q) { return render_timeline_v2(spec) }
+    let _ = validate_timeline_v2(spec)?
+    let draft = draft_timeline_v2_spec(spec)
+    let full_ass = if spec.captions.enabled && spec.captions.ass_path.is_empty() {
+        make_temp_file_path("capv2draft", "ass")?
+    } else {
+        ""
+    }
+    if !full_ass.is_empty() {
+        if write_final_canvas_ass(spec, full_ass) is .Err(e) {
+            cleanup_temp_file(full_ass)
+            return .Err(e)
+        }
+        draft.captions.ass_path = full_ass.clone()
+    }
+    let res = render_timeline_v2_scaled(draft, hollyblood.core.scale_flags_for(q))
+    if !full_ass.is_empty() { cleanup_temp_file(full_ass) }
+    let out = res?
+    out.draft = true
+    .Ok(out)
+}

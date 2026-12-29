@@ -1,0 +1,220 @@
+/// Content-addressed SHA-256 local archival for live generated assets so expiring provider CDN URLs
+/// never break downstream editing or motion pipelines.
+namespace hollyblood.gen
+
+const MAX_ARCHIVE_DOWNLOAD_BYTES: u64 = 33_554_432u64
+const MAX_ARCHIVE_EXT_BYTES: u64 = 12u64
+
+@derive(std.Json, Eq, Show)
+pub struct ArchivedAsset {
+    pub local_path: str
+    pub sha256: str
+    pub mime_type: str
+    pub bytes: u64
+    pub spent_cents: i64
+    pub source_url: str
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+priv fn sanitize_archive_ext(ext: str) -> Result<str, str> {
+    let norm = hollyblood.core.ascii_lower_trim(ext)
+    let trimmed = if norm.starts_with(".") { norm[1u64..norm.len()].clone() } else { norm }
+    let bs: [u8] = trimmed
+    if bs.len == 0u64 || bs.len > MAX_ARCHIVE_EXT_BYTES {
+        return .Err("archive file extension must be 1..=${MAX_ARCHIVE_EXT_BYTES} alphanumeric ASCII chars")
+    }
+    let i: u64 = 0u64
+    while i < bs.len {
+        if !is_ascii_alnum(bs[i]) {
+            return .Err("archive file extension contains invalid character")
+        }
+        i += 1u64
+    }
+    .Ok(trimmed)
+}
+
+priv fn normalize_mime_type(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return "application/octet-stream"
+    }
+    let bs: [u8] = trimmed
+    let end = bs.len
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == ';' {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    let clean = hollyblood.core.ascii_lower_trim(trimmed[0u64..end])
+    if clean.is_empty() || hollyblood.core.has_crlf_or_nul(clean) {
+        return "application/octet-stream"
+    }
+    clean
+}
+
+/// Derives a safe lowercase extension from a response MIME type and media modality.
+pub fn ext_for_mime_and_modality(mime_type: str, modality: MediaModality) -> str {
+    let clean = normalize_mime_type(mime_type)
+    if clean == "image/png" { return "png" }
+    if clean == "image/jpeg" || clean == "image/jpg" { return "jpg" }
+    if clean == "image/webp" { return "webp" }
+    if clean == "video/mp4" { return "mp4" }
+    if clean == "video/webm" { return "webm" }
+    if clean == "audio/wav" || clean == "audio/x-wav" { return "wav" }
+    if clean == "audio/mpeg" || clean == "audio/mp3" { return "mp3" }
+    match modality {
+        .Image => "png"
+        .Video => "mp4"
+        .Voice => "mp3"
+        .Music => "mp3"
+        .Sfx => "mp3"
+    }
+}
+
+priv fn verify_written_archive(local_path: str, expected_len: u64, expected_sha: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let read_res = try std.sys.Fs.read(local_path)
+    let .Ok(actual) = read_res else {
+        return .Err("failed reading back archived asset for SHA-256 verification")
+    }
+    if actual.len() != expected_len {
+        return .Err("archived asset byte length mismatch")
+    }
+    let actual_sha = std.enc.hex_32(std.crypto.sha256(actual.view_of()))
+    if actual_sha != expected_sha {
+        return .Err("archived asset SHA-256 verification mismatch")
+    }
+    .Ok(true)
+}
+
+/// Atomically writes `data` into `<archive_dir>/<sha256[0..16]>.<ext>` and verifies SHA-256 read-back.
+pub fn archive_bytes_verified(
+    archive_dir: str,
+    ext: str,
+    data: [u8],
+    mime_type: str,
+    spent_cents: i64,
+    source_url: str,
+) -> Result<ArchivedAsset, str> needs { std.sys.Fs } {
+    let dir = archive_dir.trim()
+    if dir.is_empty() {
+        return .Err("archive_dir must not be empty")
+    }
+    let _ = validate_safe_file_path(dir, "archive_dir")?
+    let clean_ext = sanitize_archive_ext(ext)?
+    if data.len == 0u64 {
+        return .Err("cannot archive empty asset payload")
+    }
+    if spent_cents < 0i64 {
+        return .Err("spent_cents must be non-negative")
+    }
+    let sha_hex = std.enc.hex_32(std.crypto.sha256(data))
+    let prefix = sha_hex[0u64..16u64].clone()
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+        return .Err("failed creating archive directory")
+    }
+    let local_path = std.path.join(dir, "${prefix}.${clean_ext}")
+    if (try std.sys.Fs.write_atomic(local_path.clone(), data)) is .Err(_) {
+        return .Err("failed atomically writing archived asset")
+    }
+    let _ = verify_written_archive(local_path.clone(), data.len, sha_hex.clone())?
+    .Ok(ArchivedAsset {
+        local_path: local_path,
+        sha256: sha_hex,
+        mime_type: normalize_mime_type(mime_type),
+        bytes: data.len,
+        spent_cents: spent_cents,
+        source_url: sanitize_output(source_url),
+    })
+}
+
+priv fn decode_data_uri_payload(url: str) -> Result<(Vec<u8>, str), str> {
+    let rest = url[5u64..url.len()]
+    let bs: [u8] = rest
+    let comma: u64 = 0u64
+    let found = false
+    while comma < bs.len {
+        if bs[comma] == ',' {
+            found = true
+            break
+        }
+        comma += 1u64
+    }
+    if !found || comma + 1u64 >= bs.len {
+        return .Err("malformed data URI payload")
+    }
+    let meta = rest[0u64..comma]
+    let payload = rest[(comma + 1u64)..rest.len()]
+    let mime = normalize_mime_type(meta)
+    let pb: [u8] = payload
+    if hollyblood.core.ascii_lower_trim(meta).contains(";base64") {
+        let dec = try std.enc.base64_decode_vec(pb, .Standard)
+        return match dec {
+            .Ok(v) => .Ok((v, mime))
+            .Err(_) => .Err("invalid base64 in data URI asset")
+        }
+    }
+    let raw = std.bytes.Bytes.with_capacity(pb.len)
+    raw.push_bytes(pb)
+    .Ok((std.bytes.Bytes.into_vec(move raw), mime))
+}
+
+priv fn decode_downloaded_body(resp: bloodkit.http.ClientResponse) -> Result<(Vec<u8>, str), str> {
+    let mime = normalize_mime_type(bloodkit.http.response_header(resp, "content-type"))
+    if mime == "application/json" {
+        if (try std.json.Value.parse(resp.body)) is .Ok(val) {
+            let b64 = extract_b64_from_json(val)
+            if !b64.is_empty() {
+                let b64_bs: [u8] = b64
+                if (try std.enc.base64_decode_vec(b64_bs, .Standard)) is .Ok(decoded) {
+                    return .Ok((decoded, "application/octet-stream"))
+                }
+                return .Err("failed decoding base64 asset body")
+            }
+        }
+    }
+    let bs: [u8] = resp.body
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    out.push_bytes(bs)
+    .Ok((std.bytes.Bytes.into_vec(move out), mime))
+}
+
+/// Downloads a remote (or `data:`) generated asset with SSRF validation and archives it locally with SHA-256 verification.
+pub fn download_and_archive_asset(
+    url: str,
+    archive_dir: str,
+    ext: str,
+    spent_cents: i64,
+    opts: LiveTransportOptions,
+) -> Result<ArchivedAsset, str> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let clean_url = url.trim()
+    if clean_url.is_empty() {
+        return .Err("asset download URL must not be empty")
+    }
+    if clean_url.starts_with("data:") {
+        let (bytes, mime) = decode_data_uri_payload(clean_url)?
+        return archive_bytes_verified(archive_dir, ext, bytes.view_of(), mime, spent_cents, "data:inline")
+    }
+    let _ = validate_live_url(clean_url, opts.allow_loopback_for_tests)?
+    let client_opts = bloodkit.http.ClientOptions {
+        allow_loopback: opts.allow_loopback_for_tests,
+        timeout_ms: if opts.timeout_ms > 0i64 { opts.timeout_ms } else { 30_000i64 },
+        max_response_bytes: MAX_ARCHIVE_DOWNLOAD_BYTES,
+        max_redirects: 3u64,
+        headers: [],
+    }
+    let resp = match bloodkit.http.http_get_safe(clean_url, client_opts) {
+        .Ok(r) => r
+        .Err(e) => return .Err(sanitize_output("asset download failed: ${e}"))
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err(sanitize_output("asset download returned HTTP ${resp.status}"))
+    }
+    let (bytes, mime) = decode_downloaded_body(resp)?
+    archive_bytes_verified(archive_dir, ext, bytes.view_of(), mime, spent_cents, clean_url)
+}

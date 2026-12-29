@@ -1,0 +1,577 @@
+namespace hollyblood.gen
+
+const IDEMPOTENCY_TTL_MS: i64 = 86_400_000i64
+const DEFAULT_OTEL_MAX_BYTES: u64 = 1_048_576u64
+const DEFAULT_OTEL_MAX_FILES: u64 = 4u64
+
+@derive(std.Json, Eq, Show)
+pub struct OpenVeinRouteSpec {
+    pub schema: str = "openvein.route.v1"
+    pub provider: str
+    pub model: str
+    pub modality: MediaModality
+    pub endpoint_url: str
+    pub auth_header: str
+    pub headers_redacted_json: str
+    pub supports_openvein: bool
+    pub openvein_status: str = "adapter_seam_ready"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GenPlan {
+    pub provider: str
+    pub model: str
+    pub modality: MediaModality
+    pub endpoint_url: str
+    pub payload_json: str
+    pub cost: CostEstimate
+    pub openvein_route: OpenVeinRouteSpec
+    pub credential: CredentialCheck
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GenResult {
+    pub ok: bool
+    pub mode: str
+    pub spent_cents: i64
+    pub provider: str
+    pub model: str
+    pub modality: MediaModality
+    pub endpoint_url: str
+    pub payload_json: str
+    pub cost: CostEstimate
+    pub credential_present: bool
+    pub credential_source: KeySource
+    pub idempotency_status: str
+    pub openvein_route: OpenVeinRouteSpec
+    pub receipt_path: str
+    pub error: str
+    pub archived_path: str = ""
+    pub archived_sha256: str = ""
+    pub live_job_id: str = ""
+}
+
+priv fn has_traversal_segment(bs: [u8]) -> bool {
+    let n = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == '.' && i + 1u64 < n && bs[i + 1u64] == '.' {
+            let before_sep = i == 0u64 || bs[i - 1u64] == '/' || bs[i - 1u64] == '\\'
+            let after_sep = i + 2u64 == n || bs[i + 2u64] == '/' || bs[i + 2u64] == '\\'
+            if before_sep && after_sep { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates optional filesystem paths against leading `-`, control bytes, and `..` traversal.
+pub fn validate_safe_file_path(path: str, label: str) -> Result<bool, str> {
+    if path.trim().is_empty() {
+        return .Ok(true)
+    }
+    let bs: [u8] = path
+    if bs[0u64] == '-' {
+        return .Err("${label} must not start with '-'")
+    }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 {
+            return .Err("${label} contains forbidden control byte")
+        }
+        i += 1u64
+    }
+    if has_traversal_segment(bs) {
+        return .Err("${label} must not contain '..' traversal segments")
+    }
+    .Ok(true)
+}
+
+pub fn build_openvein_route_hint(
+    adapter: ProviderAdapterSpec,
+    cred: CredentialCheck,
+) -> OpenVeinRouteSpec {
+    let w = std.json.Writer.with_capacity(160u64)
+    w.begin_object()
+    w.field_str("Content-Type", "application/json")
+    let auth_marker = if cred.key_present {
+        "[REDACTED:${key_source_name(cred.source)}]"
+    } else {
+        "[MISSING]"
+    }
+    w.field_str(adapter.auth_header, auth_marker)
+    w.end_object()
+    OpenVeinRouteSpec {
+        schema: "openvein.route.v1",
+        provider: adapter.provider.clone(),
+        model: adapter.model.clone(),
+        modality: adapter.modality,
+        endpoint_url: adapter.endpoint_url.clone(),
+        auth_header: adapter.auth_header.clone(),
+        headers_redacted_json: w.finish(),
+        supports_openvein: adapter.supports_openvein,
+        openvein_status: if adapter.supports_openvein { "adapter_seam_ready" } else { "direct_provider_only" },
+    }
+}
+
+priv fn write_visual_payload_common(mut w: std.json.Writer, adapter: ProviderAdapterSpec, req: GenRequest) {
+    w.field_str("model", adapter.model)
+    w.field_str("prompt", sanitize_output(req.prompt.trim()))
+    if !req.negative_prompt.trim().is_empty() {
+        w.field_str("negative_prompt", sanitize_output(req.negative_prompt.trim()))
+    }
+    w.field_i64("width", req.width)
+    w.field_i64("height", req.height)
+}
+
+priv fn write_image_payload(mut w: std.json.Writer, adapter: ProviderAdapterSpec, req: GenRequest) {
+    write_visual_payload_common(mut w, adapter, req)
+    w.field_i64("n", req.count)
+    if req.seed != 0i64 { w.field_i64("seed", req.seed) }
+}
+
+priv fn write_video_payload(mut w: std.json.Writer, adapter: ProviderAdapterSpec, req: GenRequest) {
+    write_visual_payload_common(mut w, adapter, req)
+    w.field_f64("duration_sec", req.duration_sec)
+    if req.seed != 0i64 { w.field_i64("seed", req.seed) }
+}
+
+priv fn write_voice_payload(mut w: std.json.Writer, adapter: ProviderAdapterSpec, req: GenRequest) {
+    w.field_str("model", adapter.model)
+    w.field_str("text", sanitize_output(req.prompt.trim()))
+    let vid = if req.voice_id.trim().is_empty() { "default" } else { sanitize_output(req.voice_id.trim()) }
+    w.field_str("voice_id", vid)
+}
+
+priv fn write_music_payload(mut w: std.json.Writer, adapter: ProviderAdapterSpec, req: GenRequest) {
+    w.field_str("model", adapter.model)
+    w.field_str("prompt", sanitize_output(req.prompt.trim()))
+    w.field_f64("duration_sec", req.duration_sec)
+    if req.seed != 0i64 { w.field_i64("seed", req.seed) }
+}
+
+priv fn write_sfx_payload(mut w: std.json.Writer, req: GenRequest) {
+    w.field_str("text", sanitize_output(req.prompt.trim()))
+    w.field_f64("duration_seconds", req.duration_sec)
+    w.field_f64("prompt_influence", 0.3)
+}
+
+/// Builds a clean, secret-redacted provider JSON request body for the selected modality.
+pub fn build_provider_payload_json(
+    adapter: ProviderAdapterSpec,
+    req: GenRequest,
+) -> Result<str, str> {
+    if req.prompt.trim().is_empty() {
+        return .Err("prompt must not be empty")
+    }
+    if adapter.modality != req.modality {
+        return .Err("adapter modality mismatch")
+    }
+    let w = std.json.Writer.with_capacity(req.prompt.len() + 192u64)
+    w.begin_object()
+    match adapter.modality {
+        .Image => write_image_payload(mut w, adapter, req)
+        .Video => write_video_payload(mut w, adapter, req)
+        .Voice => write_voice_payload(mut w, adapter, req)
+        .Music => write_music_payload(mut w, adapter, req)
+        .Sfx => write_sfx_payload(mut w, req)
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn validate_request_paths(req: GenRequest, resilience_db_path: str) -> Result<bool, str> {
+    if hollyblood.core.has_crlf_or_nul(req.voice_id) { return .Err("voice_id must not contain CR/LF/NUL") }
+    if hollyblood.core.has_crlf_or_nul(req.idempotency_key) { return .Err("idempotency_key must not contain CR/LF/NUL") }
+    if validate_safe_file_path(req.output_path, "output_path") is .Err(e) { return .Err(e) }
+    if validate_safe_file_path(req.vault_path, "vault_path") is .Err(e) { return .Err(e) }
+    if validate_safe_file_path(req.otel_log_path, "otel_log_path") is .Err(e) { return .Err(e) }
+    if !resilience_db_path.trim().is_empty() && resilience_db_path != ":memory:" {
+        if validate_safe_file_path(resilience_db_path, "resilience_db_path") is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ok(true)
+}
+
+priv fn write_receipt_file(output_path: str, content: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if output_path.trim().is_empty() {
+        return .Ok(false)
+    }
+    let v_res = try bloodkit.vault.validate_vault_path(output_path)
+    if v_res is .Err(err) {
+        return .Err("unsafe output_path (${err.code}): ${err.message}")
+    }
+    let parent_res = try std.path.parent(output_path)
+    if parent_res is .Ok(dir) {
+        if !dir.is_empty() && dir != "." {
+            if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+                return .Err("failed creating output directory")
+            }
+        }
+    }
+    let safe_json = sanitize_output(content)
+    let safe_bytes: [u8] = safe_json
+    let wr = try std.sys.Fs.write_atomic(output_path, safe_bytes)
+    if wr is .Err(_) {
+        return .Err("failed writing dry-run receipt JSON")
+    }
+    .Ok(true)
+}
+
+priv fn emit_gen_otel_span(
+    otel_log_path: str,
+    res: GenResult,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if otel_log_path.trim().is_empty() {
+        return .Ok(false)
+    }
+    let sink_res = try bloodkit.otel_sink.open_sink(
+        otel_log_path,
+        DEFAULT_OTEL_MAX_BYTES,
+        DEFAULT_OTEL_MAX_FILES,
+    )
+    let .Ok(sink) = sink_res else {
+        return .Err("failed opening OTel sink")
+    }
+    defer bloodkit.otel_sink.close_sink(move sink)
+    let attrs = std.json.Writer.with_capacity(256u64)
+    attrs.begin_object()
+    attrs.field_str("provider", res.provider)
+    attrs.field_str("model", res.model)
+    attrs.field_str("modality", modality_name(res.modality))
+    attrs.field_str("mode", res.mode)
+    attrs.field_i64("estimated_cents", res.cost.estimated_cents)
+    attrs.field_i64("spent_cents", res.spent_cents)
+    attrs.field_bool("credential_present", res.credential_present)
+    attrs.field_str("idempotency_status", res.idempotency_status)
+    attrs.end_object()
+    let span = bloodkit.otel_sink.OtelSpan {
+        id: "gen-${now_ms}",
+        project_id: "hollyblood",
+        trace_id: "tr-${now_ms}",
+        service: "hollyblood.gen",
+        name: "gen.${modality_name(res.modality)}.${res.provider}",
+        status: if res.ok { "ok" } else { "blocked" },
+        duration_ms: 0.0,
+        attrs_json: sanitize_output(attrs.finish()),
+        ts_ms: now_ms,
+    }
+    let line = bloodkit.otel_sink.format_span_jsonl(span)
+    let em = try bloodkit.otel_sink.emit_jsonl(mut sink, line)
+    if em is .Err(_) {
+        return .Err("failed emitting OTel span")
+    }
+    .Ok(true)
+}
+
+priv fn make_gen_result(
+    ok: bool,
+    mode: str,
+    adapter: ProviderAdapterSpec,
+    payload_json: str,
+    cost: CostEstimate,
+    cred: CredentialCheck,
+    idem_status: str,
+    route: OpenVeinRouteSpec,
+    receipt_path: str,
+    error: str,
+) -> GenResult {
+    GenResult {
+        ok: ok,
+        mode: mode.clone(),
+        spent_cents: 0i64,
+        provider: adapter.provider.clone(),
+        model: adapter.model.clone(),
+        modality: adapter.modality,
+        endpoint_url: adapter.endpoint_url.clone(),
+        payload_json: payload_json.clone(),
+        cost: cost.clone(),
+        credential_present: cred.key_present,
+        credential_source: cred.source,
+        idempotency_status: idem_status.clone(),
+        openvein_route: route.clone(),
+        receipt_path: receipt_path.clone(),
+        error: sanitize_output(error),
+    }
+}
+
+priv fn resolve_adapter_and_cost(req: GenRequest) -> Result<(ProviderAdapterSpec, CostEstimate), str> {
+    let adapter = match resolve_adapter(req.modality, req.provider, req.model) {
+        .Ok(a) => a
+        .Err(e) => return .Err(e)
+    }
+    if validate_provider_endpoint_url(adapter.endpoint_url) is .Err(e) {
+        return .Err(e)
+    }
+    let cost = match estimate_cost(req) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    .Ok((adapter, cost))
+}
+
+/// Validates all spend caps, opt-in flags, and BYO credentials to build a live-ready plan
+/// without performing any network call or spending money.
+pub fn prepare_live_request(
+    req: GenRequest,
+    guard: SpendGuardPolicy,
+    vault_passphrase: str,
+) -> Result<GenPlan, str> needs { std.sys.Fs, std.sys.Env } {
+    if validate_request_paths(req, "") is .Err(e) { return .Err(e) }
+    if !req.allow_live_spend {
+        return .Err("live spend requires allow_live_spend = true")
+    }
+    let (adapter, cost) = match resolve_adapter_and_cost(req) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let verdict = check_spend_guard(guard, req, cost)
+    if !verdict.allowed {
+        return .Err(verdict.reason)
+    }
+    let cred = check_credential_status(adapter, req.vault_path, vault_passphrase)
+    if !cred.key_present {
+        return .Err("missing BYO credential for ${adapter.provider}")
+    }
+    let payload = match build_provider_payload_json(adapter, req) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let route = build_openvein_route_hint(adapter, cred)
+    .Ok(GenPlan {
+        provider: adapter.provider,
+        model: adapter.model,
+        modality: adapter.modality,
+        endpoint_url: adapter.endpoint_url,
+        payload_json: payload,
+        cost: cost,
+        openvein_route: route,
+        credential: cred,
+    })
+}
+
+priv fn finalize_blocked(
+    otel_log_path: str,
+    move res: GenResult,
+    now_ms: i64,
+) -> Result<GenResult, str> needs { std.sys.Fs } {
+    if emit_gen_otel_span(otel_log_path, res, now_ms) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(res)
+}
+
+priv fn check_idempotency_if_enabled(
+    mut idem: GenIdemSession,
+    adapter: ProviderAdapterSpec,
+    idempotency_key: str,
+    now_ms: i64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let scope = "hollyblood.gen:${adapter.provider}:${adapter.model}"
+    GenIdemSession.claim(mut idem, scope, idempotency_key, IDEMPOTENCY_TTL_MS, now_ms)
+}
+
+priv fn execute_dry_run_branch(
+    req: GenRequest,
+    adapter: ProviderAdapterSpec,
+    payload: str,
+    cost: CostEstimate,
+    cred: CredentialCheck,
+    idem_status: str,
+    route: OpenVeinRouteSpec,
+    mut idem: GenIdemSession,
+    now_ms: i64,
+) -> Result<GenResult, str> needs { std.sys.Fs, std.sys.Random } {
+    let receipt_path = req.output_path.clone()
+    let result = make_gen_result(true, "dry_run", adapter, payload, cost, cred, idem_status, route, receipt_path, "")
+    let encoded = std.json.encode(result)
+    persist_gen_result(req, adapter, idem_status, mut idem, encoded, result, now_ms)
+}
+
+/// Writes the receipt, completes a claimed idempotency key, and emits the OTel span for `result`.
+priv fn persist_gen_result(
+    req: GenRequest,
+    adapter: ProviderAdapterSpec,
+    idem_status: str,
+    mut idem: GenIdemSession,
+    encoded: str,
+    move result: GenResult,
+    now_ms: i64,
+) -> Result<GenResult, str> needs { std.sys.Fs, std.sys.Random } {
+    if write_receipt_file(req.output_path, encoded) is .Err(e) { return .Err(e) }
+    if idem_status == "claimed" {
+        let scope = "hollyblood.gen:${adapter.provider}:${adapter.model}"
+        if GenIdemSession.complete(mut idem, scope, req.idempotency_key, encoded, now_ms) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    if emit_gen_otel_span(req.otel_log_path, result, now_ms) is .Err(e) { return .Err(e) }
+    .Ok(result)
+}
+
+priv fn build_live_success_result(
+    req: GenRequest,
+    adapter: ProviderAdapterSpec,
+    payload: str,
+    cost: CostEstimate,
+    cred: CredentialCheck,
+    idem_status: str,
+    route: OpenVeinRouteSpec,
+    outcome: LiveTransportOutcome,
+) -> GenResult {
+    let (arch_path, arch_sha) = match outcome.archived_asset {
+        .Some(a) => (a.local_path.clone(), a.sha256.clone())
+        .None => ("", "")
+    }
+    GenResult {
+        ok: true,
+        mode: "live",
+        spent_cents: cost.estimated_cents,
+        provider: outcome.provider_used.clone(),
+        model: outcome.model_used.clone(),
+        modality: adapter.modality,
+        endpoint_url: sanitize_output(outcome.endpoint_used),
+        payload_json: payload.clone(),
+        cost: cost.clone(),
+        credential_present: cred.key_present,
+        credential_source: cred.source,
+        idempotency_status: idem_status.clone(),
+        openvein_route: route.clone(),
+        receipt_path: req.output_path.clone(),
+        error: "",
+        archived_path: arch_path,
+        archived_sha256: arch_sha,
+        live_job_id: outcome.job_id.clone(),
+    }
+}
+
+priv fn execute_live_approved_branch(
+    req: GenRequest,
+    mut guard: SpendGuardPolicy,
+    adapter: ProviderAdapterSpec,
+    payload: str,
+    cost: CostEstimate,
+    cred: CredentialCheck,
+    idem_status: str,
+    route: OpenVeinRouteSpec,
+    vault_passphrase: str,
+    mut idem: GenIdemSession,
+    now_ms: i64,
+    transport_opts: LiveTransportOptions,
+) -> Result<GenResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    if !cred.key_present {
+        let blocked = make_gen_result(false, "blocked", adapter, payload, cost, cred, idem_status, route, "", "missing_byo_credential")
+        return finalize_blocked(req.otel_log_path, blocked, now_ms)
+    }
+    let (secret_key, _) = match resolve_byo_key(adapter, req.vault_path, vault_passphrase) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            let blocked = make_gen_result(false, "blocked", adapter, payload, cost, cred, idem_status, route, "", e)
+            return finalize_blocked(req.otel_log_path, blocked, now_ms)
+        }
+    }
+    let outcome = match execute_live_http_generation(
+        adapter,
+        req,
+        payload,
+        secret_key,
+        cost.estimated_cents,
+        transport_opts,
+        FallbackRoutePolicy {},
+        vault_passphrase,
+    ) {
+        .Ok(o) => o
+        .Err(e) => {
+            let safe_err = redact_secret_text(e, secret_key)
+            let blocked = make_gen_result(false, "blocked", adapter, payload, cost, cred, idem_status, route, "", safe_err)
+            return finalize_blocked(req.otel_log_path, blocked, now_ms)
+        }
+    }
+    let _ = record_session_spend(mut guard, cost.estimated_cents)?
+    let result = build_live_success_result(req, adapter, payload, cost, cred, idem_status, route, outcome)
+    let encoded = redact_secret_text(std.json.encode(result), secret_key)
+    persist_gen_result(req, adapter, idem_status, mut idem, encoded, result, now_ms)
+}
+
+/// Executes a media generation pipeline with configurable `LiveTransportOptions` (archive dir,
+/// polling backoff, and strictly-gated loopback test overrides), preserving `$0` default dry-run safety.
+pub fn execute_generation_with_transport_opts(
+    req: GenRequest,
+    mut guard: SpendGuardPolicy,
+    vault_passphrase: str,
+    resilience_db_path: str,
+    now_ms: i64,
+    transport_opts: LiveTransportOptions,
+) -> Result<GenResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    if validate_request_paths(req, resilience_db_path) is .Err(e) { return .Err(e) }
+    let (adapter, cost) = match resolve_adapter_and_cost(req) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let cred = check_credential_status(adapter, req.vault_path, vault_passphrase)
+    let route = build_openvein_route_hint(adapter, cred)
+    let payload = match build_provider_payload_json(adapter, req) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let verdict = check_spend_guard(guard, req, cost)
+    if !verdict.allowed {
+        let blocked = make_gen_result(false, "blocked", adapter, payload, cost, cred, "skipped", route, "", verdict.reason)
+        return finalize_blocked(req.otel_log_path, blocked, now_ms)
+    }
+    let opened_idem = GenIdemSession.open(resilience_db_path, req.idempotency_key)
+    let .Ok(idem) = move opened_idem else { return .Err("failed opening resilience store for idempotency") }
+    defer GenIdemSession.close(move idem)
+    let idem_status = match check_idempotency_if_enabled(mut idem, adapter, req.idempotency_key, now_ms) {
+        .Ok(st) => st
+        .Err(e) => return .Err(e)
+    }
+    if idem_status == "duplicate" || idem_status == "in_flight" {
+        let blocked = make_gen_result(false, "blocked", adapter, payload, cost, cred, idem_status, route, "", "idempotency_${idem_status}")
+        return finalize_blocked(req.otel_log_path, blocked, now_ms)
+    }
+    match classify_spend_intent(req, guard.require_dry_run_override) {
+        .DryRun => execute_dry_run_branch(req, adapter, payload, cost, cred, idem_status, route, mut idem, now_ms)
+        .LiveBlockedNoOptIn => {
+            let blocked = make_gen_result(false, "blocked", adapter, payload, cost, cred, idem_status, route, "", "live_spend_not_allowed")
+            finalize_blocked(req.otel_log_path, blocked, now_ms)
+        }
+        .LiveApproved => execute_live_approved_branch(
+            req, mut guard, adapter, payload, cost, cred, idem_status, route, vault_passphrase, mut idem, now_ms, transport_opts,
+        )
+    }
+}
+
+/// Executes a media generation pipeline with mandatory `$0` spend safety, cost guards,
+/// optional SQLite idempotency deduplication, dry-run receipt persistence, and OTel emission.
+pub fn execute_generation_with_idempotency(
+    req: GenRequest,
+    mut guard: SpendGuardPolicy,
+    vault_passphrase: str,
+    resilience_db_path: str,
+    now_ms: i64,
+) -> Result<GenResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    {
+        execute_generation_with_transport_opts(
+            req,
+            mut guard,
+            vault_passphrase,
+            resilience_db_path,
+            now_ms,
+            LiveTransportOptions {},
+        )
+    }
+}
+
+/// Executes a media generation request using the safe `$0`-spend pipeline.
+pub fn execute_generation(
+    req: GenRequest,
+    mut guard: SpendGuardPolicy,
+    vault_passphrase: str,
+    now_ms: i64,
+) -> Result<GenResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    execute_generation_with_idempotency(req, mut guard, vault_passphrase, "", now_ms)
+}

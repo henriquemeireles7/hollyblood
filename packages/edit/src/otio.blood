@@ -1,0 +1,417 @@
+/// Lossless OpenTimelineIO (`.otio` JSON) interchange for `TimelineSpec`: one video track of
+/// sequential clips (with `LinearTimeWarp` speed), one audio track per layer (leading `Gap` =
+/// offset), and hollyblood-only fields preserved under `metadata.hollyblood`.
+namespace hollyblood.edit
+
+pub const OTIO_RATE_MS: f64 = 1000.0
+pub const MAX_OTIO_BYTES: u64 = 33_554_432u64
+
+@derive(std.Json, Eq, Show)
+pub struct OtioAdapter {
+    pub schema_timeline: str = "Timeline.1"
+    pub schema_clip: str = "Clip.2"
+    pub rate: f64 = 1000.0
+}
+
+priv fn is_url_safe_byte(b: u8) -> bool {
+    b != ' ' && b != '%' && b != '#' && b != '?' && b > 32u8 && b < 127u8
+}
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'A' + (v - 10u8) }
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10i32 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10i32 }
+    -1i32
+}
+
+/// `file://` URL for a local absolute or relative path (percent-encodes space, `%`, `#`, `?`).
+pub fn path_to_file_url(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 16u64)
+    let bs: [u8] = path
+    for b in bs {
+        if is_url_safe_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(b >> 4u8))
+            out.push_byte(hex_digit(b & 0x0Fu8))
+        }
+    }
+    let enc = std.bytes.Bytes.into_str_lossy(move out)
+    if path.starts_with("/") { "file://${enc}" } else { enc }
+}
+
+/// Decodes a `file://` URL (or bare path) and validates it with `is_safe_media_path`.
+pub fn file_url_to_path(url: str) -> Result<str, str> {
+    let raw = if url.starts_with("file://localhost/") {
+        url[16u64..url.len()].clone()
+    } else if url.starts_with("file://") {
+        url[7u64..url.len()].clone()
+    } else {
+        url.clone()
+    }
+    let bs: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == '%' {
+            if i + 2u64 >= bs.len { return .Err("truncated percent escape in media url") }
+            let hi = hex_val(bs[i + 1u64])
+            let lo = hex_val(bs[i + 2u64])
+            if hi < 0i32 || lo < 0i32 { return .Err("invalid percent escape in media url") }
+            out.push_byte((hi * 16i32 + lo).to_u8())
+            i += 3u64
+            continue
+        }
+        out.push_byte(bs[i])
+        i += 1u64
+    }
+    let path = std.bytes.Bytes.into_str_lossy(move out)
+    if !is_safe_media_path(path) { return .Err("unsafe or non-local media url: ${url}") }
+    .Ok(path)
+}
+
+priv fn write_rational(mut w: std.json.Writer, key: str, ms: u64) {
+    w.key(key)
+    w.begin_object()
+    w.field_str("OTIO_SCHEMA", "RationalTime.1")
+    w.field_f64("rate", OTIO_RATE_MS)
+    w.field_f64("value", ms.to_f64())
+    w.end_object()
+}
+
+priv fn write_time_range(mut w: std.json.Writer, start_ms: u64, dur_ms: u64) {
+    w.key("source_range")
+    w.begin_object()
+    w.field_str("OTIO_SCHEMA", "TimeRange.1")
+    write_rational(mut w, "duration", dur_ms)
+    write_rational(mut w, "start_time", start_ms)
+    w.end_object()
+}
+
+priv fn write_media_ref(mut w: std.json.Writer, path: str) {
+    w.field_str("active_media_reference_key", "DEFAULT_MEDIA")
+    w.key("media_references")
+    w.begin_object()
+    w.key("DEFAULT_MEDIA")
+    w.begin_object()
+    w.field_str("OTIO_SCHEMA", "ExternalReference.1")
+    w.field_str("name", "")
+    w.field_str("target_url", path_to_file_url(path))
+    w.end_object()
+    w.end_object()
+}
+
+priv fn write_gap(mut w: std.json.Writer, dur_ms: u64) {
+    w.begin_object()
+    w.field_str("OTIO_SCHEMA", "Gap.1")
+    w.field_str("name", "")
+    write_time_range(mut w, 0u64, dur_ms)
+    w.end_object()
+}
+
+priv fn write_video_clip(mut w: std.json.Writer, c: TimelineClip, idx: u64) {
+    w.begin_object()
+    w.field_str("OTIO_SCHEMA", "Clip.2")
+    w.field_str("name", if c.id.is_empty() { "clip_${idx + 1u64}" } else { c.id.clone() })
+    write_time_range(mut w, c.start_ms, c.end_ms - c.start_ms)
+    write_media_ref(mut w, c.source_path)
+    w.key("effects")
+    w.begin_array()
+    if std.f64.abs(c.speed - 1.0) > 0.0000001 {
+        w.begin_object()
+        w.field_str("OTIO_SCHEMA", "LinearTimeWarp.1")
+        w.field_str("name", "speed")
+        w.field_str("effect_name", "LinearTimeWarp")
+        w.field_f64("time_scalar", c.speed)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("metadata")
+    w.begin_object()
+    w.key("hollyblood")
+    w.begin_object()
+    w.field_str("id", c.id)
+    w.field_bool("mute", c.mute)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+}
+
+priv fn write_audio_track(mut w: std.json.Writer, l: AudioLayer, idx: u64, program_ms: u64) {
+    w.begin_object()
+    w.field_str("OTIO_SCHEMA", "Track.1")
+    w.field_str("name", "A${idx + 1u64}")
+    w.field_str("kind", "Audio")
+    w.key("children")
+    w.begin_array()
+    if l.offset_ms > 0u64 { write_gap(mut w, l.offset_ms) }
+    w.begin_object()
+    w.field_str("OTIO_SCHEMA", "Clip.2")
+    w.field_str("name", if l.id.is_empty() { "audio_${idx + 1u64}" } else { l.id.clone() })
+    let dur = if program_ms > l.offset_ms { program_ms - l.offset_ms } else { 1u64 }
+    write_time_range(mut w, 0u64, dur)
+    write_media_ref(mut w, l.source_path)
+    w.key("metadata")
+    w.begin_object()
+    w.key("hollyblood")
+    w.begin_object()
+    w.field_str("id", l.id)
+    w.field_f64("gain_db", l.gain_db)
+    w.field_bool("duck_under_speech", l.duck_under_speech)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+}
+
+/// Program duration of a clip on the output timeline (source span divided by speed).
+pub fn clip_program_ms(c: TimelineClip) -> u64 {
+    std.f64.round((c.end_ms - c.start_ms).to_f64() / c.speed).to_u64()
+}
+
+/// Serializes a validated `TimelineSpec` to OpenTimelineIO JSON. Every clip needs a resolved `end_ms`.
+pub fn timeline_to_otio(spec: TimelineSpec) -> Result<str, str> {
+    let _ = validate_timeline(spec)?
+    let program_ms: u64 = 0u64
+    for c in spec.clips {
+        if c.end_ms == 0u64 { return .Err("clip ${c.id} needs a resolved end_ms for .otio export (probe the source duration first)") }
+        program_ms += clip_program_ms(c)
+    }
+    let w = std.json.Writer.with_capacity(1024u64 + spec.clips.len() * 640u64)
+    w.begin_object()
+    w.field_str("OTIO_SCHEMA", "Timeline.1")
+    w.field_str("name", spec.title)
+    w.key("metadata")
+    w.begin_object()
+    w.key("hollyblood")
+    w.begin_object()
+    w.field_str("schema_version", spec.schema_version)
+    w.field_str("id", spec.id)
+    try { w.field_raw("captions", std.json.encode(spec.captions))? } catch { std.json.Bad { .. } => () }
+    try { w.field_raw("export", std.json.encode(spec.export))? } catch { std.json.Bad { .. } => () }
+    w.end_object()
+    w.end_object()
+    w.key("tracks")
+    w.begin_object()
+    w.field_str("OTIO_SCHEMA", "Stack.1")
+    w.field_str("name", "tracks")
+    w.key("children")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("OTIO_SCHEMA", "Track.1")
+    w.field_str("name", "V1")
+    w.field_str("kind", "Video")
+    w.key("children")
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < spec.clips.len() {
+        write_video_clip(mut w, spec.clips[i], i)
+        i += 1u64
+    }
+    w.end_array()
+    w.end_object()
+    let j: u64 = 0u64
+    while j < spec.audio_layers.len() {
+        write_audio_track(mut w, spec.audio_layers[j], j, program_ms)
+        j += 1u64
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn rational_ms(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let rate = c.f64_or("rate", OTIO_RATE_MS)?
+    let value = c.f64_or("value", 0.0)?
+    if !(rate > 0.0) || !(value >= 0.0) || !std.f64.is_finite(value) { return 0u64 }
+    std.f64.round(value * 1000.0 / rate).to_u64()
+}
+
+priv fn range_ms(item: std.json.Cursor) -> (u64, u64) fails { std.json.Bad } {
+    let start: u64 = 0u64
+    let dur: u64 = 0u64
+    if item.opt_field("source_range")? is .Some(sr) {
+        if sr.opt_field("start_time")? is .Some(st) { start = rational_ms(st)? }
+        if sr.opt_field("duration")? is .Some(d) { dur = rational_ms(d)? }
+    }
+    (start, dur)
+}
+
+priv fn media_url(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    if item.opt_field("media_references")? is .Some(refs) {
+        let key = item.str_or("active_media_reference_key", "DEFAULT_MEDIA")?
+        if refs.opt_field(key)? is .Some(r) { return r.str_or("target_url", "")? }
+    }
+    if item.opt_field("media_reference")? is .Some(r1) {
+        if r1.kind()? is .Object { return r1.str_or("target_url", "")? }
+    }
+    ""
+}
+
+priv fn clip_speed(item: std.json.Cursor) -> f64 fails { std.json.Bad } {
+    let speed = 1.0
+    if item.opt_field("effects")? is .Some(effs) {
+        if effs.kind()? is .Array {
+            let arr = effs
+            while arr.next_elem()? is .Some(e) {
+                if e.str_or("OTIO_SCHEMA", "")?.starts_with("LinearTimeWarp.") {
+                    speed = speed * e.f64_or("time_scalar", 1.0)?
+                }
+            }
+        }
+    }
+    speed
+}
+
+priv fn hb_meta(item: std.json.Cursor) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    if item.opt_field("metadata")? is .Some(m) {
+        if m.kind()? is .Object {
+            if m.opt_field("hollyblood")? is .Some(h) { return .Some(h) }
+        }
+    }
+    .None
+}
+
+priv fn schema_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    c.str_or("OTIO_SCHEMA", "")?
+}
+
+priv fn parse_video_track(track: std.json.Cursor, mut out: Vec<TimelineClip>) -> Result<bool, str> fails { std.json.Bad } {
+    let .Some(children) = track.opt_field("children")? else { return .Ok(true) }
+    let arr = children
+    while arr.next_elem()? is .Some(item) {
+        let sch = schema_of(item)?
+        if sch.starts_with("Gap.") { return .Err("video gaps are not representable in hollyblood.timeline.v1") }
+        if sch.starts_with("Transition.") { return .Err("OTIO transitions are not supported by hollyblood.timeline.v1") }
+        if !sch.starts_with("Clip.") { continue }
+        let (start, dur) = range_ms(item)?
+        if dur == 0u64 { return .Err("clip ${item.str_or("name", "")?} has no source_range duration") }
+        let url = media_url(item)?
+        let path = match file_url_to_path(url) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let clip = TimelineClip { source_path: path, start_ms: start, end_ms: start + dur, speed: clip_speed(item)? }
+        clip.id = item.str_or("name", "")?
+        if hb_meta(item)? is .Some(h) {
+            clip.id = h.str_or("id", clip.id)?
+            clip.mute = h.bool_or("mute", false)?
+        }
+        out.push(clip)
+    }
+    .Ok(true)
+}
+
+priv fn parse_audio_track(track: std.json.Cursor, mut out: Vec<AudioLayer>) -> Result<bool, str> fails { std.json.Bad } {
+    let .Some(children) = track.opt_field("children")? else { return .Ok(true) }
+    let pos: u64 = 0u64
+    let arr = children
+    while arr.next_elem()? is .Some(item) {
+        let sch = schema_of(item)?
+        let (_, dur) = range_ms(item)?
+        if sch.starts_with("Clip.") {
+            let url = media_url(item)?
+            let path = match file_url_to_path(url) {
+                .Ok(p) => p
+                .Err(e) => return .Err(e)
+            }
+            let layer = AudioLayer { source_path: path, offset_ms: pos }
+            layer.id = item.str_or("name", "")?
+            if hb_meta(item)? is .Some(h) {
+                layer.id = h.str_or("id", layer.id)?
+                layer.gain_db = h.f64_or("gain_db", 0.0)?
+                layer.duck_under_speech = h.bool_or("duck_under_speech", false)?
+            }
+            out.push(layer)
+        }
+        pos += dur
+    }
+    .Ok(true)
+}
+
+priv fn raw_str(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_lossy(c.raw()?)
+}
+
+priv fn apply_timeline_meta(root: std.json.Cursor, mut spec: TimelineSpec) -> Result<bool, str> fails { std.json.Bad } {
+    let .Some(h) = hb_meta(root)? else { return .Ok(true) }
+    spec.id = h.str_or("id", "")?
+    if h.opt_field("export")? is .Some(ex) {
+        spec.export = match try std.json.decode<ExportSpec>(raw_str(ex)?) {
+            .Ok(e) => e
+            .Err(_) => return .Err("invalid metadata.hollyblood.export")
+        }
+    }
+    if h.opt_field("captions")? is .Some(cap) {
+        spec.captions = match try std.json.decode<CaptionTrackSpec>(raw_str(cap)?) {
+            .Ok(c) => c
+            .Err(_) => return .Err("invalid metadata.hollyblood.captions")
+        }
+    }
+    .Ok(true)
+}
+
+priv fn otio_to_timeline_cursor(root: std.json.Cursor, default_output: str) -> Result<TimelineSpec, str> fails { std.json.Bad } {
+    if !schema_of(root)?.starts_with("Timeline.") { return .Err("not an OTIO Timeline document") }
+    let spec = TimelineSpec { export: ExportSpec { output_path: default_output.clone() } }
+    spec.title = root.str_or("name", "")?
+    if apply_timeline_meta(root, mut spec)? is .Err(e) { return .Err(e) }
+    let .Some(stack) = root.opt_field("tracks")? else { return .Err("OTIO timeline has no tracks") }
+    let .Some(tracks) = stack.opt_field("children")? else { return .Err("OTIO stack has no children") }
+    let clips: Vec<TimelineClip> = []
+    let layers: Vec<AudioLayer> = []
+    let video_tracks: u64 = 0u64
+    let arr = tracks
+    while arr.next_elem()? is .Some(t) {
+        let kind = t.str_or("kind", "Video")?
+        if kind == "Audio" {
+            if parse_audio_track(t, mut layers)? is .Err(e) { return .Err(e) }
+        } else {
+            video_tracks += 1u64
+            if video_tracks > 1u64 { return .Err("multiple video tracks need TimelineV2Spec (timeline.v1 supports one)") }
+            if parse_video_track(t, mut clips)? is .Err(e) { return .Err(e) }
+        }
+    }
+    spec.clips = clips
+    spec.audio_layers = layers
+    let _ = validate_timeline(spec)?
+    .Ok(spec)
+}
+
+/// Parses OpenTimelineIO JSON into a validated `TimelineSpec`. `default_output` is used when
+/// the document carries no `metadata.hollyblood.export`.
+pub fn otio_to_timeline(json: str, default_output: str) -> Result<TimelineSpec, str> {
+    let trimmed = json.trim()
+    if trimmed.is_empty() { return .Err("empty otio json") }
+    if trimmed.len() > MAX_OTIO_BYTES { return .Err("otio document exceeds 32 MiB cap") }
+    let cur = std.json.Cursor.new(trimmed)
+    try {
+        otio_to_timeline_cursor(cur, default_output)?
+    } catch {
+        std.json.Bad { .. } => .Err("invalid otio json")
+    }
+}
+
+/// Writes `spec` as a `.otio` file.
+pub fn write_otio_file(spec: TimelineSpec, path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !is_safe_media_path(path) || !path.lower().ends_with(".otio") { return .Err("otio path must be a safe *.otio path") }
+    let body = timeline_to_otio(spec)?
+    let wrote = try { std.sys.write_text(path, body)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return .Err("failed writing ${path}") }
+    .Ok(path.clone())
+}
+
+/// Reads and parses a `.otio` file.
+pub fn read_otio_file(path: str, default_output: str) -> Result<TimelineSpec, str> needs { std.sys.Fs } {
+    if !is_safe_media_path(path) { return .Err("unsafe otio path") }
+    if fs_file_size(path) > MAX_OTIO_BYTES { return .Err("otio document exceeds 32 MiB cap") }
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .Err("failed reading ${path}") }
+    otio_to_timeline(text, default_output)
+}

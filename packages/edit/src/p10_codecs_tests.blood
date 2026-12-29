@@ -1,0 +1,325 @@
+namespace hollyblood.edit
+
+priv const SAMPLE_ENCODERS: str = "Encoders:\n V..... = Video\n A..... = Audio\n ------\n V....D libx264              libx264 H.264\n V....D h264_videotoolbox    VideoToolbox H.264 Encoder\n V....D hevc_videotoolbox    VideoToolbox H.265 Encoder\n V....D h264_nvenc           NVIDIA NVENC H.264 encoder\n VFS... prores_ks            Apple ProRes (iCodec Pro)\n V....D libvpx-vp9           libvpx VP9\n A....D aac                  AAC (Advanced Audio Coding)\n"
+
+priv const INVERT_CUBE: str = "# invert LUT\nTITLE \"Invert Test\"\nLUT_3D_SIZE 2\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n1.0 1.0 1.0\n0.0 1.0 1.0\n1.0 0.0 1.0\n0.0 0.0 1.0\n1.0 1.0 0.0\n0.0 1.0 0.0\n1.0 0.0 0.0\n0.0 0.0 0.0\n"
+
+priv fn near(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 0.000001
+}
+
+test "p10_codecs: encoder list parsing, auto_hw selection per host, and deterministic libx264 fallback" {
+    let listed = parse_ffmpeg_encoder_list(SAMPLE_ENCODERS)
+    assert listed.len() == 6u64
+    assert listed[0u64] == "libx264"
+    assert !vec_has(listed.view_of(), "aac")
+    assert vec_has(listed.view_of(), "prores_ks")
+
+    let mac = EncoderCaps { host_os: "macos", listed: listed.clone(), working: ["h264_videotoolbox"] }
+    let .Ok(p_mac) = select_codec_profile("auto_hw", mac) else { assert false; return }
+    assert p_mac.encoder == "h264_videotoolbox"
+    assert p_mac.hardware
+    assert p_mac.fallback_reason.is_empty()
+    let vt_args = codec_profile_video_args(p_mac, 23u32, "fast")
+    assert vt_args.contains("-q:v")
+    assert vt_args.contains("54")
+
+    let linux = EncoderCaps { host_os: "linux", listed: listed.clone(), working: [] }
+    let .Ok(p_lin) = select_codec_profile("auto_hw", linux) else { assert false; return }
+    assert p_lin.encoder == "libx264"
+    assert !p_lin.hardware
+    assert p_lin.fallback_reason.contains("no working h264 hardware encoder on linux")
+    let x_args = codec_profile_video_args(p_lin, 23u32, "fast")
+    assert x_args.contains("-crf")
+    assert x_args.contains("23")
+    assert x_args.contains("fast")
+
+    let vaapi = EncoderCaps { host_os: "linux", listed: ["libx264", "h264_vaapi"], working: ["h264_vaapi"] }
+    let .Ok(p_va) = select_codec_profile("auto_hw", vaapi) else { assert false; return }
+    assert p_va.encoder == "h264_vaapi"
+    assert p_va.pre_input_args.contains(VAAPI_RENDER_NODE)
+    assert p_va.filter_suffix == "format=nv12,hwupload"
+    let trial = build_encoder_trial_args(p_va)
+    assert trial.contains("-vaapi_device")
+    assert trial.contains("null")
+    assert trial.contains("format=nv12,hwupload")
+
+    let nv = EncoderCaps { host_os: "linux", listed: listed.clone(), working: ["h264_nvenc"] }
+    let .Ok(p_nv) = select_codec_profile("auto_hw", nv) else { assert false; return }
+    assert codec_profile_video_args(p_nv, 21u32, "").contains("-cq")
+
+    assert select_codec_profile("h264_nvenc", linux).is_err()
+    assert select_codec_profile("divx", linux).is_err()
+    assert select_codec_profile("prores_4444", EncoderCaps { listed: ["libx264"] }).is_err()
+    let .Ok(hevc_fb) = select_codec_profile("hevc_auto_hw", linux) else { assert false; return }
+    assert hevc_fb.encoder == "libx264"
+}
+
+test "p10_codecs: ProRes 4444 and VP9 straight-alpha profiles carry alpha pix_fmts and matching containers" {
+    let caps = EncoderCaps { listed: parse_ffmpeg_encoder_list(SAMPLE_ENCODERS) }
+    let .Ok(pr) = select_codec_profile("prores_4444", caps) else { assert false; return }
+    assert pr.alpha
+    assert pr.container_ext == "mov"
+    let pr_args = codec_profile_video_args(pr, 23u32, "fast")
+    assert pr_args.contains("yuva444p10le")
+    assert pr_args.contains("4444")
+    assert codec_profile_audio_args(pr).contains("pcm_s16le")
+
+    let .Ok(vp) = select_codec_profile("vp9_alpha", caps) else { assert false; return }
+    assert vp.alpha
+    assert vp.container_ext == "webm"
+    let vp_args = codec_profile_video_args(vp, 23u32, "fast")
+    assert vp_args.contains("yuva420p")
+    assert vp_args.contains("-auto-alt-ref")
+    assert codec_profile_audio_args(vp).contains("libopus")
+    assert codec_profile_container_args(vp).is_empty()
+
+    let req = GradeExportRequest { input_path: "/tmp/in.mp4", output_path: "/tmp/out.mp4", codec: "vp9_alpha" }
+    assert build_grade_export_args(req, vp).is_err()
+    let req_ok = GradeExportRequest { input_path: "/tmp/in.mp4", output_path: "/tmp/out.webm", codec: "vp9_alpha" }
+    let .Ok((args, vf)) = build_grade_export_args(req_ok, vp) else { assert false; return }
+    assert vf == "format=yuva420p"
+    assert args.contains("/tmp/out.webm")
+}
+
+test "p10_lut: .cube parse, trilinear sampling, serialization round trip, and malformed rejection" {
+    let .Ok(inv) = parse_cube_lut(INVERT_CUBE) else { assert false; return }
+    assert inv.size == 2u32
+    assert inv.title == "Invert Test"
+    assert inv.data.len() == 24u64
+    let (r, g, b) = apply_cube_lut_rgb(inv, 0.25, 0.5, 0.75)
+    assert near(r, 0.75)
+    assert near(g, 0.5)
+    assert near(b, 0.25)
+    let (r2, _, _) = apply_cube_lut_rgb(inv, -3.0, 0.0, 0.0)
+    assert near(r2, 1.0)
+
+    let ident = identity_cube_lut(17u32)
+    assert ident.data.len() == 17u64 * 17u64 * 17u64 * 3u64
+    let (ir, ig, ib) = apply_cube_lut_rgb(ident, 0.3, 0.61, 0.9)
+    assert near(ir, 0.3)
+    assert near(ig, 0.61)
+    assert near(ib, 0.9)
+
+    let ident3 = identity_cube_lut(3u32)
+    let text = write_cube_lut(ident3)
+    assert text.contains("LUT_3D_SIZE 3")
+    assert text.contains("0.500000 0.000000 0.000000")
+    let .Ok(back) = parse_cube_lut(text) else { assert false; return }
+    assert back.size == 3u32
+    assert back.data == ident3.data
+
+    assert parse_cube_lut("LUT_1D_SIZE 4\n0 0 0\n").is_err()
+    assert parse_cube_lut("0.0 0.0 0.0\nLUT_3D_SIZE 2\n").is_err()
+    assert parse_cube_lut("LUT_3D_SIZE 2\n0 0 0\n").is_err()
+    assert parse_cube_lut("LUT_3D_SIZE 1\n0 0 0\n").is_err()
+    assert parse_cube_lut("LUT_3D_SIZE 300\n").is_err()
+    assert parse_cube_lut("LUT_3D_SIZE 2\nDOMAIN_MIN 1 1 1\nDOMAIN_MAX 0 0 0\n").is_err()
+    assert parse_cube_lut("LUT_3D_SIZE 2\nBOGUS_KEY 1\n").is_err()
+    assert parse_cube_lut("LUT_3D_SIZE 2\n0 0 nan_x\n").is_err()
+    assert parse_cube_lut("").is_err()
+}
+
+test "p10_grade: grade filter chain, neutral no-op, and unsafe LUT path / range rejection" {
+    assert build_color_grade_filter(ColorGradeSpec {}) == .Ok("")
+    let spec = ColorGradeSpec { lut_cube_path: "/tmp/look.cube", exposure: 0.5, contrast: 1.2, saturation: 0.8, temperature: 5600.0 }
+    let .Ok(f) = build_color_grade_filter(spec) else { assert false; return }
+    assert f.starts_with("lut3d=file=/tmp/look.cube:interp=tetrahedral,")
+    assert f.contains("exposure=exposure=0.5")
+    assert f.contains("eq=contrast=1.2:saturation=0.8")
+    assert f.contains("colortemperature=temperature=5600.0")
+
+    assert build_color_grade_filter(ColorGradeSpec { exposure: 5.0 }).is_err()
+    assert build_color_grade_filter(ColorGradeSpec { saturation: -0.1 }).is_err()
+    assert build_color_grade_filter(ColorGradeSpec { temperature: 100.0 }).is_err()
+    assert build_color_grade_filter(ColorGradeSpec { lut_interp: "cubic" }).is_err()
+    assert build_color_grade_filter(ColorGradeSpec { lut_cube_path: "/tmp/look.png" }).is_err()
+    assert build_color_grade_filter(ColorGradeSpec { lut_cube_path: "/tmp/a'b.cube" }).is_err()
+    assert build_color_grade_filter(ColorGradeSpec { lut_cube_path: "/tmp/x.cube,drawtext=text=pwn.cube" }).is_err()
+    assert build_color_grade_filter(ColorGradeSpec { lut_cube_path: "../../etc/look.cube" }).is_err()
+}
+
+test "p10_codecs_live: real FFmpeg .cube grade into ProRes 4444 / VP9 alpha (ffprobe pix_fmt) and auto_hw fallback" {
+    provide { std.sys.Host, NoCapsCacheEnv } {
+        let doc = media_doctor()
+        assert doc.ready
+        let td = std.r#test.TempDir.with_prefix("hb-p10-")?
+        defer { let _ = try td.close() }
+
+        let src = std.path.join(td.path(), "src.mp4")
+        let gen = run_ffmpeg_args([
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=0.5",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.5",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", src.clone(),
+        ], 30_000u64)
+        assert gen.ok
+
+        let lut_path = std.path.join(td.path(), "invert.cube")
+        std.sys.write_text(lut_path, INVERT_CUBE)?
+        assert load_cube_lut_file(lut_path).is_ok()
+
+        let caps = probe_encoder_caps(false)
+        assert vec_has(caps.listed.view_of(), "libx264")
+
+        if vec_has(caps.listed.view_of(), "prores_ks") {
+            let mov = std.path.join(td.path(), "graded.mov")
+            let r = export_graded(GradeExportRequest {
+                input_path: src.clone(),
+                output_path: mov.clone(),
+                codec: "prores_4444",
+                grade: ColorGradeSpec { lut_cube_path: lut_path.clone(), exposure: 0.25, saturation: 1.1 },
+            })
+            assert r.ok
+            assert r.filter.contains("lut3d=file=")
+            // ProRes 4444 is encoded from yuva444p10le; FFmpeg's native decoder reports it as 12-bit yuva444p12le.
+            let .Ok(pf) = probe_video_pix_fmt(mov, "") else { assert false; return }
+            assert pf.starts_with("yuva444p")
+        }
+
+        if vec_has(caps.listed.view_of(), "libvpx-vp9") {
+            let webm = std.path.join(td.path(), "alpha.webm")
+            let r2 = export_graded(GradeExportRequest { input_path: src.clone(), output_path: webm.clone(), codec: "vp9_alpha" })
+            assert r2.ok
+            assert probe_video_pix_fmt(webm, "libvpx-vp9") == .Ok("yuva420p")
+        }
+
+        let mp4 = std.path.join(td.path(), "auto.mp4")
+        let r3 = export_graded(GradeExportRequest { input_path: src.clone(), output_path: mp4.clone(), codec: "auto_hw" })
+        assert r3.ok
+        if !r3.profile.hardware {
+            assert r3.profile.encoder == "libx264"
+            assert !r3.profile.fallback_reason.is_empty()
+        }
+        if detect_host_os() == "macos" && r3.profile.hardware {
+            assert r3.profile.encoder == "h264_videotoolbox"
+        }
+
+        let bad = export_graded(GradeExportRequest {
+            input_path: src.clone(),
+            output_path: std.path.join(td.path(), "bad.mp4"),
+            grade: ColorGradeSpec { lut_cube_path: std.path.join(td.path(), "missing.cube") },
+        })
+        assert !bad.ok
+        assert bad.error.contains("LUT file not found")
+    }
+}
+
+priv fn ref_fmt6(v: f64) -> str {
+    let neg = v < 0.0
+    let scaled = std.f64.round(std.f64.abs(v) * 1000000.0).to_u64()
+    let whole = scaled / 1000000u64
+    let frac = scaled % 1000000u64
+    let fs = "${frac}"
+    let pad = ""
+    let k = fs.len()
+    while k < 6u64 {
+        pad = "${pad}0"
+        k += 1u64
+    }
+    let sign = if neg && scaled > 0u64 { "-" } else { "" }
+    "${sign}${whole}.${pad}${fs}"
+}
+
+priv fn ref_apply_cube_lut_rgb(lut: CubeLut, r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let n = lut.size.to_u64()
+    let xr = clamp01((r - lut.domain_min[0u64]) / (lut.domain_max[0u64] - lut.domain_min[0u64])) * (n - 1u64).to_f64()
+    let xg = clamp01((g - lut.domain_min[1u64]) / (lut.domain_max[1u64] - lut.domain_min[1u64])) * (n - 1u64).to_f64()
+    let xb = clamp01((b - lut.domain_min[2u64]) / (lut.domain_max[2u64] - lut.domain_min[2u64])) * (n - 1u64).to_f64()
+    let r0 = std.f64.floor(xr).to_u64()
+    let g0 = std.f64.floor(xg).to_u64()
+    let b0 = std.f64.floor(xb).to_u64()
+    let r1 = if r0 + 1u64 < n { r0 + 1u64 } else { r0 }
+    let g1 = if g0 + 1u64 < n { g0 + 1u64 } else { g0 }
+    let b1 = if b0 + 1u64 < n { b0 + 1u64 } else { b0 }
+    let tr = xr - r0.to_f64()
+    let tg = xg - g0.to_f64()
+    let tb = xb - b0.to_f64()
+    let out: Vec<f64> = []
+    let ch: u64 = 0u64
+    while ch < 3u64 {
+        let a000 = lut.data[((b0 * n + g0) * n + r0) * 3u64 + ch]
+        let a100 = lut.data[((b0 * n + g0) * n + r1) * 3u64 + ch]
+        let a010 = lut.data[((b0 * n + g1) * n + r0) * 3u64 + ch]
+        let a110 = lut.data[((b0 * n + g1) * n + r1) * 3u64 + ch]
+        let a001 = lut.data[((b1 * n + g0) * n + r0) * 3u64 + ch]
+        let a101 = lut.data[((b1 * n + g0) * n + r1) * 3u64 + ch]
+        let a011 = lut.data[((b1 * n + g1) * n + r0) * 3u64 + ch]
+        let a111 = lut.data[((b1 * n + g1) * n + r1) * 3u64 + ch]
+        let c00 = lerp(a000, a100, tr)
+        let c10 = lerp(a010, a110, tr)
+        let c01 = lerp(a001, a101, tr)
+        let c11 = lerp(a011, a111, tr)
+        out.push(lerp(lerp(c00, c10, tg), lerp(c01, c11, tg), tb))
+        ch += 1u64
+    }
+    (out[0u64], out[1u64], out[2u64])
+}
+
+test "10WH color_grade: push_fmt6, write_cube_lut, parse_cube_lut & apply_cube_lut_rgb bit-exact parity" {
+    // 1. Edge-case formatting parity (-0.0, rounding boundaries, negatives, multi-digit whole)
+    let edge_vals: [f64; 12] = [
+        0.0, -0.0, -0.0000001, -0.0000006, 0.0000004, 0.0000006,
+        0.9999996, -1.234567, 1.0, 12.345678, -42.000005, 1234.500001,
+    ]
+    for v in edge_vals {
+        let buf = std.bytes.Bytes.with_capacity(16u64)
+        push_fmt6(mut buf, v)
+        assert std.bytes.Bytes.into_str_lossy(move buf) == ref_fmt6(v)
+    }
+
+    // 2. write_cube_lut exact output including negative domain/values & multi-digit entries
+    let custom_lut = CubeLut {
+        title: "Edge Parity",
+        size: 2u32,
+        domain_min: [-0.5, -0.0, 0.0],
+        domain_max: [1.5, 12.345678, 1.0],
+        data: [
+            -0.0, -0.0000001, -0.0000006,
+            0.9999996, 12.345678, -1.234567,
+            0.000001, 0.5, 1.0,
+            0.123456, 0.654321, 0.0,
+            0.25, 0.75, 1.25,
+            -0.5, 0.0, 0.5,
+            0.333333, 0.666667, 0.999999,
+            1.0, 1.0, 1.0,
+        ],
+    }
+    let serialized = write_cube_lut(custom_lut.clone())
+    assert serialized.contains("DOMAIN_MIN -0.500000 0.000000 0.000000\n")
+    assert serialized.contains("DOMAIN_MAX 1.500000 12.345678 1.000000\n")
+    assert serialized.contains("0.000000 0.000000 -0.000001\n")
+    assert serialized.contains("1.000000 12.345678 -1.234567\n")
+
+    // 3. parse_cube_lut parity across CRLF, tabs, comments, scientific notation & >15-digit fallback
+    let messy = "# header comment\r\nTITLE \"Messy LUT\"\r\n\r\nLUT_3D_SIZE\t2\r\nDOMAIN_MIN -0.5 0.0 0.0\r\nDOMAIN_MAX 1.5 1.0 1.0\r\n  -0.0\t+0.1234567890123456789  1.5e-2  \r\n# mid comment\r\n0.125 0.250 -2.5E-1\r\n0.0 0.5 0.0\r\n1.0 0.5 0.0\r\n0.0 0.0 1.0\r\n1.0 0.0 1.0\r\n0.0 1.0 1.0\r\n1.0 1.0 1.0\r\n"
+    let .Ok(parsed) = parse_cube_lut(messy) else { assert false; return }
+    assert parsed.title == "Messy LUT"
+    assert parsed.size == 2u32
+    assert parsed.data[0u64].to_bits() == (std.num.parse_f64("-0.0")?).to_bits()
+    assert parsed.data[1u64].to_bits() == (std.num.parse_f64("+0.1234567890123456789")?).to_bits()
+    assert parsed.data[2u64].to_bits() == (std.num.parse_f64("1.5e-2")?).to_bits()
+    assert parsed.data[5u64].to_bits() == (std.num.parse_f64("-2.5E-1")?).to_bits()
+    assert parse_cube_lut("LUT_3D_SIZE 2\n0.0 0.0 0.0 0.0\n").is_err()
+    assert parse_cube_lut("LUT_3D_SIZE 2\n0.0 0.0\n").is_err()
+
+    // 4. apply_cube_lut_rgb 0-ULP bit-exact parity across default & custom domains
+    let probes: [(f64, f64, f64); 6] = [
+        (-1.0, 0.0, 2.0),
+        (0.0, 0.0, 0.0),
+        (0.25, 0.5, 0.75),
+        (0.333, 0.617, 0.912),
+        (1.0, 1.0, 1.0),
+        (1.5, 5.0, 0.5),
+    ]
+    let id5 = identity_cube_lut(5u32)
+    for (r, g, b) in probes {
+        let (gr, gg, gb) = apply_cube_lut_rgb(id5.clone(), r, g, b)
+        let (er, eg, eb) = ref_apply_cube_lut_rgb(id5.clone(), r, g, b)
+        assert gr.to_bits() == er.to_bits() && gg.to_bits() == eg.to_bits() && gb.to_bits() == eb.to_bits()
+
+        let (cr, cg, cb) = apply_cube_lut_rgb(custom_lut.clone(), r, g, b)
+        let (ecr, ecg, ecb) = ref_apply_cube_lut_rgb(custom_lut.clone(), r, g, b)
+        assert cr.to_bits() == ecr.to_bits() && cg.to_bits() == ecg.to_bits() && cb.to_bits() == ecb.to_bits()
+    }
+}

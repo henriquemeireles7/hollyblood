@@ -1,0 +1,225 @@
+/// Wet/dry voice cleanup: highpass + `afftdn` (or `arnndn` RNNoise) + optional de-esser on a wet
+/// branch, blended with the untouched dry signal (`0.0..1.0`) so room warmth is never destroyed,
+/// then BS.1770 two-pass loudness normalization.
+namespace hollyblood.edit
+
+pub const DEFAULT_VOICE_WET: f64 = 0.65
+
+/// Speech presence cleanup chain (matching `eddy.audio.denoise_eq_filter`):
+/// 80 Hz rumble cut, moderate FFT denoise with noise tracking (`nr=10:nf=-45:tn=1`),
+/// 300 Hz `-2 dB` boxiness cut, and 3 kHz `+2.5 dB` presence lift.
+pub const VOICE_PRESENCE_FILTER: str = "highpass=f=80,afftdn=nr=10:nf=-45:tn=1,equalizer=f=300:t=q:w=1:g=-2,equalizer=f=3000:t=q:w=1.2:g=2.5"
+
+/// Named voice cleanup presets.
+@derive(Copy, Eq, Show, std.Json)
+pub enum VoiceCleanPreset {
+    WetDryDefault,
+    VoicePresence,
+}
+
+/// Parses a voice cleanup preset name (case-insensitive, trimmed).
+pub fn parse_voice_clean_preset(name: str) -> Result<VoiceCleanPreset, str> {
+    let key = hollyblood.core.ascii_lower_trim(name)
+    match key {
+        "default" | "wet_dry_default" | "wetdrydefault" => .Ok(.WetDryDefault)
+        "voice_presence" | "voicepresence" | "presence" | "eddy" => .Ok(.VoicePresence)
+        _ => .Err("unsupported voice clean preset: ${name}")
+    }
+}
+
+/// Returns the voice-presence EQ filter chain matching `eddy.audio.denoise_eq_filter()`.
+pub fn voice_presence_eq_filter() -> str {
+    VOICE_PRESENCE_FILTER
+}
+
+/// Returns the FFmpeg audio filter chain for a named `VoiceCleanPreset`.
+pub fn build_voice_preset_filter(preset: VoiceCleanPreset) -> str {
+    match preset {
+        .WetDryDefault => "highpass=f=80,afftdn=nr=12.0:nf=-40,deesser=i=0.4:m=0.5:f=0.5"
+        .VoicePresence => VOICE_PRESENCE_FILTER
+    }
+}
+
+/// Builds the full voice-presence cleanup + `loudnorm` filter chain, using exact-text linear
+/// two-pass `loudnorm` when `measured` is `.Some(...)` or one-pass `loudnorm` when `.None`.
+pub fn build_voice_presence_cleanup_filter(
+    target: LoudnessTarget,
+    measured: Option<LoudnormText>,
+) -> Result<str, str> {
+    match measured {
+        .Some(m) => {
+            let ln = build_loudnorm_apply_filter_text(target, m)?
+            .Ok("${VOICE_PRESENCE_FILTER},${ln}")
+        }
+        .None => {
+            let _ = validate_loudnorm_params(target.target_lufs, target.true_peak_dbtp, target.lra)?
+            .Ok("${VOICE_PRESENCE_FILTER},loudnorm=I=${target.target_lufs}:TP=${target.true_peak_dbtp}:LRA=${target.lra}")
+        }
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VoiceCleanSpec {
+    pub input_path: str
+    pub output_path: str
+    pub wet: f64 = 0.65
+    pub highpass_hz: u32 = 80u32
+    pub denoise: str = "afftdn"
+    pub noise_reduction_db: f64 = 12.0
+    pub rnnoise_model_path: str = ""
+    pub deess: bool = true
+    pub normalize: bool = true
+    pub target_lufs: f64 = -14.0
+    pub preset: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VoiceCleanResult {
+    pub ok: bool = true
+    pub output_path: str = ""
+    pub wet: f64 = 0.0
+    pub filter: str = ""
+    pub normalized: bool = false
+    pub loudness: Option<LoudnessReport> = .None
+    pub file_bytes: u64 = 0u64
+}
+
+priv fn is_container_ok(path: str) -> bool {
+    let l = hollyblood.core.ascii_lower_trim(path)
+    l.ends_with(".mp4") || l.ends_with(".m4a") || l.ends_with(".mov") || l.ends_with(".mkv")
+}
+
+/// Validates the wet/dry blend, filter knobs, denoiser choice, and paths.
+pub fn validate_voice_clean_spec(spec: VoiceCleanSpec) -> Result<bool, str> {
+    if !is_safe_media_path(spec.input_path) || !is_safe_media_path(spec.output_path) { return .Err("unsafe path in voice_clean") }
+    if spec.input_path == spec.output_path { return .Err("output_path must differ from input_path") }
+    if !is_container_ok(spec.output_path) { return .Err("output_path must end in .mp4, .m4a, .mov, or .mkv") }
+    if !std.f64.is_finite(spec.wet) || spec.wet < 0.0 || spec.wet > 1.0 { return .Err("wet must be in [0.0, 1.0]") }
+    if spec.highpass_hz > 400u32 { return .Err("highpass_hz must be <= 400") }
+    if !std.f64.is_finite(spec.noise_reduction_db) || spec.noise_reduction_db < 0.01 || spec.noise_reduction_db > 97.0 {
+        return .Err("noise_reduction_db must be in [0.01, 97]")
+    }
+    if !std.f64.is_finite(spec.target_lufs) || spec.target_lufs < -40.0 || spec.target_lufs > -5.0 {
+        return .Err("target_lufs must be in [-40, -5]")
+    }
+    if !spec.preset.trim().is_empty() {
+        let _ = parse_voice_clean_preset(spec.preset)?
+    }
+    match spec.denoise {
+        "afftdn" | "none" => .Ok(true)
+        "arnndn" => {
+            if spec.rnnoise_model_path.is_empty() || !is_safe_ffmpeg_filter_path(spec.rnnoise_model_path) {
+                return .Err("arnndn requires a safe rnnoise_model_path (.rnnn)")
+            }
+            .Ok(true)
+        }
+        _ => .Err("denoise must be afftdn, arnndn, or none")
+    }
+}
+
+priv fn fmt_gain(v: f64) -> str {
+    let milli = std.f64.round(v * 1000.0).to_u64()
+    format_ms_seconds(milli)
+}
+
+priv fn build_wet_chain(spec: VoiceCleanSpec) -> str {
+    if !spec.preset.trim().is_empty() {
+        if parse_voice_clean_preset(spec.preset) is .Ok(.VoicePresence) {
+            return VOICE_PRESENCE_FILTER
+        }
+    }
+    let parts: Vec<str> = []
+    if spec.highpass_hz > 0u32 { parts.push("highpass=f=${spec.highpass_hz}") }
+    match spec.denoise {
+        "afftdn" => parts.push("afftdn=nr=${spec.noise_reduction_db}:nf=-40")
+        "arnndn" => parts.push("arnndn=m=${spec.rnnoise_model_path}")
+        _ => {}
+    }
+    if spec.deess { parts.push("deesser=i=0.4:m=0.5:f=0.5") }
+    if parts.is_empty() { return "anull" }
+    let out = ""
+    let i: u64 = 0u64
+    for p in parts {
+        if i > 0u64 { out.push(",") }
+        out.push(p)
+        i += 1u64
+    }
+    out
+}
+
+/// Builds the wet/dry `-filter_complex` graph (`[0:a]` -> `[aout]`). Blend weights are applied with
+/// `volume` + `amix normalize=0`, so `wet = 0` is the untouched signal and `wet = 1` is fully cleaned.
+pub fn build_voice_clean_filter(spec: VoiceCleanSpec) -> Result<str, str> {
+    let _ = validate_voice_clean_spec(spec)?
+    let wet = fmt_gain(spec.wet)
+    let dry = fmt_gain(1.0 - spec.wet)
+    let chain = build_wet_chain(spec)
+    .Ok("[0:a]aformat=sample_fmts=fltp,asplit=2[dry0][wet0];[dry0]volume=${dry}[dry1];[wet0]${chain},volume=${wet}[wet1];[dry1][wet1]amix=inputs=2:normalize=0:duration=first[aout]")
+}
+
+priv fn voice_post_args(has_video: bool, output: str) -> Vec<str> {
+    let post: Vec<str> = []
+    if has_video {
+        post.push("-map")
+        post.push("0:v:0")
+        post.push("-c:v")
+        post.push("copy")
+    }
+    post.push("-map")
+    post.push("[aout]")
+    post.push("-c:a")
+    post.push("aac")
+    post.push("-ar")
+    post.push("48000")
+    post.push("-b:a")
+    post.push("192k")
+    post.push("-movflags")
+    post.push("+faststart")
+    post.push(output.clone())
+    post
+}
+
+priv fn temp_clean_path(output: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let l = hollyblood.core.ascii_lower_trim(output)
+    let ext = if l.ends_with(".m4a") { "m4a" } else if l.ends_with(".mov") { "mov" } else if l.ends_with(".mkv") { "mkv" } else { "mp4" }
+    make_temp_file_path("vclean", ext)
+}
+
+/// Runs the wet/dry cleanup (video stream-copied) and, when `normalize`, a two-pass BS.1770
+/// `loudnorm` to `target_lufs`, returning the measured loudness report.
+pub fn voice_clean_media(
+    spec: VoiceCleanSpec,
+) -> Result<VoiceCleanResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let fc = build_voice_clean_filter(spec)?
+    if !fs_path_exists(spec.input_path) { return .Err("input file not found: ${spec.input_path}") }
+    let info = probe_media_info(spec.input_path)?
+    if !info.has_audio { return .Err("input has no audio stream to clean") }
+    let stage = if spec.normalize { temp_clean_path(spec.output_path)? } else { spec.output_path.clone() }
+    let res = run_ffmpeg_with_script(
+        ["-y", "-loglevel", "error", "-i", spec.input_path.clone()],
+        "-/filter_complex",
+        fc,
+        voice_post_args(info.has_video, stage).view_of(),
+        DEFAULT_FFMPEG_TIMEOUT_MS,
+    )
+    if !res.ok {
+        if spec.normalize { cleanup_temp_file(stage) }
+        return .Err("ffmpeg voice_clean failed: ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    let loud: Option<LoudnessReport> = if spec.normalize {
+        let rep = normalize_loudness(stage, spec.output_path, spec.target_lufs, MAX_TRUE_PEAK_DBTP, TARGET_LRA)
+        cleanup_temp_file(stage)
+        .Some(rep?)
+    } else {
+        .None
+    }
+    .Ok(VoiceCleanResult {
+        ok: true,
+        output_path: spec.output_path.clone(),
+        wet: spec.wet,
+        filter: fc,
+        normalized: spec.normalize,
+        loudness: loud,
+        file_bytes: fs_file_size(spec.output_path),
+    })
+}

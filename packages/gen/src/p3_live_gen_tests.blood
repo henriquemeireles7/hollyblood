@@ -1,0 +1,366 @@
+/// Phase 3 (fal.ai) tests: Armed live BYO-key HTTP transport over loopback mock server,
+/// async submit/poll state machine, 429 fallback routing, idempotency replay guard,
+/// SHA-256 local archival, and unified `fal` gateway catalog.
+namespace hollyblood.gen
+
+priv fn read_one_http_request(conn: std.os.Fd) -> Result<bloodkit.http.HttpRequest, str> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = try std.sys.Net.recv_upto(conn, mut buf, 16_384u64)
+    let .Ok(_) = chunk else { return .Err("recv failed") }
+    let raw = std.bytes.Bytes.into_str_lossy(move buf)
+    match bloodkit.http.parse_request(raw) {
+        .Ok(req) => .Ok(req)
+        .Err(_) => .Err("parse failed")
+    }
+}
+
+priv fn route_mock_p3_request(
+    req: bloodkit.http.HttpRequest,
+    port: u16,
+    mut poll_count: u32,
+) -> bloodkit.http.HttpResponse {
+    if req.path == "/sync/image" {
+        let auth = bloodkit.http.get_header(req, "authorization")
+        if !auth.starts_with("Bearer ") {
+            return bloodkit.http.error_response(401u16, "missing bearer auth")
+        }
+        return bloodkit.http.json_response(
+            200u16,
+            "{\"data\":[{\"url\":\"http://127.0.0.1:${port}/cdn/img1.png\"}]}",
+        )
+    }
+    if req.path == "/cdn/img1.png" {
+        return bloodkit.http.HttpResponse {
+            status: 200u16,
+            status_text: "OK",
+            content_type: "image/png",
+            body: "PNG_MOCK_PAYLOAD_SYNC_IMAGE_BYTES_001",
+        }
+    }
+    if req.path == "/async/video" {
+        let auth = bloodkit.http.get_header(req, "authorization")
+        if !auth.starts_with("Key ") {
+            return bloodkit.http.error_response(401u16, "fal requires Key auth")
+        }
+        return bloodkit.http.json_response(
+            200u16,
+            "{\"request_id\":\"fal-req-777\",\"status\":\"IN_QUEUE\",\"status_url\":\"http://127.0.0.1:${port}/async/status/fal-req-777\",\"response_url\":\"http://127.0.0.1:${port}/async/result/fal-req-777\"}",
+        )
+    }
+    if req.path == "/async/status/fal-req-777" {
+        poll_count += 1u32
+        if poll_count == 1u32 {
+            return bloodkit.http.json_response(200u16, "{\"status\":\"IN_QUEUE\"}")
+        }
+        if poll_count == 2u32 {
+            return bloodkit.http.json_response(200u16, "{\"status\":\"IN_PROGRESS\"}")
+        }
+        return bloodkit.http.json_response(200u16, "{\"status\":\"COMPLETED\"}")
+    }
+    if req.path == "/async/result/fal-req-777" {
+        return bloodkit.http.json_response(
+            200u16,
+            "{\"video\":{\"url\":\"http://127.0.0.1:${port}/cdn/vid777.mp4\"}}",
+        )
+    }
+    if req.path == "/cdn/vid777.mp4" {
+        return bloodkit.http.HttpResponse {
+            status: 200u16,
+            status_text: "OK",
+            content_type: "video/mp4",
+            body: "MP4_MOCK_PAYLOAD_ASYNC_VIDEO_777",
+        }
+    }
+    if req.path == "/rate-limit/primary" {
+        return bloodkit.http.error_response(429u16, "rate limit exceeded")
+    }
+    if req.path == "/fallback/bfl" {
+        let key_hdr = bloodkit.http.get_header(req, "x-key")
+        if key_hdr.is_empty() {
+            return bloodkit.http.error_response(401u16, "missing x-key")
+        }
+        return bloodkit.http.json_response(
+            200u16,
+            "{\"result\":{\"sample\":\"http://127.0.0.1:${port}/cdn/fb_img.png\"}}",
+        )
+    }
+    if req.path == "/cdn/fb_img.png" {
+        return bloodkit.http.HttpResponse {
+            status: 200u16,
+            status_text: "OK",
+            content_type: "image/png",
+            body: "PNG_MOCK_PAYLOAD_FALLBACK_BFL_002",
+        }
+    }
+    bloodkit.http.error_response(404u16, "unknown mock path: ${req.path}")
+}
+
+priv fn run_mock_p3_server(
+    listener: std.os.Fd,
+    port: u16,
+    max_requests: u64,
+) needs { std.sys.Net } {
+    let handled: u64 = 0u64
+    let poll_count: u32 = 0u32
+    while handled < max_requests {
+        let accepted = try std.sys.Net.accept(listener)
+        let .Ok(conn) = move accepted else { break }
+        defer std.sys.Net.close_quiet(move conn)
+        let resp = match read_one_http_request(conn) {
+            .Ok(req) => route_mock_p3_request(req, port, mut poll_count)
+            .Err(e) => bloodkit.http.error_response(400u16, e)
+        }
+        let _ = try bloodkit.http.write_response_to_fd(conn, resp)
+        let _ = try std.sys.Net.shutdown_write(conn)
+        handled += 1u64
+    }
+}
+
+test "p3: unified fal gateway catalog, async classifier, fallback ordering, and auth headers" {
+    assert list_adapters().len() == 16u64
+    let fal_img = find_adapter("fal", "fal-ai/flux-pro")
+    assert fal_img.is_some()
+    let fal_kling = find_adapter("fal", "fal-ai/kling-video")
+    assert fal_kling.is_some()
+    let fal_veo = find_adapter("fal", "fal-ai/veo3")
+    assert fal_veo.is_some()
+    let fal_music = find_adapter("fal", "fal-ai/minimax-music")
+    assert fal_music.is_some()
+
+    if fal_img is .Some(a) {
+        assert a.endpoint_url == "https://queue.fal.run/fal-ai/flux-pro"
+        assert a.auth_header == "Authorization"
+        assert a.vault_key_label == "hollyblood.fal.api_key"
+        assert a.env_var_name == "FAL_API_KEY"
+        assert is_async_adapter(a.clone())
+        assert build_auth_header_value(a, "secret_abc") == "Key secret_abc"
+    }
+    let openai_img = default_adapter_for_modality(.Image)
+    assert !is_async_adapter(openai_img.clone())
+    assert build_auth_header_value(openai_img, "tok_xyz") == "Bearer tok_xyz"
+
+    let bfl = find_adapter("bfl", "flux-pro-1.1")
+    if bfl is .Some(b) {
+        assert build_auth_header_value(b, "raw_bfl_key") == "raw_bfl_key"
+    }
+
+    let fbs = default_fallback_adapters(.Image, "openai")
+    assert fbs.len() == 3u64
+    assert fbs[0u64].provider == "bfl"
+    assert fbs[2u64].provider == "fal"
+
+    let pol = FallbackRoutePolicy {}
+    assert is_retriable_status(429u16, pol)
+    assert is_retriable_status(503u16, pol)
+    assert !is_retriable_status(400u16, pol)
+    assert !is_retriable_status(401u16, pol)
+}
+
+test "p3: async_job parsers and bounded exponential backoff cover fal, runway, kling, and google" {
+    let fal_sub = parse_async_submit_response(
+        "fal",
+        "{\"request_id\":\"req-1\",\"status\":\"IN_QUEUE\",\"status_url\":\"https://queue.fal.run/s\",\"response_url\":\"https://queue.fal.run/r\"}",
+    )
+    assert fal_sub is .Ok(h1) && h1.job_id == "req-1" && h1.state == "queued"
+
+    let kling_sub = parse_async_submit_response("kling", "{\"data\":{\"task_id\":\"kt-99\"}}")
+    assert kling_sub is .Ok(h2) && h2.job_id == "kt-99"
+
+    let goog_sub = parse_async_submit_response("google", "{\"name\":\"operations/veo-42\"}")
+    assert goog_sub is .Ok(h3) && h3.job_id == "operations/veo-42"
+
+    assert parse_async_poll_response("fal", "{\"status\":\"IN_QUEUE\"}") == (.Queued, "", "")
+    assert parse_async_poll_response("fal", "{\"status\":\"IN_PROGRESS\"}") == (.InProgress, "", "")
+    let (st_ok, u_ok, e_ok) = parse_async_poll_response("fal", "{\"status\":\"COMPLETED\",\"video\":{\"url\":\"https://cdn.example.com/v.mp4\"}}")
+    assert st_ok == .Completed && u_ok == "https://cdn.example.com/v.mp4" && e_ok.is_empty()
+    let (st_g, u_g, _) = parse_async_poll_response("google", "{\"done\":true,\"response\":{\"url\":\"https://cdn.example.com/g.mp4\"}}")
+    assert st_g == .Completed && u_g == "https://cdn.example.com/g.mp4"
+    let (st_f, _, e_f) = parse_async_poll_response("fal", "{\"status\":\"FAILED\",\"error\":\"quota hit\"}")
+    assert st_f == .Failed && e_f == "quota hit"
+
+    assert compute_poll_backoff_ms(0u32, 500u64, 5_000u64) == 500u64
+    assert compute_poll_backoff_ms(1u32, 500u64, 5_000u64) == 1_000u64
+    assert compute_poll_backoff_ms(2u32, 500u64, 5_000u64) == 2_000u64
+    assert compute_poll_backoff_ms(5u32, 500u64, 5_000u64) == 5_000u64
+    assert compute_poll_backoff_ms(30u32, 500u64, 5_000u64) == 5_000u64
+}
+
+test "p3: archive_bytes_verified writes atomic SHA-256 content-addressed file and rejects unsafe paths" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p3-arch-")?
+        defer { let _ = try td.close() }
+        let payload: [u8] = "HELLO_ARCHIVE_VERIFIED_BYTES"
+        let expected_sha = std.enc.hex_32(std.crypto.sha256(payload))
+        let res = archive_bytes_verified(
+            td.path(),
+            "png",
+            payload,
+            "image/png; charset=binary",
+            4i64,
+            "https://cdn.example.com/asset.png?api_key=leak_me_999",
+        )
+        assert res.is_ok()
+        if res is .Ok(a) {
+            assert a.sha256 == expected_sha
+            assert a.bytes == payload.len
+            assert a.mime_type == "image/png"
+            assert a.spent_cents == 4i64
+            assert a.local_path.ends_with("${expected_sha[0u64..16u64]}.png")
+            assert !a.source_url.contains("leak_me_999")
+            assert a.source_url.contains("[REDACTED]")
+        }
+        assert archive_bytes_verified("../escape", "png", payload, "image/png", 0i64, "").is_err()
+        assert archive_bytes_verified(td.path(), "../sh", payload, "image/png", 0i64, "").is_err()
+    }
+}
+
+test "p3: live loopback E2E covers sync image, 3-poll async video, 429 fallback, idempotency replay, and $0 default" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("hb-p3-live-")?
+        defer { let _ = try td.close() }
+        let vault_path = std.path.join(td.path(), "live_keys.bkv")
+        let archive_dir = std.path.join(td.path(), "archive")
+        let idem_db = std.path.join(td.path(), "idem.db")
+        let receipt_sync = std.path.join(td.path(), "sync_receipt.json")
+        let otel_path = std.path.join(td.path(), "live_otel.jsonl")
+        let pass = "hb-p3-vault-pass"
+        let openai_secret = "demo_openai_live_secret_8811"
+        let bfl_secret = "demo_bfl_fallback_secret_9922"
+        let fal_secret = "demo_fal_queue_secret_7733"
+
+        let store = bloodkit.vault.open_vault_with_iterations(vault_path.clone(), pass, 2_000u32)?
+        bloodkit.vault.put_secret(mut store, "hollyblood.openai.api_key", openai_secret.clone())?
+        bloodkit.vault.put_secret(mut store, "hollyblood.bfl.api_key", bfl_secret.clone())?
+        bloodkit.vault.put_secret(mut store, "hollyblood.fal.api_key", fal_secret.clone())?
+
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        // Expected HTTP requests served by loopback mock:
+        // 1) Sync image: POST /sync/image + GET /cdn/img1.png (2)
+        // 2) Async video: POST /async/video + 3x GET /async/status/fal-req-777 + GET /async/result/fal-req-777 + GET /cdn/vid777.mp4 (6)
+        // 3) 429 fallback: POST /rate-limit/primary (429) + POST /fallback/bfl + GET /cdn/fb_img.png (3)
+        // Total = 11 requests (idempotency replay & default dry-run make 0 HTTP calls!)
+        scope {
+            let srv = fork { run_mock_p3_server(listener, port, 11u64) }
+            let guard = SpendGuardPolicy.default_safe()
+
+            // 1. Sync image generation -> downloads, archives with SHA-256, charges 4c, leaks 0 secrets
+            let sync_req = GenRequest {
+                modality: .Image,
+                provider: "openai",
+                model: "gpt-image-1",
+                prompt: "Brutalist marble studio lamp",
+                idempotency_key: "p3-sync-001",
+                dry_run: false,
+                allow_live_spend: true,
+                max_cost_cents: 50i64,
+                output_path: receipt_sync.clone(),
+                vault_path: vault_path.clone(),
+                otel_log_path: otel_path.clone(),
+            }
+            let sync_opts = LiveTransportOptions {
+                timeout_ms: 5_000i64,
+                archive_dir: archive_dir.clone(),
+                allow_loopback_for_tests: true,
+                endpoint_override_for_tests: "http://127.0.0.1:${port}/sync/image",
+            }
+            let r1 = execute_generation_with_transport_opts(sync_req.clone(), mut guard, pass, idem_db.clone(), 10_000i64, sync_opts.clone())
+            assert r1.is_ok()
+            if r1 is .Ok(res) {
+                assert res.ok
+                assert res.mode == "live"
+                assert res.spent_cents == 4i64
+                assert guard.spent_session_cents == 4i64
+                assert !res.archived_path.is_empty()
+                let expected = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("PNG_MOCK_PAYLOAD_SYNC_IMAGE_BYTES_001").view_of()))
+                assert res.archived_sha256 == expected
+                assert !std.json.encode(res).contains(openai_secret)
+            }
+            let rec_txt = std.sys.Fs.read_text(receipt_sync) ?? ""
+            assert !rec_txt.contains(openai_secret)
+            assert rec_txt.contains("\"mode\":\"live\"")
+            let otel_txt = std.sys.Fs.read_text(otel_path) ?? ""
+            assert !otel_txt.is_empty() && !otel_txt.contains(openai_secret)
+
+            // 2. Duplicate idempotency key replay blocked at $0 additional spend (0 HTTP calls)
+            let dup = execute_generation_with_transport_opts(sync_req, mut guard, pass, idem_db.clone(), 11_000i64, sync_opts)
+            assert dup is .Ok(rd) && !rd.ok && rd.mode == "blocked" && rd.idempotency_status == "duplicate" && rd.spent_cents == 0i64
+            assert guard.spent_session_cents == 4i64
+
+            // 3. Async video generation via unified fal gateway across 3 polls (IN_QUEUE -> IN_PROGRESS -> COMPLETED)
+            let async_req = GenRequest {
+                modality: .Video,
+                provider: "fal",
+                model: "fal-ai/kling-video",
+                prompt: "Orbital camera over chrome prism",
+                duration_sec: 4.0,
+                idempotency_key: "p3-async-002",
+                dry_run: false,
+                allow_live_spend: true,
+                max_cost_cents: 100i64,
+                vault_path: vault_path.clone(),
+            }
+            let async_opts = LiveTransportOptions {
+                timeout_ms: 5_000i64,
+                max_poll_attempts: 10u32,
+                poll_base_ms: 5u64,
+                poll_max_ms: 20u64,
+                archive_dir: archive_dir.clone(),
+                allow_loopback_for_tests: true,
+                endpoint_override_for_tests: "http://127.0.0.1:${port}/async/video",
+            }
+            let r2 = execute_generation_with_transport_opts(async_req, mut guard, pass, idem_db.clone(), 12_000i64, async_opts)
+            assert r2.is_ok()
+            if r2 is .Ok(res2) {
+                assert res2.ok
+                assert res2.mode == "live"
+                assert res2.live_job_id == "fal-req-777"
+                assert res2.spent_cents == 48i64
+                assert guard.spent_session_cents == 52i64
+                let exp_vid = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("MP4_MOCK_PAYLOAD_ASYNC_VIDEO_777").view_of()))
+                assert res2.archived_sha256 == exp_vid
+                assert !std.json.encode(res2).contains(fal_secret)
+            }
+
+            // 4. 429 rate-limit triggers FallbackRoutePolicy -> secondary provider `bfl` succeeds & archives
+            let fb_req = GenRequest {
+                modality: .Image,
+                provider: "openai",
+                model: "gpt-image-1",
+                prompt: "Editorial glass cube",
+                idempotency_key: "p3-fb-003",
+                dry_run: false,
+                allow_live_spend: true,
+                max_cost_cents: 50i64,
+                vault_path: vault_path.clone(),
+            }
+            let fb_opts = LiveTransportOptions {
+                timeout_ms: 5_000i64,
+                archive_dir: archive_dir,
+                allow_loopback_for_tests: true,
+                endpoint_override_for_tests: "http://127.0.0.1:${port}/rate-limit/primary",
+            }
+            let r3 = execute_generation_with_transport_opts(fb_req, mut guard, pass, idem_db, 13_000i64, fb_opts)
+            assert r3.is_ok()
+            if r3 is .Ok(res3) {
+                assert res3.ok
+                assert res3.mode == "live"
+                assert res3.provider == "bfl"
+                assert res3.spent_cents == 4i64
+                assert guard.spent_session_cents == 56i64
+                let exp_fb = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("PNG_MOCK_PAYLOAD_FALLBACK_BFL_002").view_of()))
+                assert res3.archived_sha256 == exp_fb
+                assert !std.json.encode(res3).contains(bfl_secret)
+            }
+
+            // 5. Default GenRequest without --no-dry-run --allow-live-spend stays strictly dry_run at $0 spend
+            let def_req = GenRequest.default_for(.Image, "Default safe prompt")
+            let r4 = execute_generation(def_req, mut guard, pass, 14_000i64)
+            assert r4 is .Ok(res4) && res4.ok && res4.mode == "dry_run" && res4.spent_cents == 0i64
+            assert guard.spent_session_cents == 56i64
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}

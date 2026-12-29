@@ -1,0 +1,76 @@
+/// End-to-end offline CLI tests for `hollyblood motion fonts`, `plate`, and `compose`.
+namespace hollyblood.cli
+
+test "cli motion fonts, plate, and compose (PNG + MP4) produce verified outputs and block unsafe paths" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-cli-2d-")?
+        defer { let _ = try td.close() }
+
+        // 1. motion fonts lists real validated TTF/OTF system fonts & editorial pairings
+        let (c_fonts, out_fonts) = run_cli(["motion", "fonts"])
+        assert c_fonts == 0u8
+        assert out_fonts.contains("\"ok\":true")
+        assert out_fonts.contains("editorial_cinema")
+        assert out_fonts.contains("serif_italic")
+
+        // 2. motion plate renders a real bloodui straight-alpha PNG
+        let plate_png = std.path.join(td.path(), "lower_third.png")
+        let (c_plate, out_plate) = run_cli([
+            "motion", "plate",
+            "--template", "lower_third_card",
+            "--theme", "paper",
+            "--mode", "light",
+            "--title", "HOLLYBLOOD STUDIO",
+            "--subtitle", "Editorial Serif Italic",
+            "--badge", "PAPER",
+            "--width", "640",
+            "--height", "360",
+            "--transparent",
+            "--out", plate_png.clone(),
+        ])
+        assert c_plate == 0u8
+        assert out_plate.contains("\"template\":\"lower_third_card\"")
+        assert out_plate.contains("\"theme_preset\":\"paper\"")
+        let pinfo = bloodkit.visual.inspect_png_file(plate_png)?
+        assert pinfo.width == 640u32 && pinfo.height == 360u32
+
+        // 3. motion compose renders a single PNG frame when --frame or .png output is given
+        let comp_png = std.path.join(td.path(), "comp_frame.png")
+        let (c_cf, out_cf) = run_cli([
+            "motion", "compose",
+            "--title", "WAVE ONE",
+            "--subtitle", "Spring Composition",
+            "--width", "320",
+            "--height", "180",
+            "--fps", "10",
+            "--duration-frames", "12",
+            "--frame", "5",
+            "--out", comp_png.clone(),
+        ])
+        assert c_cf == 0u8
+        assert out_cf.contains("\"frame_idx\":5")
+        let cinfo = bloodkit.visual.inspect_png_file(comp_png)?
+        assert cinfo.width == 320u32 && cinfo.height == 180u32
+
+        // 4. motion compose renders a full Remotion-style H.264 MP4
+        let comp_mp4 = std.path.join(td.path(), "comp.mp4")
+        let (c_cm, out_cm) = run_cli([
+            "motion", "compose",
+            "--title", "HOLLYBLOOD",
+            "--subtitle", "Code Video Engine",
+            "--width", "320",
+            "--height", "180",
+            "--fps", "10",
+            "--duration-frames", "10",
+            "--out", comp_mp4.clone(),
+        ])
+        assert c_cm == 0u8
+        assert out_cm.contains("\"frame_count\":10")
+
+        // 5. Security guards reject unsafe paths on new subcommands
+        let (c_bad1, _) = run_cli(["motion", "plate", "--out", "../escape.png"])
+        assert c_bad1 == 1u8
+        let (c_bad2, _) = run_cli(["motion", "compose", "--out", "-y"])
+        assert c_bad2 == 1u8
+    }
+}

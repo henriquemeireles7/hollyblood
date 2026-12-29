@@ -1,0 +1,344 @@
+/// All 4 headless motion graphics templates (`animated_title`, `lower_third`,
+/// `product_reveal_3d`, `trailer`) driven by vendored MIT `anomalyco/bloodshot` easing & color
+/// and editorial serif-italic + condensed-display typography.
+namespace hollyblood.motion
+
+@derive(Copy)
+priv struct ScenePalette {
+    bg_top: Rgb
+    bg_bot: Rgb
+    accent: Rgb
+    fg: Rgb
+    fg_muted: Rgb
+    card_bg: Rgb
+}
+
+priv fn parse_hex_linear(hex: str, fallback: Rgb) -> Rgb {
+    let parsed: Option<Rgb> = try {
+        let c = bloodkit.visual.parse_hex_rgb(hex)?
+        Option.Some(srgb_u8_to_linear_rgb(c.r, c.g, c.b))
+    } catch {
+        bloodkit.visual.VisualError { .. } => Option.None
+    }
+    match parsed {
+        .Some(lin) => lin
+        .None => fallback
+    }
+}
+
+priv fn palette_from_spec(spec: MotionSceneSpec) -> ScenePalette {
+    let bg = parse_hex_linear(spec.bg_hex, Rgb.new(0.005, 0.008, 0.018))
+    let accent = parse_hex_linear(spec.accent_hex, Rgb.new(0.95, 0.06, 0.14))
+    let fg = parse_hex_linear(spec.fg_hex, Rgb.new(0.92, 0.94, 1.0))
+    let bg_top = lerp_linear_rgb(bg, accent, 0.09f32)
+    let bg_bot = Rgb.new(bg.r * 0.55f32, bg.g * 0.55f32, bg.b * 0.65f32)
+    let fg_muted = lerp_linear_rgb(bg, fg, 0.72f32)
+    let card_bg = lerp_linear_rgb(bg, fg, 0.08f32)
+    ScenePalette { bg_top, bg_bot, accent, fg, fg_muted, card_bg }
+}
+
+priv fn scale_px(base: i32, width: u32) -> i32 {
+    let v = (base * width.to_i32()) / 1280i32
+    if v < 1i32 { 1i32 } else { v }
+}
+
+priv fn hex_from_linear_rgb(c: Rgb) -> str {
+    let r = linear_to_srgb_u8(c.r)
+    let g = linear_to_srgb_u8(c.g)
+    let b = linear_to_srgb_u8(c.b)
+    rgb_u8_to_hex(r, g, b)
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+/// Formats an `(r, g, b)` byte triple into an uppercase `#RRGGBB` string.
+pub fn rgb_u8_to_hex(r: u8, g: u8, b: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(7u64)
+    out.push_byte('#')
+    out.push_byte(hex_nibble((r >> 4u8) & 0xFu8))
+    out.push_byte(hex_nibble(r & 0xFu8))
+    out.push_byte(hex_nibble((g >> 4u8) & 0xFu8))
+    out.push_byte(hex_nibble(g & 0xFu8))
+    out.push_byte(hex_nibble((b >> 4u8) & 0xFu8))
+    out.push_byte(hex_nibble(b & 0xFu8))
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "#000000" }
+}
+
+priv fn display_title_style(width: u32, size_base: i32, fg_hex: str, bg_hex: str, alpha: f32, align: TextAlign) -> TextStyle {
+    let sz = scale_px(size_base, width).to_f32()
+    TextStyle {
+        role: .CondensedDisplay,
+        font_size_px: sz,
+        letter_spacing_px: sz * 0.03f32,
+        line_height_mult: 1.15f32,
+        kerning: true,
+        fill_hex: fg_hex.clone(),
+        opacity: alpha,
+        stroke_hex: bg_hex.clone(),
+        stroke_width_px: std.f32.max(1.2f32, sz * 0.035f32),
+        shadow_dx: 0.0f32,
+        shadow_dy: std.f32.max(1.5f32, sz * 0.055f32),
+        shadow_blur: std.f32.max(1.5f32, sz * 0.05f32),
+        shadow_hex: "#000000",
+        shadow_opacity: 0.48f32,
+        align: align,
+    }
+}
+
+priv fn editorial_subtitle_style(width: u32, size_base: i32, fg_hex: str, alpha: f32, align: TextAlign) -> TextStyle {
+    let sz = scale_px(size_base, width).to_f32()
+    TextStyle {
+        role: .SerifItalic,
+        font_size_px: sz,
+        letter_spacing_px: sz * 0.01f32,
+        line_height_mult: 1.25f32,
+        kerning: true,
+        fill_hex: fg_hex.clone(),
+        opacity: alpha,
+        stroke_hex: "",
+        stroke_width_px: 0.0f32,
+        shadow_dx: 0.0f32,
+        shadow_dy: std.f32.max(1.0f32, sz * 0.045f32),
+        shadow_blur: std.f32.max(1.0f32, sz * 0.04f32),
+        shadow_hex: "#000000",
+        shadow_opacity: 0.36f32,
+        align: align,
+    }
+}
+
+priv fn draw_badge_pill(
+    mut fb: FrameBuffer,
+    x: i32,
+    y: i32,
+    badge: str,
+    width: u32,
+    pal: ScenePalette,
+    fg_hex: str,
+    alpha: f32,
+) {
+    if badge.is_empty() || alpha <= 0.01f32 { return }
+    let badge_style = TextStyle {
+        role: .CondensedDisplay,
+        font_size_px: scale_px(18i32, width).to_f32(),
+        letter_spacing_px: scale_px(1i32, width).to_f32(),
+        fill_hex: fg_hex.clone(),
+        opacity: alpha,
+        align: .Left,
+    }
+    let (tw, th) = measure_styled_text(badge, badge_style)
+    let pad_x = scale_px(16i32, width)
+    let pad_y = scale_px(8i32, width)
+    let pill_w = tw + pad_x * 2i32
+    let pill_h = th + pad_y * 2i32
+    fill_rounded_rect(mut fb, x, y, pill_w, pill_h, pill_h / 2i32, rgba_from_linear(pal.accent, alpha))
+    draw_styled_text(mut fb, x + pad_x, y + pad_y, badge, badge_style)
+}
+
+priv fn render_studio_backdrop(width: u32, height: u32, pal: ScenePalette, t01: f32, seed: u64) -> FrameBuffer {
+    let fb = FrameBuffer.new_gradient_v(width, height, pal.bg_top, pal.bg_bot)
+    let drift = ease_at(Ease.whip(), t01)
+    let seed_off = ((seed % 97u64).to_f32() / 97.0f32 - 0.5f32) * 0.16f32
+    let orb_x = ((0.74f32 + seed_off - 0.18f32 * drift) * width.to_f32()).to_i32()
+    let orb_y = ((0.26f32 + 0.08f32 * smoother(t01)) * height.to_f32()).to_i32()
+    let orb_r = scale_px(170i32, width)
+    fill_circle(mut fb, orb_x, orb_y, orb_r, rgba_from_linear(pal.accent, 0.11f32))
+    fill_circle(mut fb, orb_x, orb_y, (orb_r * 2i32) / 3i32, rgba_from_linear(pal.accent, 0.08f32))
+    let line_y = (height.to_i32() * 88i32) / 100i32
+    let line_w = (width.to_f32() * ease_at(Ease.snap(), t01)).to_i32()
+    fill_rect(mut fb, 0i32, line_y, line_w, scale_px(2i32, width), rgba_from_linear(pal.accent, 0.35f32))
+    fb
+}
+
+/// Template 1: `animated_title` — kinetic studio title card with eased accent bar & editorial typography.
+priv fn render_animated_title_frame(spec: MotionSceneSpec, t01: f32, pal: ScenePalette) -> FrameBuffer {
+    let fb = render_studio_backdrop(spec.width, spec.height, pal, t01, spec.seed)
+    let w = spec.width
+    let h = spec.height
+    let enter_bar = ease_at(Ease.snap(), clamp01(t01 * 2.2f32))
+    let enter_title = ease_at(Ease.glide(), clamp01((t01 - 0.08f32) * 2.0f32))
+    let enter_sub = ease_at(Ease.snap(), clamp01((t01 - 0.22f32) * 2.1f32))
+    let fade_out = 1.0f32 - ease_at(Ease.exit(), clamp01((t01 - 0.86f32) / 0.14f32))
+    let alpha = smoother(clamp01(t01 * 5.0f32)) * fade_out
+    let muted_hex = hex_from_linear_rgb(pal.fg_muted)
+
+    let left_x = scale_px(96i32, w)
+    let center_y = (h.to_i32() * 40i32) / 100i32
+
+    draw_badge_pill(mut fb, left_x, center_y - scale_px(76i32, w), spec.badge, w, pal, spec.fg_hex, alpha * enter_bar)
+
+    let bar_h = (scale_px(150i32, w).to_f32() * enter_bar).to_i32()
+    fill_rounded_rect(
+        mut fb,
+        left_x - scale_px(24i32, w),
+        center_y - scale_px(8i32, w),
+        scale_px(8i32, w),
+        bar_h,
+        scale_px(4i32, w),
+        rgba_from_linear(pal.accent, alpha),
+    )
+
+    let title_st = display_title_style(w, 72i32, spec.fg_hex, spec.bg_hex, alpha * enter_title, .Left)
+    let slide_title = ((1.0f32 - enter_title) * scale_px(56i32, w).to_f32()).to_i32()
+    draw_styled_text(mut fb, left_x, center_y + slide_title, spec.title, title_st)
+
+    let (_, th) = measure_styled_text(spec.title, title_st)
+    let rule_w = (scale_px(320i32, w).to_f32() * enter_sub).to_i32()
+    fill_gradient_h(
+        mut fb,
+        left_x,
+        center_y + th + scale_px(18i32, w),
+        rule_w,
+        scale_px(5i32, w),
+        pal.accent,
+        pal.fg,
+    )
+
+    let sub_st = editorial_subtitle_style(w, 34i32, muted_hex, alpha * enter_sub, .Left)
+    let slide_sub = ((1.0f32 - enter_sub) * scale_px(32i32, w).to_f32()).to_i32()
+    draw_styled_text(mut fb, left_x, center_y + th + scale_px(36i32, w) + slide_sub, spec.subtitle, sub_st)
+    fb
+}
+
+/// Draws the broadcast lower-third overlay onto an existing framebuffer.
+priv fn draw_lower_third_overlay(mut fb: FrameBuffer, spec: MotionSceneSpec, t01: f32, pal: ScenePalette) {
+    let w = spec.width
+    let h = spec.height
+    let slide_in = ease_at(Ease.snap(), clamp01(t01 * 2.5f32))
+    let slide_out = ease_at(Ease.exit(), clamp01((t01 - 0.84f32) / 0.16f32))
+    let vis = slide_in * (1.0f32 - slide_out)
+    if vis <= 0.01f32 { return }
+
+    let muted_hex = hex_from_linear_rgb(pal.fg_muted)
+    let card_w = scale_px(640i32, w)
+    let card_h = scale_px(148i32, w)
+    let margin_x = scale_px(64i32, w)
+    let card_x = margin_x - ((1.0f32 - vis) * (card_w + margin_x).to_f32()).to_i32()
+    let card_y = h.to_i32() - card_h - scale_px(54i32, w)
+
+    fill_rounded_rect(mut fb, card_x, card_y, card_w, card_h, scale_px(14i32, w), rgba_from_linear(pal.card_bg, 0.90f32 * vis))
+    fill_rounded_rect(mut fb, card_x, card_y, scale_px(10i32, w), card_h, scale_px(5i32, w), rgba_from_linear(pal.accent, vis))
+
+    let inner_x = card_x + scale_px(28i32, w)
+    draw_badge_pill(mut fb, inner_x, card_y + scale_px(14i32, w), spec.badge, w, pal, spec.fg_hex, vis)
+    let title_st = display_title_style(w, 40i32, spec.fg_hex, spec.bg_hex, vis, .Left)
+    draw_styled_text(mut fb, inner_x, card_y + scale_px(56i32, w), spec.title, title_st)
+    let sub_st = editorial_subtitle_style(w, 24i32, muted_hex, vis, .Left)
+    draw_styled_text(mut fb, inner_x, card_y + scale_px(104i32, w), spec.subtitle, sub_st)
+}
+
+/// Template 2: `lower_third` — broadcast lower-third sliding cleanly over a studio canvas.
+priv fn render_lower_third_frame(spec: MotionSceneSpec, t01: f32, pal: ScenePalette) -> FrameBuffer {
+    let fb = render_studio_backdrop(spec.width, spec.height, pal, t01, spec.seed)
+    draw_lower_third_overlay(mut fb, spec, t01, pal)
+    fb
+}
+
+/// Template 3: `product_reveal_3d` — 3D orbital beveled monolith + podium + editorial title overlay.
+priv fn render_product_reveal_3d_frame(spec: MotionSceneSpec, t01: f32, pal: ScenePalette) -> FrameBuffer {
+    let fb = render_studio_backdrop(spec.width, spec.height, pal, t01, spec.seed)
+    render_product_scene_3d(mut fb, t01, spec.camera_orbit_deg, pal.accent, pal.bg_bot, pal.fg)
+
+    let w = spec.width
+    let h = spec.height
+    let muted_hex = hex_from_linear_rgb(pal.fg_muted)
+    let reveal = ease_at(Ease.snap(), clamp01((t01 - 0.12f32) * 2.2f32))
+    let pad_x = scale_px(64i32, w)
+    let base_y = h.to_i32() - scale_px(154i32, w)
+    let shift_y = ((1.0f32 - reveal) * scale_px(26i32, w).to_f32()).to_i32()
+    draw_badge_pill(mut fb, pad_x, base_y - scale_px(46i32, w) + shift_y, spec.badge, w, pal, spec.fg_hex, reveal)
+    let title_st = display_title_style(w, 50i32, spec.fg_hex, spec.bg_hex, reveal, .Left)
+    draw_styled_text(mut fb, pad_x, base_y + shift_y, spec.title, title_st)
+    let sub_st = editorial_subtitle_style(w, 26i32, muted_hex, reveal, .Left)
+    draw_styled_text(mut fb, pad_x, base_y + scale_px(58i32, w) + shift_y, spec.subtitle, sub_st)
+    fb
+}
+
+/// Closing CTA card used for the final beat (85%..100%) of the `trailer` template.
+priv fn render_trailer_cta_frame(spec: MotionSceneSpec, beat_t: f32, pal: ScenePalette) -> FrameBuffer {
+    let fb = render_studio_backdrop(spec.width, spec.height, pal, beat_t, spec.seed + 7u64)
+    let w = spec.width
+    let h = spec.height
+    let muted_hex = hex_from_linear_rgb(pal.fg_muted)
+    let pop = ease_at(Ease.BackOut, clamp01(beat_t * 2.2f32))
+    let alpha = smoother(clamp01(beat_t * 3.5f32))
+
+    let title_st = display_title_style(w, 64i32, spec.fg_hex, spec.bg_hex, alpha, .Center)
+    let (tw, th) = measure_styled_text(spec.title, title_st)
+    let cx = w.to_i32() / 2i32
+    let ty = (h.to_i32() - th) / 2i32 - scale_px(26i32, w)
+    let bar_w = ((tw.to_f32() * 0.72f32) * clamp01(pop)).to_i32()
+    fill_rounded_rect(
+        mut fb,
+        cx - bar_w / 2i32,
+        ty - scale_px(24i32, w),
+        bar_w,
+        scale_px(6i32, w),
+        scale_px(3i32, w),
+        rgba_from_linear(pal.accent, alpha),
+    )
+    draw_styled_text(mut fb, cx, ty, spec.title, title_st)
+    let sub_st = editorial_subtitle_style(w, 32i32, muted_hex, alpha, .Center)
+    draw_styled_text(mut fb, cx, ty + th + scale_px(22i32, w), spec.subtitle, sub_st)
+    draw_line(
+        mut fb,
+        cx - bar_w / 2i32,
+        ty + th + scale_px(68i32, w),
+        cx + bar_w / 2i32,
+        ty + th + scale_px(68i32, w),
+        scale_px(3i32, w),
+        rgba_from_linear(pal.accent, alpha * 0.8f32),
+    )
+    fb
+}
+
+/// Template 4: `trailer` — 4-beat multi-scene edit with smooth crossfade transitions:
+///   0-25% animated title hook, 25-65% 3D product reveal, 65-85% 3D + lower-third, 85-100% CTA.
+priv fn render_trailer_frame(spec: MotionSceneSpec, t01: f32, pal: ScenePalette) -> FrameBuffer {
+    if t01 < 0.25f32 {
+        let local = remap_clamped(t01, 0.0f32, 0.25f32, 0.0f32, 1.0f32)
+        let a = render_animated_title_frame(spec, local, pal)
+        if t01 > 0.21f32 {
+            let mix = smoother(remap_clamped(t01, 0.21f32, 0.25f32, 0.0f32, 1.0f32))
+            let b = render_product_reveal_3d_frame(spec, 0.0f32, pal)
+            return crossfade_buffers(a, b, mix)
+        }
+        return a
+    }
+    if t01 < 0.65f32 {
+        let local = remap_clamped(t01, 0.25f32, 0.65f32, 0.0f32, 0.72f32)
+        return render_product_reveal_3d_frame(spec, local, pal)
+    }
+    if t01 < 0.85f32 {
+        let orbit_t = remap_clamped(t01, 0.25f32, 0.85f32, 0.0f32, 1.0f32)
+        let lt_t = remap_clamped(t01, 0.65f32, 0.85f32, 0.0f32, 1.0f32)
+        let fb = render_studio_backdrop(spec.width, spec.height, pal, orbit_t, spec.seed)
+        render_product_scene_3d(mut fb, orbit_t, spec.camera_orbit_deg, pal.accent, pal.bg_bot, pal.fg)
+        draw_lower_third_overlay(mut fb, spec, lt_t, pal)
+        if t01 > 0.81f32 {
+            let mix = smoother(remap_clamped(t01, 0.81f32, 0.85f32, 0.0f32, 1.0f32))
+            let cta = render_trailer_cta_frame(spec, 0.0f32, pal)
+            return crossfade_buffers(fb, cta, mix)
+        }
+        return fb
+    }
+    let cta_t = remap_clamped(t01, 0.85f32, 1.0f32, 0.0f32, 1.0f32)
+    render_trailer_cta_frame(spec, cta_t, pal)
+}
+
+/// Renders a single deterministic RGBA frame for the validated `spec` and `frame_idx`.
+pub fn render_template_frame(spec: MotionSceneSpec, tmpl: MotionTemplate, frame_idx: u64, total_frames: u64) -> FrameBuffer {
+    let t01 = if total_frames <= 1u64 {
+        0.0f32
+    } else {
+        clamp01(frame_idx.to_f32() / (total_frames - 1u64).to_f32())
+    }
+    let pal = palette_from_spec(spec)
+    match tmpl {
+        MotionTemplate.AnimatedTitle => render_animated_title_frame(spec, t01, pal)
+        MotionTemplate.LowerThird => render_lower_third_frame(spec, t01, pal)
+        MotionTemplate.ProductReveal3D => render_product_reveal_3d_frame(spec, t01, pal)
+        MotionTemplate.Trailer => render_trailer_frame(spec, t01, pal)
+    }
+}

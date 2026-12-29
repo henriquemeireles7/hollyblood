@@ -1,0 +1,126 @@
+namespace hollyblood.motion
+
+/// A snapshot replaces the previous lines at a local frame or a named global cue.
+/// highlight is one-based (0 means no focus), scroll counts whole rows.
+@derive(std.Json, Eq, Show)
+pub struct CodeDiffStep {
+    pub frame: u64 = 0u64
+    pub at: str = ""
+    pub offset_ms: i64 = 0i64
+    pub lines: Vec<str> = []
+    pub highlight: u64 = 0u64
+    pub scroll: u64 = 0u64
+}
+
+priv fn validate_code_steps(seq: SequenceSpec) -> Result<bool, str> {
+    let code = hollyblood.core.ascii_lower_trim(seq.kind) == "code_diff"
+    if code != !seq.steps.is_empty() || seq.steps.len() > 64u64 { return .Err("code_diff requires 1..64 steps") }
+    let next = 0u64
+    for step in seq.steps {
+        if step.frame < next || step.frame >= seq.duration_in_frames { return .Err("code steps must increase inside the sequence") }
+        next = step.frame + 1u64
+        if step.lines.len() > 96u64 || step.highlight > step.lines.len() || step.scroll > step.lines.len() {
+            return .Err("invalid code line count, highlight or scroll")
+        }
+        for line in step.lines {
+            if line.len() > 384u64 || has_xml_ctrl_byte(line) { return .Err("invalid or oversized code line") }
+        }
+    }
+    .Ok(true)
+}
+
+priv fn matched_line(lines: [str], row: u64, other: [str]) -> Option<u64> {
+    let occurrence = 0u64
+    let i = 0u64
+    while i < row {
+        if lines[i] == lines[row] { occurrence += 1u64 }
+        i += 1u64
+    }
+    i = 0u64
+    while i < other.len {
+        if lines[row] == other[i] {
+            if occurrence == 0u64 { return .Some(i) }
+            occurrence -= 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn code_text(mut out: std.bytes.Bytes, line: str, pal: bloodui.themes.ThemePalette) {
+    if line.trim().starts_with("//") {
+        out.push_str("<tspan fill=\"${pal.text_muted}\">")
+        push_safe_xml_text(mut out, line)
+        out.push_str("</tspan>")
+        return
+    }
+    let space = false
+    for part in line.split(" ") {
+        if space { out.push_byte(' ') }
+        space = true
+        match part {
+            "fn" | "let" | "const" | "if" | "return" | "pub" | "for" | "in" | "while" | "import" | "def" | "class" => {
+                out.push_str("<tspan fill=\"${pal.accent_text}\">${part}</tspan>")
+            }
+            _ => push_safe_xml_text(mut out, part)
+        }
+    }
+}
+
+priv fn code_line(mut out: std.bytes.Bytes, pal: bloodui.themes.ThemePalette, line: str, pos: f64, opacity: f64, size: f64, focus: bool) {
+    if opacity <= 0.0 { return }
+    let y = pos * size * 1.5 + size
+    let weight = if focus { "bold" } else { "normal" }
+    out.push_str("<text xml:space=\"preserve\" x=\"0\" y=\"${y}\" opacity=\"${opacity}\" font-weight=\"${weight}\">")
+    code_text(mut out, line, pal)
+    out.push_str("</text>")
+}
+
+priv fn code_rows(mut out: std.bytes.Bytes, prev: CodeDiffStep, next: CodeDiffStep, t: f64, size: f64, pal: bloodui.themes.ThemePalette) {
+    let scroll = (1.0 - t) * prev.scroll.to_f64() + t * next.scroll.to_f64()
+    let i = 0u64
+    while i < prev.lines.len() && t < 1.0 {
+        if matched_line(prev.lines.view_of(), i, next.lines.view_of()) is .None {
+            code_line(mut out, pal, prev.lines[i], i.to_f64() - scroll - t * 0.4, 1.0 - t, size, false)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < next.lines.len() {
+        let focused = next.highlight == i + 1u64
+        let strength = if focused || next.highlight == 0u64 { 1.0 } else { 0.84 }
+        let (start, alpha) = match matched_line(next.lines.view_of(), i, prev.lines.view_of()) {
+            .Some(j) => (j.to_f64(), 1.0f64)
+            .None => (i.to_f64() + 0.4, t)
+        }
+        let pos = start * (1.0 - t) + i.to_f64() * t - scroll
+        code_line(mut out, pal, next.lines[i], pos, alpha * strength, size, focused)
+        i += 1u64
+    }
+}
+
+priv fn push_code_svg(mut out: std.bytes.Bytes, comp: CompositionSpec, seq: SequenceSpec, local: u64, alpha: f32, idx: u64) {
+    if seq.steps.is_empty() || local < seq.steps[0u64].frame { return }
+    let n = 0u64
+    while n + 1u64 < seq.steps.len() && seq.steps[n + 1u64].frame <= local { n += 1u64 }
+    let next = seq.steps[n]
+    let prev = if n > 0u64 { seq.steps[n - 1u64].clone() } else { CodeDiffStep {} }
+    let p = std.num.clamp<f64>((local - next.frame).to_f64() * 3.0 / comp.fps.to_f64(), 0.0, 1.0)
+    let t = if n == 0u64 { 1.0 } else { p * p * (3.0 - 2.0 * p) }
+    let pal = sequence_palette(seq)
+    let x = seq.x_pct * comp.width.to_f64()
+    let y = seq.y_pct * comp.height.to_f64()
+    let w = if seq.width_px > 0.0 { seq.width_px } else { comp.width.to_f64() - x }
+    let h = if seq.height_px > 0.0 { seq.height_px } else { comp.height.to_f64() - y }
+    out.push_str("<g transform=\"translate(${x} ${y})\" opacity=\"${alpha}\"><clipPath id=\"code${idx}\"><rect width=\"${w}\" height=\"${h}\"/></clipPath>")
+    out.push_str("<g clip-path=\"url(#code${idx})\" font-family=\"Liberation Mono,monospace\" font-size=\"${seq.font_size_px}\" fill=\"${pal.text}\"><rect width=\"${w}\" height=\"${h}\" fill=\"${pal.bg}\"/>")
+    code_rows(mut out, prev, next, t, seq.font_size_px, pal)
+    out.push_str("</g></g>")
+}
+
+priv fn sequence_palette(seq: SequenceSpec) -> bloodui.themes.ThemePalette {
+    match resolve_plate_theme(seq.theme_preset, seq.theme_mode) {
+        .Ok((_, pal, _)) => pal
+        .Err(_) => bloodui.themes.preset_tokens(.Obsidian).dark
+    }
+}

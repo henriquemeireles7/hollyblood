@@ -1,0 +1,146 @@
+/// `hollyblood schema [<kind>]` prints the hand-written JSON Schema for a spec kind (or lists the
+/// kinds); `hollyblood validate <kind> --spec <file>` checks a spec without rendering or ffmpeg.
+/// Structural errors carry RFC 6901 pointers; the kind's own decoder and semantic validator then
+/// run, so `ok:true` means the consuming command would accept the spec.
+namespace hollyblood.cli
+
+pub const SPEC_KINDS: str = "timeline|timeline-v2|composition|storyboard|series|ad-kit"
+
+@derive(std.Json, Eq, Show)
+pub struct SpecKindInfo {
+    pub kind: str = ""
+    pub command: str = ""
+    pub schema_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SpecKindsPayload {
+    pub ok: bool = true
+    pub dialect: str = ""
+    pub kinds: Vec<SpecKindInfo> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SpecValidPayload {
+    pub ok: bool = true
+    pub kind: str = ""
+    pub command: str = ""
+    pub errors: Vec<hollyblood.core.SpecIssue> = []
+    pub warnings: Vec<hollyblood.core.SpecIssue> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SpecInvalidPayload {
+    pub ok: bool = false
+    pub error_code: str = "invalid_spec"
+    pub error: str = ""
+    pub kind: str = ""
+    pub errors: Vec<hollyblood.core.SpecIssue> = []
+    pub warnings: Vec<hollyblood.core.SpecIssue> = []
+    pub truncated: bool = false
+}
+
+priv fn spec_kind_list() -> Vec<str> {
+    ["timeline", "timeline-v2", "composition", "storyboard", "series", "ad-kit"]
+}
+
+/// The command that consumes a spec kind, or empty for an unknown kind.
+pub fn spec_kind_command(kind: str) -> str {
+    match kind {
+        "timeline" => "edit export --spec"
+        "timeline-v2" => "edit export-v2 --spec"
+        "composition" => "motion compose|render --spec"
+        "storyboard" => "storyboard --spec"
+        "series" => "series plan|render --spec"
+        "ad-kit" => "edit ad-kit --spec"
+        _ => ""
+    }
+}
+
+/// The JSON Schema document for a spec kind, or empty for an unknown kind.
+pub fn spec_kind_schema(kind: str) -> str {
+    match kind {
+        "timeline" => hollyblood.edit.timeline_json_schema()
+        "timeline-v2" => hollyblood.edit.timeline_v2_json_schema()
+        "composition" => hollyblood.motion.composition_json_schema()
+        "storyboard" => hollyblood.gen.storyboard_json_schema()
+        "series" => series_json_schema()
+        "ad-kit" => hollyblood.edit.ad_kit_json_schema()
+        _ => ""
+    }
+}
+
+priv fn spec_kind_check(kind: str, raw: str) -> Result<bool, str> {
+    match kind {
+        "timeline" => hollyblood.edit.check_timeline_spec(raw)
+        "timeline-v2" => hollyblood.edit.check_timeline_v2_spec(raw)
+        "composition" => hollyblood.motion.check_composition_spec(raw)
+        "storyboard" => hollyblood.gen.check_storyboard_spec(raw)
+        "series" => check_series_spec(raw)
+        "ad-kit" => hollyblood.edit.check_ad_kit_spec(raw)
+        _ => .Err("unknown spec kind: ${kind}")
+    }
+}
+
+priv fn unknown_kind(raw: str) -> (u8, str) {
+    let best = ""
+    let best_d: u64 = 3u64
+    for k in spec_kind_list() {
+        let d = hollyblood.core.edit_distance_within(raw, k, 2u64)
+        if d < best_d {
+            best_d = d
+            best = k.clone()
+        }
+    }
+    let hint = if best.is_empty() { "" } else { "; did you mean `${best}`?" }
+    err_json("unknown_kind", "unknown spec kind: ${raw} (expected ${SPEC_KINDS})${hint}")
+}
+
+/// `hollyblood schema` lists spec kinds; `hollyblood schema <kind>` prints that kind's JSON Schema.
+pub fn cmd_schema(args: [str]) -> (u8, str) {
+    if args.is_empty() || args[0u64].starts_with("--") {
+        let kinds: Vec<SpecKindInfo> = []
+        for k in spec_kind_list() {
+            kinds.push(SpecKindInfo { kind: k.clone(), command: spec_kind_command(k), schema_id: "urn:hollyblood:spec:${k}" })
+        }
+        return (0u8, std.json.encode(SpecKindsPayload { dialect: hollyblood.core.JSON_SCHEMA_DIALECT, kinds: kinds }))
+    }
+    let kind = hollyblood.core.ascii_lower_trim(args[0u64])
+    let schema = spec_kind_schema(kind)
+    if schema.is_empty() { return unknown_kind(args[0u64]) }
+    (0u8, schema)
+}
+
+/// Structural check first (every error with a pointer); when the shape is right, the kind's own
+/// decoder and semantic validator run and any rejection is reported at pointer "".
+pub fn validate_spec_text(kind: str, raw: str) -> (u8, str) {
+    let check = hollyblood.core.check_spec_json(spec_kind_schema(kind), raw)
+    if check.errors.is_empty() {
+        if spec_kind_check(kind, raw) is .Err(e) {
+            check.errors.push(hollyblood.core.SpecIssue { pointer: "", message: hollyblood.gen.sanitize_output(e), stage: "semantic" })
+        }
+    }
+    if check.errors.is_empty() {
+        return (0u8, std.json.encode(SpecValidPayload { kind: kind.clone(), command: spec_kind_command(kind), warnings: check.warnings }))
+    }
+    let first = check.errors[0u64].clone()
+    let summary = if first.pointer.is_empty() { first.message } else { "${first.pointer}: ${first.message}" }
+    let payload = SpecInvalidPayload {
+        error: summary, kind: kind.clone(), errors: check.errors, warnings: check.warnings, truncated: check.truncated,
+    }
+    (1u8, std.json.encode(payload))
+}
+
+/// `hollyblood validate <kind> --spec <file.json>`.
+pub fn cmd_validate(args: [str]) -> (u8, str) needs { std.sys.Fs } {
+    let usage = "usage: hollyblood validate <${SPEC_KINDS}> --spec <file.json>"
+    if args.is_empty() || args[0u64].starts_with("--") { return err_json("missing_kind", usage) }
+    let kind = hollyblood.core.ascii_lower_trim(args[0u64])
+    if spec_kind_command(kind).is_empty() { return unknown_kind(args[0u64]) }
+    let path = flag_str(args, "--spec", "")
+    if path.is_empty() || path.starts_with("--") { return err_json("missing_spec", usage) }
+    match read_safe_text_file(path, "spec") {
+        .Ok(raw) => validate_spec_text(kind, raw)
+        .Err(e) => err_json("bad_spec_path", e)
+    }
+}

@@ -1,0 +1,168 @@
+namespace hollyblood.motion
+
+/// One normalized point and its two outgoing controls. The next point is the endpoint.
+/// Close the contour implicitly. Omit both controls for straight polygon edges.
+@derive(std.Json, Eq, Show)
+pub struct PathPoint {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CubicKnot {
+    pub p: PathPoint
+    pub a: Option<PathPoint> = .None
+    pub b: Option<PathPoint> = .None
+}
+
+priv fn morph_point(a: PathPoint, b: PathPoint, t: f64) -> PathPoint {
+    PathPoint { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+}
+
+priv fn morph_distance(a: PathPoint, b: PathPoint) -> f64 {
+    let x = a.x - b.x
+    let y = a.y - b.y
+    x * x + y * y
+}
+
+priv fn valid_morph_point(p: PathPoint) -> bool {
+    p.x >= -2.0 && p.x <= 3.0 && p.y >= -2.0 && p.y <= 3.0
+}
+
+priv fn cubic_controls(k: CubicKnot, end: PathPoint) -> (PathPoint, PathPoint) {
+    let a = if k.a is .Some(p) { p } else { morph_point(k.p, end, 1.0 / 3.0) }
+    let b = if k.b is .Some(q) { q } else { morph_point(k.p, end, 2.0 / 3.0) }
+    (a, b)
+}
+
+priv fn clockwise_path(path: [CubicKnot]) -> Result<bool, str> {
+    if path.len < 3u64 || path.len > 128u64 { return .Err("morph needs 3..128 knots per closed path") }
+    let area = 0.0f64
+    let i = 0u64
+    while i < path.len {
+        let k = path[i]
+        let q = path[(i + 1u64) % path.len].p
+        let (a, b) = cubic_controls(k, q)
+        if !valid_morph_point(k.p) || !valid_morph_point(a) || !valid_morph_point(b) {
+            return .Err("morph coordinates must lie in [-2,3]")
+        }
+        area += k.p.x * q.y - k.p.y * q.x
+        i += 1u64
+    }
+    if std.f64.abs(area) < 1e-10 { return .Err("morph path has zero signed area") }
+    .Ok(area > 0.0)
+}
+
+priv fn longest_cubic(path: [CubicKnot]) -> u64 {
+    let best = 0u64
+    let max_len = -1.0f64
+    let i = 0u64
+    while i < path.len {
+        let k = path[i]
+        let q = path[(i + 1u64) % path.len].p
+        let (a, b) = cubic_controls(k, q)
+        let len = std.f64.sqrt(morph_distance(k.p, a)) + std.f64.sqrt(morph_distance(a, b)) + std.f64.sqrt(morph_distance(b, q))
+        if len > max_len { best = i; max_len = len }
+        i += 1u64
+    }
+    best
+}
+
+/// Exact de Casteljau split preserves curved edges and their tangents.
+priv fn subdivide_path(path: [CubicKnot]) -> Vec<CubicKnot> {
+    let chosen = longest_cubic(path)
+    let out = Vec.with_capacity<CubicKnot>(path.len + 1u64)
+    let i = 0u64
+    while i < path.len {
+        let k = path[i]
+        if i != chosen {
+            out.push(k.clone())
+        } else {
+            let q = path[(i + 1u64) % path.len].p
+            let (a, b) = cubic_controls(k, q)
+            let u = morph_point(k.p, a, 0.5)
+            let v = morph_point(a, b, 0.5)
+            let w = morph_point(b, q, 0.5)
+            let l = morph_point(u, v, 0.5)
+            let r = morph_point(v, w, 0.5)
+            out.push(CubicKnot { p: k.p, a: .Some(u), b: .Some(l.clone()) })
+            out.push(CubicKnot { p: morph_point(l, r, 0.5), a: .Some(r), b: .Some(w) })
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn reverse_path(path: [CubicKnot]) -> Vec<CubicKnot> {
+    let out = Vec.with_capacity<CubicKnot>(path.len)
+    let i = path.len
+    while i > 0u64 {
+        i -= 1u64
+        let prior = path[(i + path.len - 1u64) % path.len]
+        out.push(CubicKnot { p: path[i].p.clone(), a: prior.b.clone(), b: prior.a.clone() })
+    }
+    out
+}
+
+priv fn align_path(src: [CubicKnot], dst: [CubicKnot]) -> Vec<CubicKnot> {
+    let best = 0u64
+    let score = 1e20f64
+    let offset = 0u64
+    while offset < src.len {
+        let cost = 0.0f64
+        let i = 0u64
+        while i < src.len {
+            cost += morph_distance(src[i].p, dst[(offset + i) % dst.len].p)
+            i += 1u64
+        }
+        if cost < score { score = cost; best = offset }
+        offset += 1u64
+    }
+    let out = Vec.with_capacity<CubicKnot>(src.len)
+    let i = 0u64
+    while i < src.len {
+        out.push(dst[(best + i) % dst.len].clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn normalize_morph(move src: Vec<CubicKnot>, move dst: Vec<CubicKnot>) -> Result<(Vec<CubicKnot>, Vec<CubicKnot>), str> {
+    if src.len() > 128u64 || dst.len() > 128u64 { return .Err("too many morph knots") }
+    let forward = clockwise_path(src.view_of())?
+    let target = clockwise_path(dst.view_of())?
+    if forward != target { dst = reverse_path(dst.view_of()) }
+    while src.len() < dst.len() { src = subdivide_path(src.view_of()) }
+    while dst.len() < src.len() { dst = subdivide_path(dst.view_of()) }
+    let aligned = align_path(src.view_of(), dst.view_of())
+    .Ok((move src, move aligned))
+}
+
+pub fn morph_path_at(src: [CubicKnot], dst: [CubicKnot], t: f64) -> Vec<CubicKnot> {
+    if src.len != dst.len || src.len < 3u64 || src.len > 128u64 || !std.f64.is_finite(t) { return [] }
+    let f = std.num.clamp<f64>(t, 0.0, 1.0)
+    let out = Vec.with_capacity<CubicKnot>(src.len)
+    let i = 0u64
+    while i < src.len {
+        let next = (i + 1u64) % src.len
+        let (a, b) = cubic_controls(src[i], src[next].p)
+        let (c, d) = cubic_controls(dst[i], dst[next].p)
+        out.push(CubicKnot { p: morph_point(src[i].p, dst[i].p, f), a: .Some(morph_point(a, c, f)), b: .Some(morph_point(b, d, f)) })
+        i += 1u64
+    }
+    out
+}
+
+priv fn push_morph_svg(mut out: std.bytes.Bytes, seq: SequenceSpec, t: f64, w: f64, h: f64, fill: str) {
+    let path = morph_path_at(seq.morph_from.view_of(), seq.morph_to.view_of(), t)
+    if path.is_empty() { return }
+    out.push_str("<path fill=\"${fill}\" d=\"M${path[0u64].p.x * w} ${path[0u64].p.y * h}")
+    let i = 0u64
+    while i < path.len() {
+        let q = path[(i + 1u64) % path.len()].p
+        let (a, b) = cubic_controls(path[i], q)
+        out.push_str(" C${a.x*w} ${a.y*h} ${b.x*w} ${b.y*h} ${q.x*w} ${q.y*h}")
+        i += 1u64
+    }
+    out.push_str(" Z\"/>")
+}

@@ -1,0 +1,798 @@
+/// Editorial TTF/OTF typography discovery, pairings, optical kerning, anti-aliased CPU vector
+/// text rendering, and FreeType/HarfBuzz/Fontconfig SVG->RGBA rasterization via sandboxed librsvg.
+namespace hollyblood.motion
+
+pub const MAX_TYPOGRAPHY_ITEMS: u64 = 256u64
+pub const MAX_TYPOGRAPHY_ITEM_BYTES: u64 = 2048u64
+
+@derive(Copy, Eq, Show)
+pub enum FontRole {
+    SerifItalic
+    CondensedDisplay
+    SansRegular
+    SansBold
+    Mono
+}
+
+@derive(Copy, Eq, Show)
+pub enum FontPairing {
+    EditorialCinema
+    StudioTech
+    BroadcastClean
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextAlign {
+    Left
+    Center
+    Right
+}
+
+@derive(Eq, Show)
+pub struct TextStyle {
+    pub role: FontRole = FontRole.SansBold
+    pub font_size_px: f32 = 48.0f32
+    pub letter_spacing_px: f32 = 0.0f32
+    pub line_height_mult: f32 = 1.25f32
+    pub kerning: bool = true
+    pub fill_hex: str = "#F5F7FF"
+    pub opacity: f32 = 1.0f32
+    pub stroke_hex: str = ""
+    pub stroke_width_px: f32 = 0.0f32
+    pub shadow_dx: f32 = 0.0f32
+    pub shadow_dy: f32 = 0.0f32
+    pub shadow_blur: f32 = 0.0f32
+    pub shadow_hex: str = "#000000"
+    pub shadow_opacity: f32 = 0.0f32
+    pub align: TextAlign = TextAlign.Left
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DiscoveredFont {
+    pub role: str = ""
+    pub family: str = ""
+    pub style: str = "normal"
+    pub weight: u32 = 400u32
+    pub format: str = ""
+    pub path: str = ""
+    pub size_bytes: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FontPairingSpec {
+    pub id: str = ""
+    pub name: str = ""
+    pub display_family: str = ""
+    pub display_style: str = "normal"
+    pub display_weight: u32 = 700u32
+    pub accent_family: str = ""
+    pub accent_style: str = "italic"
+    pub accent_weight: u32 = 400u32
+    pub body_family: str = ""
+    pub mono_family: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FontInventory {
+    pub ok: bool = true
+    pub searched_dirs: Vec<str> = []
+    pub fonts: Vec<DiscoveredFont> = []
+    pub pairings: Vec<FontPairingSpec> = []
+}
+
+@derive(Eq, Show)
+pub struct PositionedText {
+    pub text: str = ""
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub style: TextStyle = TextStyle {}
+}
+
+pub fn font_role_name(role: FontRole) -> str {
+    match role {
+        .SerifItalic => "serif_italic"
+        .CondensedDisplay => "condensed_display"
+        .SansRegular => "sans_regular"
+        .SansBold => "sans_bold"
+        .Mono => "mono"
+    }
+}
+
+pub fn parse_font_role(raw: str) -> Result<FontRole, str> {
+    let key = hollyblood.core.ascii_lower_trim(raw)
+    match key {
+        "serif_italic" | "serif" | "italic" => .Ok(.SerifItalic)
+        "condensed_display" | "condensed" | "display" => .Ok(.CondensedDisplay)
+        "sans_regular" | "sans" | "regular" => .Ok(.SansRegular)
+        "sans_bold" | "bold" => .Ok(.SansBold)
+        "mono" | "monospace" => .Ok(.Mono)
+        _ => .Err("unsupported font role: ${raw}")
+    }
+}
+
+pub fn font_pairing_name(p: FontPairing) -> str {
+    match p {
+        .EditorialCinema => "editorial_cinema"
+        .StudioTech => "studio_tech"
+        .BroadcastClean => "broadcast_clean"
+    }
+}
+
+pub fn parse_font_pairing(raw: str) -> Result<FontPairing, str> {
+    let key = hollyblood.core.ascii_lower_trim(raw)
+    match key {
+        "editorial_cinema" | "editorial" => .Ok(.EditorialCinema)
+        "studio_tech" | "studio" => .Ok(.StudioTech)
+        "broadcast_clean" | "broadcast" => .Ok(.BroadcastClean)
+        _ => .Err("unsupported font pairing: ${raw}")
+    }
+}
+
+pub fn font_pairing_spec(p: FontPairing) -> FontPairingSpec {
+    match p {
+        .EditorialCinema => FontPairingSpec {
+            id: "editorial_cinema",
+            name: "Editorial Cinema",
+            display_family: "Nimbus Sans Narrow, Liberation Sans, sans-serif",
+            display_style: "normal",
+            display_weight: 700u32,
+            accent_family: "Liberation Serif, Nimbus Roman, Georgia, serif",
+            accent_style: "italic",
+            accent_weight: 400u32,
+            body_family: "Liberation Sans, DejaVu Sans, sans-serif",
+            mono_family: "Liberation Mono, DejaVu Sans Mono, monospace",
+        }
+        .StudioTech => FontPairingSpec {
+            id: "studio_tech",
+            name: "Studio Tech",
+            display_family: "Liberation Sans, DejaVu Sans, sans-serif",
+            display_style: "normal",
+            display_weight: 700u32,
+            accent_family: "Liberation Mono, DejaVu Sans Mono, monospace",
+            accent_style: "normal",
+            accent_weight: 700u32,
+            body_family: "Liberation Sans, DejaVu Sans, sans-serif",
+            mono_family: "Liberation Mono, DejaVu Sans Mono, monospace",
+        }
+        .BroadcastClean => FontPairingSpec {
+            id: "broadcast_clean",
+            name: "Broadcast Clean",
+            display_family: "Nimbus Sans Narrow, DejaVu Sans, sans-serif",
+            display_style: "normal",
+            display_weight: 700u32,
+            accent_family: "Liberation Sans, DejaVu Sans, sans-serif",
+            accent_style: "italic",
+            accent_weight: 700u32,
+            body_family: "DejaVu Sans, Liberation Sans, sans-serif",
+            mono_family: "DejaVu Sans Mono, Liberation Mono, monospace",
+        }
+    }
+}
+
+pub fn all_font_pairings() -> Vec<FontPairingSpec> {
+    [
+        font_pairing_spec(.EditorialCinema),
+        font_pairing_spec(.StudioTech),
+        font_pairing_spec(.BroadcastClean),
+    ]
+}
+
+/// Validates SFNT / TrueType / OpenType CFF / TTC binary magic bytes (`0x00010000`, `OTTO`, `true`, `ttcf`).
+pub fn validate_font_magic(bytes: [u8]) -> Option<str> {
+    if bytes.len < 4u64 { return .None }
+    let b0 = bytes[0u64]
+    let b1 = bytes[1u64]
+    let b2 = bytes[2u64]
+    let b3 = bytes[3u64]
+    if b0 == 0x00u8 && b1 == 0x01u8 && b2 == 0x00u8 && b3 == 0x00u8 {
+        return .Some("ttf")
+    }
+    if b0 == 'O' && b1 == 'T' && b2 == 'T' && b3 == 'O' {
+        return .Some("otf")
+    }
+    if b0 == 't' && b1 == 'r' && b2 == 'u' && b3 == 'e' {
+        return .Some("ttf")
+    }
+    if b0 == 't' && b1 == 't' && b2 == 'c' && b3 == 'f' {
+        return .Some("ttc")
+    }
+    .None
+}
+
+/// Validates a TTF/OTF/TTC font file on disk via O(1) 12-byte magic inspection + stat.
+pub fn validate_font_file(path: str) -> Result<(str, u64), str> needs { std.sys.Fs } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || trimmed.starts_with("-") || bs_has_ctrl_byte(trimmed) || bloodkit.proc.has_path_traversal(trimmed) {
+        return .Err("invalid font path")
+    }
+    let st_res = try std.sys.Fs.stat(path)
+    let .Ok(meta) = st_res else {
+        return .Err("font file not found: ${path}")
+    }
+    if !(meta.kind is .File) || meta.len < 12u64 {
+        return .Err("font file too small or not a regular file: ${path}")
+    }
+    let fd_res = try std.sys.Fs.open(path, .Read)
+    let .Ok(fd) = move fd_res else {
+        return .Err("failed opening font file: ${path}")
+    }
+    let hdr = std.bytes.Bytes.with_capacity(12u64)
+    let rd = try std.sys.Fs.read_at(fd, 0u64, 12u64, mut hdr)
+    std.sys.Fs.close_quiet(move fd)
+    if rd is .Err(_) {
+        return .Err("failed reading font header: ${path}")
+    }
+    match validate_font_magic(hdr.view_of()) {
+        .Some(fmt) => .Ok((fmt, meta.len))
+        .None => .Err("unrecognized TTF/OTF/TTC binary magic: ${path}")
+    }
+}
+
+priv fn probe_font_candidate(
+    mut out: Vec<DiscoveredFont>,
+    dir: str,
+    file: str,
+    role: FontRole,
+    family: str,
+    style: str,
+    weight: u32,
+) needs { std.sys.Fs } {
+    if dir.is_empty() { return }
+    let full = std.path.join(dir, file)
+    if validate_font_file(full) is .Ok((fmt, sz)) {
+        out.push(DiscoveredFont {
+            role: font_role_name(role),
+            family: family.clone(),
+            style: style.clone(),
+            weight: weight,
+            format: fmt,
+            path: full,
+            size_bytes: sz,
+        })
+    }
+}
+
+priv fn probe_known_fonts_in_dir(mut out: Vec<DiscoveredFont>, dir: str) needs { std.sys.Fs } {
+    probe_font_candidate(mut out, dir, "LiberationSerif-Italic.ttf", .SerifItalic, "Liberation Serif", "italic", 400u32)
+    probe_font_candidate(mut out, dir, "LiberationSerif-BoldItalic.ttf", .SerifItalic, "Liberation Serif", "italic", 700u32)
+    probe_font_candidate(mut out, dir, "NimbusRoman-Italic.otf", .SerifItalic, "Nimbus Roman", "italic", 400u32)
+    probe_font_candidate(mut out, dir, "NimbusSansNarrow-Bold.otf", .CondensedDisplay, "Nimbus Sans Narrow", "normal", 700u32)
+    probe_font_candidate(mut out, dir, "NimbusSansNarrow-Regular.otf", .CondensedDisplay, "Nimbus Sans Narrow", "normal", 400u32)
+    probe_font_candidate(mut out, dir, "LiberationSans-Regular.ttf", .SansRegular, "Liberation Sans", "normal", 400u32)
+    probe_font_candidate(mut out, dir, "LiberationSans-Bold.ttf", .SansBold, "Liberation Sans", "normal", 700u32)
+    probe_font_candidate(mut out, dir, "LiberationMono-Regular.ttf", .Mono, "Liberation Mono", "normal", 400u32)
+    probe_font_candidate(mut out, dir, "DejaVuSerif.ttf", .SerifItalic, "DejaVu Serif", "normal", 400u32)
+    probe_font_candidate(mut out, dir, "DejaVuSerif-Bold.ttf", .SerifItalic, "DejaVu Serif", "normal", 700u32)
+    probe_font_candidate(mut out, dir, "DejaVuSans.ttf", .SansRegular, "DejaVu Sans", "normal", 400u32)
+    probe_font_candidate(mut out, dir, "DejaVuSans-Bold.ttf", .SansBold, "DejaVu Sans", "normal", 700u32)
+    probe_font_candidate(mut out, dir, "DejaVuSansMono.ttf", .Mono, "DejaVu Sans Mono", "normal", 400u32)
+    probe_font_candidate(mut out, dir, "Georgia Italic.ttf", .SerifItalic, "Georgia", "italic", 400u32)
+    probe_font_candidate(mut out, dir, "Times New Roman Italic.ttf", .SerifItalic, "Times New Roman", "italic", 400u32)
+    probe_font_candidate(mut out, dir, "Times.ttc", .SerifItalic, "Times", "italic", 400u32)
+    probe_font_candidate(mut out, dir, "NewYorkItalic.ttf", .SerifItalic, "New York", "italic", 400u32)
+    probe_font_candidate(mut out, dir, "DIN Condensed Bold.ttf", .CondensedDisplay, "DIN Condensed", "normal", 700u32)
+    probe_font_candidate(mut out, dir, "HelveticaNeue.ttc", .CondensedDisplay, "Helvetica Neue", "normal", 700u32)
+    probe_font_candidate(mut out, dir, "Helvetica.ttc", .CondensedDisplay, "Helvetica", "normal", 700u32)
+    probe_font_candidate(mut out, dir, "SFNS.ttf", .SansBold, "SF Pro Display", "normal", 700u32)
+    probe_font_candidate(mut out, dir, "Geneva.ttf", .SansRegular, "Geneva", "normal", 400u32)
+    probe_font_candidate(mut out, dir, "Menlo.ttc", .Mono, "Menlo", "normal", 400u32)
+}
+
+/// Discovers real validated TTF/OTF/TTC fonts across `HOLLYBLOOD_FONT_DIR`, Linux, and macOS font dirs.
+pub fn discover_system_fonts() -> FontInventory needs { std.sys.Fs, std.sys.Env } {
+    let dirs: Vec<str> = []
+    if std.sys.Env.var("HOLLYBLOOD_FONT_DIR") is .Some(custom) {
+        let trimmed = custom.trim()
+        if !trimmed.is_empty() && !bloodkit.proc.has_path_traversal(trimmed) {
+            dirs.push(trimmed.clone())
+        }
+    }
+    dirs.push("/usr/share/fonts/truetype/liberation")
+    dirs.push("/usr/share/fonts/opentype/urw-base35")
+    dirs.push("/usr/share/fonts/truetype/dejavu")
+    dirs.push("/System/Library/Fonts")
+    dirs.push("/System/Library/Fonts/Supplemental")
+    dirs.push("/Library/Fonts")
+
+    let fonts: Vec<DiscoveredFont> = []
+    for d in dirs {
+        probe_known_fonts_in_dir(mut fonts, d)
+    }
+    FontInventory {
+        ok: true,
+        searched_dirs: move dirs,
+        fonts: move fonts,
+        pairings: all_font_pairings(),
+    }
+}
+
+/// Optical kerning adjustment in em units for classic typography pairs (`AV`, `To`, `Va`, `LT`, etc.).
+pub fn kerning_adjust_em(left: u8, right: u8) -> f32 {
+    let pair = (left.to_u16() << 8u16) | right.to_u16()
+    match pair {
+        0x4156u16 | 0x5641u16 | 0x4157u16 | 0x5741u16 => -0.09f32  // AV, VA, AW, WA
+        0x4159u16 | 0x5941u16 | 0x5441u16 | 0x4154u16 => -0.09f32  // AY, YA, TA, AT
+        0x4C54u16 | 0x4C56u16 | 0x4C57u16 | 0x4C59u16 => -0.08f32  // LT, LV, LW, LY
+        0x5041u16 | 0x4641u16 | 0x546Fu16 | 0x5472u16 => -0.08f32  // PA, FA, To, Tr
+        0x5461u16 | 0x5465u16 | 0x5475u16 | 0x5479u16 => -0.07f32  // Ta, Te, Tu, Ty
+        0x5661u16 | 0x5665u16 | 0x566Fu16 | 0x5765u16 => -0.07f32  // Va, Ve, Vo, We
+        0x576Fu16 | 0x596Fu16 | 0x5961u16 | 0x5965u16 => -0.07f32  // Wo, Yo, Ya, Ye
+        0x466Fu16 | 0x506Fu16 | 0x7276u16 | 0x7279u16 => -0.05f32  // Fo, Po, rv, ry
+        0x4B6Fu16 | 0x4B65u16 | 0x6669u16 | 0x666Cu16 => -0.04f32  // Ko, Ke, fi, fl
+        _ => 0.0f32
+    }
+}
+
+priv fn role_geometry(role: FontRole) -> (f32, f32, f32, bool, bool) {
+    // Returns (aspect_x, shear_x, stroke_ratio, add_serifs, is_mono)
+    match role {
+        .SerifItalic => (0.94f32, -0.22f32, 0.038f32, true, false)
+        .CondensedDisplay => (0.70f32, 0.0f32, 0.058f32, false, false)
+        .SansRegular => (0.92f32, 0.0f32, 0.040f32, false, false)
+        .SansBold => (0.94f32, 0.0f32, 0.056f32, false, false)
+        .Mono => (0.86f32, 0.0f32, 0.042f32, false, true)
+    }
+}
+
+@inline
+priv fn accum_bytes_width_f32(w0: f32, bs: [u8], style: TextStyle, size: f32, aspect_x: f32, is_mono: bool) -> f32 {
+    let w = w0
+    let i: u64 = 0u64
+    while i < bs.len {
+        let adv_em = if is_mono { 0.62f32 } else { vector_glyph_advance_em(bs[i]) }
+        w += adv_em * aspect_x * size
+        if i + 1u64 < bs.len {
+            w += style.letter_spacing_px
+            if style.kerning && !is_mono { w += kerning_adjust_em(bs[i], bs[i + 1u64]) * aspect_x * size }
+        }
+        i += 1u64
+    }
+    w
+}
+
+priv fn measure_line_width_f32(line: str, style: TextStyle) -> f32 {
+    let bs: [u8] = line
+    if bs.len == 0u64 { return 0.0f32 }
+    let size = if style.font_size_px < 4.0f32 { 4.0f32 } else { style.font_size_px }
+    let (aspect_x, _, _, _, is_mono) = role_geometry(style.role)
+    accum_bytes_width_f32(0.0f32, bs, style, size, aspect_x, is_mono)
+}
+
+@inline
+priv fn advance_line_width_f32(prev_w: f32, prev_last: u8, wb: [u8], style: TextStyle, size: f32, aspect_x: f32, is_mono: bool) -> f32 {
+    let w = prev_w + style.letter_spacing_px
+    if style.kerning && !is_mono { w += kerning_adjust_em(prev_last, ' ') * aspect_x * size }
+    let sp_adv = if is_mono { 0.62f32 } else { vector_glyph_advance_em(' ') }
+    w += sp_adv * aspect_x * size
+    w += style.letter_spacing_px
+    if style.kerning && !is_mono { w += kerning_adjust_em(' ', wb[0u64]) * aspect_x * size }
+    accum_bytes_width_f32(w, wb, style, size, aspect_x, is_mono)
+}
+
+/// Deterministic width and height in pixels of `text` (supports `\n` multi-line strings).
+pub fn measure_styled_text(text: str, style: TextStyle) -> (i32, i32) {
+    let size = if style.font_size_px < 4.0f32 { 4.0f32 } else { style.font_size_px }
+    let lh_mult = if style.line_height_mult < 0.8f32 { 0.8f32 } else { style.line_height_mult }
+    if text.is_empty() {
+        return (0i32, std.f32.ceil(size).to_i32())
+    }
+    let max_w: f32 = 0.0f32
+    let line_count: u32 = 0u32
+    for line in text.split("\n") {
+        let lw = measure_line_width_f32(line, style)
+        if lw > max_w { max_w = lw }
+        line_count += 1u32
+    }
+    let h = if line_count <= 1u32 {
+        size
+    } else {
+        size + (line_count - 1u32).to_f32() * size * lh_mult
+    }
+    (std.f32.ceil(max_w).to_i32(), std.f32.ceil(h).to_i32())
+}
+
+priv fn wrap_para_span(
+    mut out: Vec<str>,
+    mut cur_buf: std.bytes.Bytes,
+    bs: [u8],
+    p_start: u64,
+    p_end: u64,
+    style: TextStyle,
+    size: f32,
+    aspect_x: f32,
+    is_mono: bool,
+    max_width_px: f32,
+) {
+    cur_buf.clear()
+    let cur_w: f32 = 0.0f32
+    let cur_w_valid = false
+    let cur_last: u8 = 0u8
+    let pos = p_start
+    while pos < p_end {
+        while pos < p_end && bs[pos] == ' ' { pos += 1u64 }
+        if pos >= p_end { break }
+        let w_end = std.bytes.find_byte(bs, pos, p_end, ' ')
+        let wb = bs[pos..w_end]
+        if cur_buf.is_empty() {
+            cur_buf.push_bytes(wb)
+            cur_last = wb[wb.len - 1u64]
+            cur_w_valid = false
+        } else {
+            if !cur_w_valid {
+                cur_w = accum_bytes_width_f32(0.0f32, cur_buf.view_of(), style, size, aspect_x, is_mono)
+                cur_w_valid = true
+            }
+            let cand_w = advance_line_width_f32(cur_w, cur_last, wb, style, size, aspect_x, is_mono)
+            if cand_w <= max_width_px {
+                cur_buf.push_byte(' ')
+                cur_buf.push_bytes(wb)
+                cur_w = cand_w
+                cur_last = wb[wb.len - 1u64]
+            } else {
+                out.push(std.text.from_utf8_lossy(cur_buf.view_of()))
+                cur_buf.clear()
+                cur_buf.push_bytes(wb)
+                cur_last = wb[wb.len - 1u64]
+                cur_w_valid = false
+            }
+        }
+        pos = w_end
+    }
+    if !cur_buf.is_empty() || out.is_empty() { out.push(std.text.from_utf8_lossy(cur_buf.view_of())) }
+}
+
+/// Word-wraps `text` into lines that fit within `max_width_px` using deterministic styled measurement.
+pub fn wrap_styled_text(text: str, style: TextStyle, max_width_px: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    if max_width_px <= 1.0f32 || text.is_empty() {
+        out.push(text.clone())
+        return out
+    }
+    let size = if style.font_size_px < 4.0f32 { 4.0f32 } else { style.font_size_px }
+    let (aspect_x, _, _, _, is_mono) = role_geometry(style.role)
+    let bs: [u8] = text
+    let n = bs.len
+    let cur_buf = std.bytes.Bytes.with_capacity(128u64)
+    let p_start: u64 = 0u64
+    loop {
+        let p_end = std.bytes.find_byte(bs, p_start, n, '\n')
+        wrap_para_span(mut out, mut cur_buf, bs, p_start, p_end, style, size, aspect_x, is_mono, max_width_px)
+        if p_end >= n { break }
+        p_start = p_end + 1u64
+    }
+    out
+}
+
+priv fn hex_to_rgba8(hex: str, opacity: f32, fallback: Rgba8) -> Rgba8 {
+    let a = (clamp01(opacity) * 255.0f32 + 0.5f32).to_u8()
+    let parsed: Option<Rgba8> = try {
+        let c = bloodkit.visual.parse_hex_rgb(hex)?
+        Option.Some(Rgba8.new(c.r, c.g, c.b, a))
+    } catch {
+        bloodkit.visual.VisualError { .. } => Option.None
+    }
+    match parsed {
+        .Some(col) => col
+        .None => Rgba8.new(fallback.r, fallback.g, fallback.b, a)
+    }
+}
+
+priv fn draw_styled_line_pass(
+    mut fb: FrameBuffer,
+    start_x: f32,
+    start_y: f32,
+    line: str,
+    style: TextStyle,
+    radius: f32,
+    c: Rgba8,
+) {
+    if c.a == 0u8 { return }
+    let bs: [u8] = line
+    let size = if style.font_size_px < 4.0f32 { 4.0f32 } else { style.font_size_px }
+    let (aspect_x, shear_x, _, add_serifs, is_mono) = role_geometry(style.role)
+    let cx = start_x
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        rasterize_vector_glyph(mut fb, b, cx, start_y, size, aspect_x, shear_x, radius, add_serifs, c)
+        let adv_em = if is_mono { 0.62f32 } else { vector_glyph_advance_em(b) }
+        cx += adv_em * aspect_x * size
+        if i + 1u64 < bs.len {
+            cx += style.letter_spacing_px
+            if style.kerning && !is_mono {
+                cx += kerning_adjust_em(b, bs[i + 1u64]) * aspect_x * size
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Pure-Blood anti-aliased vector typography renderer (`caps: []`, deterministic CPU path).
+/// Supports italic shear, condensed display, optical kerning, drop shadow, outline stroke, and alignment.
+pub fn draw_styled_text(mut fb: FrameBuffer, x: i32, y: i32, text: str, style: TextStyle) {
+    if text.is_empty() || style.opacity <= 0.005f32 { return }
+    let size = if style.font_size_px < 4.0f32 { 4.0f32 } else { style.font_size_px }
+    let lh_mult = if style.line_height_mult < 0.8f32 { 0.8f32 } else { style.line_height_mult }
+    let (_, _, stroke_ratio, _, _) = role_geometry(style.role)
+    let base_rad = std.f32.max(0.75f32, size * stroke_ratio)
+    let fill_col = hex_to_rgba8(style.fill_hex, style.opacity, Rgba8.new(245u8, 247u8, 255u8, 255u8))
+
+    let line_y = y.to_f32()
+    for line in text.split("\n") {
+        let lw = measure_line_width_f32(line, style)
+        let lx = match style.align {
+            .Left => x.to_f32()
+            .Center => x.to_f32() - lw * 0.5f32
+            .Right => x.to_f32() - lw
+        }
+        if style.shadow_opacity > 0.01f32 {
+            let sh_col = hex_to_rgba8(style.shadow_hex, style.shadow_opacity * style.opacity, Rgba8.new(0u8, 0u8, 0u8, 128u8))
+            let sh_rad = base_rad + style.shadow_blur * 0.25f32
+            draw_styled_line_pass(mut fb, lx + style.shadow_dx, line_y + style.shadow_dy, line, style, sh_rad, sh_col)
+        }
+        if !style.stroke_hex.is_empty() && style.stroke_width_px > 0.1f32 {
+            let st_col = hex_to_rgba8(style.stroke_hex, style.opacity, Rgba8.new(10u8, 12u8, 18u8, 255u8))
+            draw_styled_line_pass(mut fb, lx, line_y, line, style, base_rad + style.stroke_width_px * 0.5f32, st_col)
+        }
+        draw_styled_line_pass(mut fb, lx, line_y, line, style, base_rad, fill_col)
+        line_y += size * lh_mult
+    }
+}
+
+/// Maps `FontRole` to real installed TTF/OTF Fontconfig families, style, and weight for librsvg.
+pub fn svg_font_spec_for_role(role: FontRole) -> (str, str, str) {
+    match role {
+        .SerifItalic => ("Liberation Serif, Nimbus Roman, Georgia, serif", "italic", "400")
+        .CondensedDisplay => ("Nimbus Sans Narrow, Liberation Sans, sans-serif", "normal", "700")
+        .SansRegular => ("Liberation Sans, DejaVu Sans, sans-serif", "normal", "400")
+        .SansBold => ("Liberation Sans, DejaVu Sans, sans-serif", "normal", "700")
+        .Mono => ("Liberation Mono, DejaVu Sans Mono, monospace", "normal", "400")
+    }
+}
+
+priv fn svg_anchor_for_align(align: TextAlign) -> str {
+    match align {
+        .Left => "start"
+        .Center => "middle"
+        .Right => "end"
+    }
+}
+
+priv fn safe_svg_hex(hex: str, fallback: str) -> str {
+    if bloodui.themes.is_safe_hex_color(hex) { hex.clone() } else { fallback.clone() }
+}
+
+/// Returns true if `text` contains NUL or illegal XML 1.0 control bytes (`0x00..0x08`, `0x0B`, `0x0C`, `0x0E..0x1F`, `0x7F`).
+pub fn has_xml_ctrl_byte(text: str) -> bool {
+    let bs: [u8] = text
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if (b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8) || b == 127u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Strips illegal XML 1.0 control bytes and escapes XML/HTML entities (`&`, `<`, `>`, `"`, `'`) via `bloodui.core`.
+pub fn push_safe_xml_text(mut out: std.bytes.Bytes, text: str) {
+    if !has_xml_ctrl_byte(text) {
+        bloodui.core.push_escaped_html(mut out, text)
+        return
+    }
+    let bs: [u8] = text
+    let cleaned = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        let legal = (b >= 32u8 && b != 127u8) || b == 9u8 || b == 10u8 || b == 13u8
+        if legal { cleaned.push_byte(b) }
+        i += 1u64
+    }
+    bloodui.core.push_escaped_html(mut out, std.bytes.Bytes.into_str_lossy(move cleaned))
+}
+
+priv fn safe_svg_f32(v: f32, fallback: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) { return fallback }
+    std.num.clamp<f32>(v, lo, hi)
+}
+
+/// Builds an SVG document rendering real FreeType/HarfBuzz/Fontconfig TTF/OTF typography with
+/// OpenType kerning, `<feDropShadow>` shadows, and `stroke` outlines.
+pub fn build_typography_svg(
+    width: u32,
+    height: u32,
+    bg_hex: str,
+    transparent_bg: bool,
+    items: [PositionedText],
+) -> str {
+    let limit = std.num.min<u64>(items.len, MAX_TYPOGRAPHY_ITEMS)
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${width}\" height=\"${height}\" viewBox=\"0 0 ${width} ${height}\">\n<defs>\n")
+    let idx: u64 = 0u64
+    while idx < limit {
+        let st = items[idx].style
+        let sh_op = safe_svg_f32(st.shadow_opacity, 0.0f32, 0.0f32, 1.0f32)
+        if sh_op > 0.01f32 {
+            let sh_hex = safe_svg_hex(st.shadow_hex, "#000000")
+            let dx = safe_svg_f32(st.shadow_dx, 0.0f32, -256.0f32, 256.0f32)
+            let dy = safe_svg_f32(st.shadow_dy, 0.0f32, -256.0f32, 256.0f32)
+            let blur = safe_svg_f32(st.shadow_blur, 0.0f32, 0.0f32, 64.0f32)
+            out.push_str("  <filter id=\"hb-sh-${idx}\" x=\"-20%\" y=\"-20%\" width=\"140%\" height=\"140%\"><feDropShadow dx=\"${dx}\" dy=\"${dy}\" stdDeviation=\"${blur}\" flood-color=\"${sh_hex}\" flood-opacity=\"${sh_op}\"/></filter>\n")
+        }
+        idx += 1u64
+    }
+    out.push_str("</defs>\n")
+    if !transparent_bg {
+        let bg = safe_svg_hex(bg_hex, "#0B0F1A")
+        out.push_str("<rect width=\"${width}\" height=\"${height}\" fill=\"${bg}\"/>\n")
+    }
+    let j: u64 = 0u64
+    while j < limit {
+        let item = items[j]
+        let st = item.style
+        let (fam, fstyle, fweight) = svg_font_spec_for_role(st.role)
+        let fill = safe_svg_hex(st.fill_hex, "#F5F7FF")
+        let anchor = svg_anchor_for_align(st.align)
+        let fs = safe_svg_f32(st.font_size_px, 48.0f32, 4.0f32, 420.0f32)
+        let ix = safe_svg_f32(item.x, 0.0f32, -16384.0f32, 16384.0f32)
+        let iy = safe_svg_f32(item.y, 0.0f32, -16384.0f32, 16384.0f32)
+        let ls = safe_svg_f32(st.letter_spacing_px, 0.0f32, -64.0f32, 128.0f32)
+        let op = safe_svg_f32(st.opacity, 1.0f32, 0.0f32, 1.0f32)
+        let baseline_y = iy + fs * 0.84f32
+        out.push_str("<text x=\"${ix}\" y=\"${baseline_y}\" font-family=\"${fam}\" font-style=\"${fstyle}\" font-weight=\"${fweight}\" font-size=\"${fs}\" letter-spacing=\"${ls}px\" text-anchor=\"${anchor}\" fill=\"${fill}\" fill-opacity=\"${op}\"")
+        let sw = safe_svg_f32(st.stroke_width_px, 0.0f32, 0.0f32, 64.0f32)
+        if !st.stroke_hex.is_empty() && sw > 0.05f32 {
+            let sc = safe_svg_hex(st.stroke_hex, "#000000")
+            out.push_str(" stroke=\"${sc}\" stroke-width=\"${sw}\" paint-order=\"stroke fill\" stroke-linejoin=\"round\"")
+        }
+        if safe_svg_f32(st.shadow_opacity, 0.0f32, 0.0f32, 1.0f32) > 0.01f32 {
+            out.push_str(" filter=\"url(#hb-sh-${j})\"")
+        }
+        out.push_str(">")
+        push_safe_xml_text(mut out, item.text)
+        out.push_str("</text>\n")
+        j += 1u64
+    }
+    out.push_str("</svg>\n")
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Rasterizes an SVG string to a verified straight-alpha RGBA PNG via sandboxed `ffmpeg` (`librsvg`).
+pub fn rasterize_svg_to_png_via_librsvg(
+    svg_xml: str,
+    expected_w: u32,
+    expected_h: u32,
+    out_png_path: str,
+) -> Result<RenderFrameResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let safe_path = validate_safe_output_path(out_png_path)?
+    let ffmpeg_bin = resolve_ffmpeg_bin()?
+    let _ = ensure_parent_dir(safe_path)?
+
+    let tmp_dir = "${temp_root_dir()}/hollyblood-svg-${t0}"
+    if (try std.sys.Fs.make_dir_all(tmp_dir)) is .Err(_) {
+        return .Err("failed creating temporary SVG directory: ${tmp_dir}")
+    }
+    defer {
+        let _ = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let svg_path = "${tmp_dir}/plate.svg"
+    let svg_bytes = std.bytes.of_str(svg_xml)
+    if (try std.sys.Fs.write_atomic(svg_path, svg_bytes.view_of())) is .Err(_) {
+        return .Err("failed writing temporary SVG: ${svg_path}")
+    }
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: [ffmpeg_bin.clone()],
+        allow_leading_dash_args: true,
+        allow_path_traversal: false,
+        max_output_bytes: 65_536u64,
+        timeout_ms: FFMPEG_TIMEOUT_MS,
+    }
+    let args: [str; 10] = [
+        "-y",
+        "-loglevel", "error",
+        "-i", svg_path,
+        "-frames:v", "1",
+        "-pix_fmt", "rgba",
+        safe_path.clone(),
+    ]
+    let res = bloodkit.proc.run_sandboxed(policy, ffmpeg_bin, args)
+    if !res.ok {
+        let detail = if !res.blocked_reason.is_empty() { res.blocked_reason } else { res.stderr }
+        return .Err("librsvg PNG render failed (exit ${res.exit_code}): ${detail}")
+    }
+    let info_ok = try {
+        let info = bloodkit.visual.inspect_png_file(safe_path)?
+        info.width == expected_w && info.height == expected_h
+    } catch {
+        bloodkit.visual.VisualError { .. } => false
+    }
+    if !info_ok {
+        return .Err("rendered PNG failed dimension/header verification: ${safe_path}")
+    }
+    let sz = try { std.sys.Fs.stat(safe_path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(RenderFrameResult {
+        output_path: safe_path,
+        width: expected_w,
+        height: expected_h,
+        frame_idx: 0u64,
+        total_frames: 1u64,
+        bytes_written: sz,
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+/// Writes a `FrameBuffer` as a verified PNG file on disk using pure-Blood PNG encoding.
+pub fn write_framebuffer_png_verified(
+    fb: FrameBuffer,
+    out_png_path: str,
+    frame_idx: u64,
+    total_frames: u64,
+) -> Result<RenderFrameResult, str> needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let safe_path = validate_safe_output_path(out_png_path)?
+    let png = encode_rgba_to_png(fb.width, fb.height, fb.rgba.view_of())?
+    let _ = ensure_parent_dir(safe_path)?
+    if (try std.sys.Fs.write_atomic(safe_path, png.view_of())) is .Err(_) {
+        return .Err("failed writing PNG file: ${safe_path}")
+    }
+    let ok = try {
+        let info = bloodkit.visual.inspect_png_file(safe_path)?
+        info.width == fb.width && info.height == fb.height
+    } catch {
+        bloodkit.visual.VisualError { .. } => false
+    }
+    if !ok {
+        return .Err("written PNG failed verification: ${safe_path}")
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(RenderFrameResult {
+        output_path: safe_path,
+        width: fb.width,
+        height: fb.height,
+        frame_idx: frame_idx,
+        total_frames: total_frames,
+        bytes_written: png.len(),
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+/// Renders styled TTF/OTF typography lines directly to a straight-alpha RGBA PNG via `librsvg`,
+/// automatically falling back to pure-Blood anti-aliased vector rendering if `ffmpeg` lacks `librsvg`.
+pub fn render_typography_plate_png(
+    width: u32,
+    height: u32,
+    bg_hex: str,
+    transparent_bg: bool,
+    items: [PositionedText],
+    out_png_path: str,
+) -> Result<RenderFrameResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if width < MIN_MOTION_WIDTH || width > MAX_MOTION_WIDTH || height < MIN_MOTION_HEIGHT || height > MAX_MOTION_HEIGHT {
+        return .Err("typography plate dimensions out of allowed bounds")
+    }
+    if items.len > MAX_TYPOGRAPHY_ITEMS {
+        return .Err("typography item count exceeds max cap (${MAX_TYPOGRAPHY_ITEMS})")
+    }
+    for it in items {
+        if it.text.len() > MAX_TYPOGRAPHY_ITEM_BYTES || has_xml_ctrl_byte(it.text) {
+            return .Err("typography item text exceeds byte limit or contains illegal XML control bytes")
+        }
+    }
+    let svg = build_typography_svg(width, height, bg_hex, transparent_bg, items)
+    if rasterize_svg_to_png_via_librsvg(svg, width, height, out_png_path) is .Ok(res) {
+        return .Ok(res)
+    }
+    let fill = if transparent_bg { Rgba8.new(0u8, 0u8, 0u8, 0u8) } else { hex_to_rgba8(bg_hex, 1.0f32, Rgba8.new(11u8, 15u8, 26u8, 255u8)) }
+    let fb = FrameBuffer.new(width, height, fill)
+    let i: u64 = 0u64
+    while i < items.len {
+        let it = items[i]
+        draw_styled_text(mut fb, it.x.to_i32(), it.y.to_i32(), it.text, it.style)
+        i += 1u64
+    }
+    write_framebuffer_png_verified(fb, out_png_path, 0u64, 1u64)
+}

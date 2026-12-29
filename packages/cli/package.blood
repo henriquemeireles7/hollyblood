@@ -1,0 +1,19 @@
+Package {
+    name: "hollyblood.cli"
+    version: "0.1.0"
+    entry: "hollyblood.cli.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Net, .Scheduler]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random, .Net, .Scheduler]
+    deps: [
+        Dep { name: "hollyblood.core", caps: [] }
+        Dep { name: "hollyblood.edit", caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Random, .Net, .Scheduler] }
+        Dep { name: "hollyblood.motion", caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Net, .Random, .Scheduler] }
+        Dep { name: "hollyblood.gen", caps: [.Fs, .Env, .Clock, .Random, .Stdio, .Net, .Scheduler] }
+        Dep { name: "bloodkit.http", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90", path: "packages/http" }, caps: [.Net, .Clock, .Random, .Scheduler, .Fs] }
+        Dep { name: "bloodkit.sqlite", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90", path: "packages/sqlite" }, caps: [.Fs, .Clock, .Random, .Stdio] }
+        Dep { name: "bloodkit.mcp", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90", path: "packages/mcp" }, caps: [.Stdio] }
+    ]
+    test_deps: [
+        Dep { name: "bloodkit.visual", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "ac4aa1082b2e6df3fb6619c9e24ca6871a911a90", path: "packages/visual" }, caps: [.Fs] }
+    ]
+}

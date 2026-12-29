@@ -1,0 +1,186 @@
+/// Frame-range rendering and picture-health checks for typed scenes.
+namespace hollyblood.motion
+
+@derive(std.Json, Eq, Show)
+pub struct SceneRenderResult {
+    pub ok: bool = true
+    pub output_path: str
+    pub frames: u64
+    pub bytes_written: u64
+    pub elapsed_ms: u64
+    pub workers: u64 = 1u64
+    pub backend: str = "cpu_tiled"
+}
+
+priv fn scene_scratch(t: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let path = "${temp_root_dir()}/hb-scene-${t}"
+    let mk = try std.sys.Fs.create_dir_mode(path, 448u32)
+    if mk is .Err(_) { return .Err("cannot create private scene directory") }
+    .Ok(path)
+}
+
+priv fn scene_write_frames(
+    spec: Scene3DSpec, meshes: [SceneMesh], start: u64, end: u64, raw: str, rig: C3dStudioRig,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let bg = scene_background(spec)
+    let surface = scene_surface(spec)
+    let opened = try std.sys.Fs.open(raw, .CreateNew)
+    let .Ok(fd) = move opened else { return .Err("cannot open scene frame stream") }
+    let failure = ""
+    for frame in start..end {
+        if scene_frame(spec, meshes, frame, bg.view_of(), rig, mut surface) is .Err(e) {
+            failure = e
+            break
+        }
+        let wr = try std.sys.Fs.write_all(fd, surface.rgb.view_of())
+        if wr is .Err(_) { failure = "scene frame write failed"; break }
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    if !failure.is_empty() { return .Err(failure) }
+    if closed is .Err(_) { return .Err("scene frame stream close failed") }
+    .Ok(true)
+}
+
+priv fn scene_output_path(spec: Scene3DSpec, output: str) -> Result<str, str> {
+    let safe = dist_validate_shard_path(output)?
+    if !safe.lower().ends_with(".mp4") { return .Err("scene requires .mp4 output") }
+    if spec.rig.hdri == safe { return .Err("scene output overlaps HDRI") }
+    for m in spec.meshes {
+        if m.texture.path == safe || m.path == safe { return .Err("scene output overlaps input") }
+    }
+    .Ok(safe)
+}
+
+pub fn render_scene_range(
+    spec: Scene3DSpec, start: u64, end: u64, output: str,
+) -> Result<SceneRenderResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let frames = validate_scene3d(spec)?
+    let count = dist_validate_frame_range(start, end, frames)?
+    let path = scene_output_path(spec, output)?
+    let dir = scene_scratch(t0)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let rig = scene_environment(spec.rig, dir)?
+    let meshes = scene_load_meshes(spec, frames, dir)?
+    let raw = "${dir}/scene.rgb24"
+    let _ = scene_write_frames(spec, meshes.view_of(), start, end, raw, rig)?
+    let _ = ensure_parent_dir(path)?
+    let ff = resolve_ffmpeg_bin()?
+    let _ = dist_encode_shard_rgb24(ff, raw, path, spec.width, spec.height, spec.fps)?
+    let bytes = dist_verify_written_mp4(path, "scene")?
+    .Ok(SceneRenderResult {
+        output_path: path, frames: count, bytes_written: bytes, elapsed_ms: (std.sys.Clock.now() - t0) / 1_000_000u64,
+    })
+}
+
+priv fn scene_rgba(rgb: [u8], w: u32, h: u32) -> FrameBuffer {
+    let n = w.to_u64() * h.to_u64()
+    let rgba: Vec<u8> = Vec.with_capacity(n * 4u64)
+    for i in 0..n {
+        let j = i * 3u64
+        rgba.push(rgb[j])
+        rgba.push(rgb[j + 1u64])
+        rgba.push(rgb[j + 2u64])
+        rgba.push(255u8)
+    }
+    FrameBuffer { width: w, height: h, rgba: move rgba }
+}
+
+pub fn scene_qa(
+    spec: Scene3DSpec, samples: u64,
+) -> Result<FilmQaResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let frames = validate_scene3d(spec)?
+    let dir = scene_scratch(t0)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let rig = scene_environment(spec.rig, dir)?
+    let meshes = scene_load_meshes(spec, frames, dir)?
+    let preview = spec.clone()
+    let (w, h) = qa_scaled_dims(spec.width, spec.height)
+    preview.width = w
+    preview.height = h
+    let bg = scene_background(preview)
+    let surface = scene_surface(preview)
+    let count = std.num.min<u64>(frames, std.num.clamp<u64>(samples, 2u64, 16u64))
+    let out: Vec<FrameBuffer> = Vec.with_capacity(count)
+    for i in 0..count {
+        let f = if count == 1u64 { 0u64 } else { i * (frames - 1u64) / (count - 1u64) }
+        let _ = scene_frame(preview, meshes.view_of(), f, bg.view_of(), rig, mut surface)?
+        out.push(scene_rgba(surface.rgb.view_of(), w, h))
+    }
+    let elapsed = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(film_qa_buffers(out.view_of(), spec.width, spec.height, spec.fps, elapsed))
+}
+
+pub fn render_scene3d(
+    spec: Scene3DSpec, workers: u64, output: str,
+) -> Result<SceneRenderResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let frames = validate_scene3d(spec)?
+    if workers <= 1u64 || frames == 1u64 { return render_scene_range(spec, 0u64, frames, output) }
+    if workers > 4u64 { return .Err("scene workers must be in 1..4") }
+    let path = scene_output_path(spec, output)?
+    let bin = resolve_hollyblood_worker_bin()?
+    let dir = scene_scratch(t0)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let json = "${dir}/scene.json"
+    let wr = try std.sys.write_text(json, std.json.encode(spec))
+    if wr is .Err(_) { return .Err("cannot save worker input") }
+    let n = std.num.min<u64>(frames, workers)
+    let jobs: Vec<Vec<str>> = []
+    let paths: Vec<str> = []
+    for i in 0..n {
+        let out = "${dir}/part-${i}.mp4"
+        let lo = i * frames / n
+        let hi = (i + 1u64) * frames / n
+        jobs.push(["film", "scene", "--spec", json.clone(), "--out", out.clone(), "--start", "${lo}", "--end", "${hi}"])
+        paths.push(out)
+    }
+    let pool = execute_shard_pool(bin, jobs.view_of(), ShardPoolOptions { max_workers: n })?
+    for job in pool.outcomes {
+        if !job.ok { return .Err(job.error.clone()) }
+    }
+    let stitched = stitch_shard_mp4s(paths.view_of(), path)?
+    .Ok(SceneRenderResult {
+        output_path: path, frames, bytes_written: stitched.bytes_written, workers: pool.workers,
+        elapsed_ms: (std.sys.Clock.now() - t0) / 1_000_000u64,
+    })
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SceneMeasureResult {
+    pub ok: bool = true
+    pub width: u32
+    pub height: u32
+    pub frames: u64
+    pub raster_ms: f64
+    pub ms_per_frame: f64
+    pub center_red_sum: u64
+}
+
+/// Full-resolution CPU time series on an already loaded scene, without encoding.
+pub fn measure_scene3d(
+    spec: Scene3DSpec, samples: u64,
+) -> Result<SceneMeasureResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let frames = validate_scene3d(spec)?
+    let count = std.num.min<u64>(frames, std.num.clamp<u64>(samples, 1u64, 120u64))
+    let dir = scene_scratch(std.sys.Clock.now())?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let rig = scene_environment(spec.rig, dir)?
+    let meshes = scene_load_meshes(spec, frames, dir)?
+    let bg = scene_background(spec)
+    let surface = scene_surface(spec)
+    let center = 3u64 * ((surface.height / 2u64) * surface.width + surface.width / 2u64)
+    let sum = 0u64
+    let t0 = std.sys.Clock.now()
+    for i in 0..count {
+        let f = if count == 1u64 { 0u64 } else { i * (frames - 1u64) / (count - 1u64) }
+        let _ = scene_frame(spec, meshes.view_of(), f, bg.view_of(), rig, mut surface)?
+        sum += surface.rgb[center].to_u64()
+    }
+    let elapsed = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+    .Ok(SceneMeasureResult {
+        width: spec.width, height: spec.height, frames: count,
+        raster_ms: elapsed, ms_per_frame: elapsed / count.to_f64(), center_red_sum: sum,
+    })
+}

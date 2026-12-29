@@ -1,0 +1,782 @@
+namespace hollyblood.edit
+
+@derive(std.Json, Eq, Show)
+pub struct ResolvedMediaMeta {
+    pub source_path: str
+    pub duration_ms: u64 = 0u64
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub has_audio: bool = false
+    pub is_image: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExportResult {
+    pub output_path: str
+    pub width: u32
+    pub height: u32
+    pub duration_ms: u64
+    pub file_bytes: u64
+    pub aspect_ratio: str
+    pub tracks_rendered: u64
+    pub clips_rendered: u64
+    pub loudness_normalized: bool
+    pub captions_burned: bool
+    pub elapsed_ms: u64
+    pub draft: bool = false
+    pub loudnorm_two_pass: bool = false
+}
+
+priv struct GraphBuildState {
+    pre: Vec<str>
+    fc: str
+    next_input: u64
+    any_audio: bool
+    base_audio_lbl: str
+    extra_audio_lbls: Vec<str>
+    total_ms: u64
+    scale_flags: str
+    fps: u32
+    audio_only: bool
+}
+
+priv fn new_v2_state(pre: Vec<str>, scale_flags: str, audio_only: bool) -> GraphBuildState {
+    GraphBuildState {
+        pre: pre.clone(), fc: "", next_input: 0u64, any_audio: false, base_audio_lbl: "", extra_audio_lbls: [],
+        total_ms: 0u64, scale_flags: scale_flags.clone(), fps: 0u32, audio_only: audio_only,
+    }
+}
+
+priv fn push_v2_stmt(mut st: GraphBuildState, stmt: str) {
+    if !st.fc.is_empty() { st.fc.push(";") }
+    st.fc.push(stmt)
+}
+
+/// Video statements are dropped from the audio-only loudness measure graph.
+priv fn push_v2_video_stmt(mut st: GraphBuildState, stmt: str) {
+    if !st.audio_only { push_v2_stmt(mut st, stmt) }
+}
+
+/// Audio-only graphs open every input with `-vn` so FFmpeg never decodes video.
+priv fn push_v2_input(mut st: GraphBuildState, path: str) {
+    if st.audio_only { st.pre.push("-vn") }
+    st.pre.push("-i")
+    st.pre.push(path.clone())
+}
+
+priv fn is_unit_v2_speed(speed: f64) -> bool {
+    speed >= 0.9999 && speed <= 1.0001
+}
+
+priv fn is_image_ext(path: str) -> bool {
+    let low = hollyblood.core.ascii_lower_trim(path)
+    low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg")
+        || low.ends_with(".webp") || low.ends_with(".bmp")
+}
+
+priv fn lookup_media_meta(meta: [ResolvedMediaMeta], path: str) -> Option<ResolvedMediaMeta> {
+    for m in meta {
+        if m.source_path == path { return .Some(m.clone()) }
+    }
+    .None
+}
+
+priv fn resolve_clip_eff_duration_ms(c: TrackClip, meta: [ResolvedMediaMeta]) -> u64 {
+    let known = track_clip_known_duration_ms(c)
+    if known > 0u64 { return known }
+    if lookup_media_meta(meta, c.source_path) is .Some(m) {
+        if m.duration_ms > c.source_start_ms {
+            let span = m.duration_ms - c.source_start_ms
+            if !is_unit_v2_speed(c.speed) && c.speed > 0.0 {
+                let scaled = std.f64.round(span.to_f64() / c.speed).to_u64()
+                return if scaled < 10u64 { 10u64 } else { scaled }
+            }
+            return span
+        }
+    }
+    1000u64
+}
+
+priv fn resolve_clip_src_trim_ms(c: TrackClip, eff_dur_ms: u64) -> u64 {
+    if c.source_end_ms > c.source_start_ms {
+        return c.source_end_ms - c.source_start_ms
+    }
+    if c.duration_ms > 0u64 {
+        if !is_unit_v2_speed(c.speed) && c.speed > 0.0 {
+            return std.f64.round(c.duration_ms.to_f64() * c.speed).to_u64()
+        }
+        return c.duration_ms
+    }
+    eff_dur_ms
+}
+
+priv fn clip_is_still_image(c: TrackClip, meta: [ResolvedMediaMeta]) -> bool {
+    let kind = hollyblood.core.ascii_lower_trim(c.kind)
+    if kind == "image" { return true }
+    if lookup_media_meta(meta, c.source_path) is .Some(m) {
+        return m.is_image
+    }
+    is_image_ext(c.source_path)
+}
+
+priv fn clip_has_audio(c: TrackClip, meta: [ResolvedMediaMeta]) -> bool {
+    if c.mute { return false }
+    if clip_is_still_image(c, meta) { return false }
+    if lookup_media_meta(meta, c.source_path) is .Some(m) {
+        return m.has_audio
+    }
+    hollyblood.core.ascii_lower_trim(c.kind) == "video"
+}
+
+priv fn push_loop_image_input(mut pre: Vec<str>, fps: u32, eff_dur_ms: u64, path: str) {
+    let img_flags: [str; 8] = ["-loop", "1", "-framerate", "${fps}", "-t", format_ms_seconds(eff_dur_ms), "-i", path.clone()]
+    for f in img_flags { pre.push(f.clone()) }
+}
+
+priv fn register_clip_input(mut st: GraphBuildState, c: TrackClip, fps: u32, eff_dur_ms: u64, is_img: bool) -> u64 {
+    let idx = st.next_input
+    st.next_input += 1u64
+    if is_img {
+        push_loop_image_input(mut st.pre, fps, eff_dur_ms, c.source_path)
+        return idx
+    }
+    if c.source_start_ms > 0u64 {
+        st.pre.push("-ss")
+        st.pre.push(format_ms_seconds(c.source_start_ms))
+    }
+    let src_dur = resolve_clip_src_trim_ms(c, eff_dur_ms)
+    if src_dur > 0u64 {
+        st.pre.push("-t")
+        st.pre.push(format_ms_seconds(src_dur))
+    }
+    push_v2_input(mut st, c.source_path)
+    idx
+}
+
+priv fn register_matte_input(mut st: GraphBuildState, m: MatteSpec, fps: u32, eff_dur_ms: u64, meta: [ResolvedMediaMeta]) -> u64 {
+    let idx = st.next_input
+    st.next_input += 1u64
+    let is_img = match lookup_media_meta(meta, m.source_path) {
+        .Some(info) => info.is_image
+        .None => is_image_ext(m.source_path)
+    }
+    if is_img {
+        push_loop_image_input(mut st.pre, fps, eff_dur_ms, m.source_path)
+        return idx
+    }
+    if m.start_ms > 0u64 {
+        st.pre.push("-ss")
+        st.pre.push(format_ms_seconds(m.start_ms))
+    }
+    let dur = if m.end_ms > m.start_ms { m.end_ms - m.start_ms } else { eff_dur_ms }
+    st.pre.push("-t")
+    st.pre.push(format_ms_seconds(dur))
+    st.pre.push("-i")
+    st.pre.push(m.source_path.clone())
+    idx
+}
+
+/// Builds a scale/crop/pad fit filter for target `(w, h)` and `fit_mode` (`cover`, `contain`, `fill`)
+/// with swscale `scale_flags` (`lanczos` for finals).
+pub fn build_fit_filter(fit_mode: str, w: u32, h: u32, scale_flags: str) -> str {
+    let norm = hollyblood.core.ascii_lower_trim(fit_mode)
+    match norm {
+        "contain" => "scale=${w}:${h}:force_original_aspect_ratio=decrease:flags=${scale_flags},pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black@0,setsar=1"
+        "fill" => "scale=${w}:${h}:flags=${scale_flags},setsar=1"
+        _ => "scale=${w}:${h}:force_original_aspect_ratio=increase:flags=${scale_flags},crop=${w}:${h},setsar=1"
+    }
+}
+
+priv fn build_v2_audio_clip_stmt(
+    in_idx: u64, out_lbl: str, has_audio: bool, eff_dur_ms: u64, src_dur_ms: u64, speed: f64, delay_ms: u64,
+) -> str {
+    if !has_audio {
+        let dur = format_ms_seconds(eff_dur_ms)
+        return "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=${dur},aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS${out_lbl}"
+    }
+    let node = "[${in_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS"
+    if src_dur_ms > 0u64 {
+        node.push(",atrim=duration=${format_ms_seconds(src_dur_ms)}")
+    }
+    let tempo = build_atempo_chain(speed)
+    if !tempo.is_empty() {
+        node.push(",${tempo},asetpts=PTS-STARTPTS")
+    }
+    if delay_ms > 0u64 {
+        node.push(",adelay=${delay_ms}:all=1")
+    }
+    node.push(out_lbl)
+    node
+}
+
+priv fn build_base_video_stmt(
+    in_idx: u64, idx: u64, c: TrackClip, spec: TimelineV2Spec, eff_dur_ms: u64, scale_flags: str,
+) -> str {
+    let fit = build_fit_filter(c.fit_mode, spec.width, spec.height, scale_flags)
+    let node = "[${in_idx}:v]setpts=PTS-STARTPTS"
+    let src_dur = resolve_clip_src_trim_ms(c, eff_dur_ms)
+    if src_dur > 0u64 {
+        node.push(",trim=duration=${format_ms_seconds(src_dur)}")
+    }
+    if !is_unit_v2_speed(c.speed) {
+        node.push(",setpts=PTS/${c.speed}")
+    }
+    node.push(",${fit},fps=${spec.fps},settb=AVTB,format=yuv420p,setpts=PTS-STARTPTS[bv${idx}]")
+    node
+}
+
+priv fn is_frame_aligned_ms(ms: u64, fps: u32) -> bool {
+    fps > 0u32 && (ms * fps.to_u64()) % 1000u64 == 0u64
+}
+
+priv fn can_window_xfade(td: u64, offset_ms: u64, d_i: u64, fps: u32) -> bool {
+    if fps == 0u32 || td == 0u64 || offset_ms == 0u64 || d_i <= td { return false }
+    if !is_frame_aligned_ms(td, fps) || !is_frame_aligned_ms(offset_ms, fps) { return false }
+    let fps_u = fps.to_u64()
+    offset_ms * fps_u >= 1000u64 && td * fps_u >= 1000u64 && (d_i - td) * fps_u >= 1000u64
+}
+
+/// xfade only accepts unsubsampled formats, so a full-length xfade converts every base frame
+/// yuv420p -> yuv444p -> yuv420p. When the overlap sits on the frame grid with at least one
+/// frame in each segment, only the overlap is crossfaded (using exact frame indices) and the
+/// rest is concatenated untouched in yuv420p; off-grid or degenerate overlaps keep full xfade.
+priv fn push_v2_xfade(mut st: GraphBuildState, i: u64, cur_v: str, kind: str, td: u64, offset_ms: u64, d_i: u64) {
+    if st.audio_only { return }
+    let td_s = format_ms_seconds(td)
+    if !can_window_xfade(td, offset_ms, d_i, st.fps) {
+        let off_s = format_ms_seconds(offset_ms)
+        push_v2_video_stmt(mut st, "${cur_v}[bv${i}]xfade=transition=${kind}:duration=${td_s}:offset=${off_s}[bvx${i}]")
+        return
+    }
+    let fps_u = st.fps.to_u64()
+    let off_f = (offset_ms * fps_u) / 1000u64
+    let td_f = (td * fps_u) / 1000u64
+    let stmts: [str; 8] = [
+        "${cur_v}split=2[xa${i}][xo${i}]",
+        "[xa${i}]trim=end_frame=${off_f}[xh${i}]",
+        "[xo${i}]trim=start_frame=${off_f},setpts=PTS-STARTPTS[xt${i}]",
+        "[bv${i}]split=2[xb${i}][xi${i}]",
+        "[xb${i}]trim=end_frame=${td_f}[xbh${i}]",
+        "[xi${i}]trim=start_frame=${td_f},setpts=PTS-STARTPTS[xbt${i}]",
+        "[xt${i}][xbh${i}]xfade=transition=${kind}:duration=${td_s}:offset=0,format=yuv420p[xf${i}]",
+        "[xh${i}][xf${i}][xbt${i}]concat=n=3:v=1:a=0[bvx${i}]",
+    ]
+    for stmt in stmts { push_v2_video_stmt(mut st, stmt) }
+}
+
+priv fn chain_base_transition(
+    mut st: GraphBuildState, i: u64, cur_v: str, cur_a: str,
+    c: TrackClip, acc_ms: u64, d_i: u64, base_any_audio: bool,
+) -> Result<(str, str, u64), str> {
+    let kind = parse_transition_kind(c.transition_in.kind)?
+    let td = if kind == "none" { 0u64 } else { c.transition_in.duration_ms }
+    if td == 0u64 {
+        push_v2_video_stmt(mut st, "${cur_v}[bv${i}]concat=n=2:v=1:a=0[bvx${i}]")
+        let next_a = if base_any_audio {
+            push_v2_stmt(mut st, "${cur_a}[ba${i}]concat=n=2:v=0:a=1[bax${i}]")
+            "[bax${i}]"
+        } else { "" }
+        return .Ok(("[bvx${i}]", next_a, acc_ms + d_i))
+    }
+    if td >= acc_ms || td >= d_i {
+        return .Err("transition overlap (${td}ms) must be strictly less than outgoing (${acc_ms}ms) and incoming (${d_i}ms) clip durations")
+    }
+    let offset_ms = acc_ms - td
+    let td_s = format_ms_seconds(td)
+    let off_s = format_ms_seconds(offset_ms)
+    push_v2_xfade(mut st, i, cur_v, kind, td, offset_ms, d_i)
+    let next_a = if base_any_audio {
+        if c.transition_in.audio_crossfade {
+            push_v2_stmt(mut st, "${cur_a}[ba${i}]acrossfade=d=${td_s}:c1=tri:c2=tri[bax${i}]")
+        } else {
+            push_v2_stmt(mut st, "${cur_a}atrim=duration=${off_s},asetpts=PTS-STARTPTS[bac${i}]")
+            push_v2_stmt(mut st, "[bac${i}][ba${i}]concat=n=2:v=0:a=1[bax${i}]")
+        }
+        "[bax${i}]"
+    } else { "" }
+    .Ok(("[bvx${i}]", next_a, acc_ms + d_i - td))
+}
+
+priv fn compile_base_track(
+    mut st: GraphBuildState,
+    track: VideoTrack,
+    spec: TimelineV2Spec,
+    meta: [ResolvedMediaMeta],
+) -> Result<str, str> {
+    if track.clips.is_empty() {
+        return .Err("base track must contain at least one clip")
+    }
+    let base_any_audio = false
+    for c in track.clips {
+        if clip_has_audio(c, meta) { base_any_audio = true }
+    }
+    let durs: Vec<u64> = Vec.with_capacity(track.clips.len())
+    let i: u64 = 0u64
+    while i < track.clips.len() {
+        let c = track.clips[i]
+        let eff_dur = resolve_clip_eff_duration_ms(c, meta)
+        let has_a = clip_has_audio(c, meta)
+        let in_idx = if st.audio_only && !has_a {
+            0u64
+        } else {
+            register_clip_input(mut st, c, spec.fps, eff_dur, clip_is_still_image(c, meta))
+        }
+        push_v2_video_stmt(mut st, build_base_video_stmt(in_idx, i, c, spec, eff_dur, st.scale_flags))
+        if base_any_audio {
+            let src_dur = resolve_clip_src_trim_ms(c, eff_dur)
+            push_v2_stmt(mut st, build_v2_audio_clip_stmt(in_idx, "[ba${i}]", has_a, eff_dur, src_dur, c.speed, 0u64))
+        }
+        durs.push(eff_dur)
+        i += 1u64
+    }
+    let cur_v = "[bv0]"
+    let cur_a = if base_any_audio { "[ba0]" } else { "" }
+    let acc_ms = durs[0u64]
+    let j: u64 = 1u64
+    while j < track.clips.len() {
+        let (nv, na, nacc) = chain_base_transition(mut st, j, cur_v, cur_a, track.clips[j], acc_ms, durs[j], base_any_audio)?
+        cur_v = nv
+        cur_a = na
+        acc_ms = nacc
+        j += 1u64
+    }
+    st.total_ms = acc_ms
+    if base_any_audio {
+        st.any_audio = true
+        st.base_audio_lbl = cur_a
+    }
+    .Ok(cur_v)
+}
+
+priv fn build_matte_plane_stmt(
+    m_idx: u64, oid: u64, mode: MatteMode, invert: bool, ow: u32, oh: u32, fps: u32, scale_flags: str,
+) -> str {
+    let base = "[${m_idx}:v]scale=${ow}:${oh}:flags=${scale_flags},setsar=1,fps=${fps},settb=AVTB"
+    match mode {
+        .Alpha => {
+            let neg = if invert { ",negate" } else { "" }
+            "${base},format=rgba,alphaextract${neg},setpts=PTS-STARTPTS[ovm${oid}]"
+        }
+        .InvertedLuma => "${base},format=gray,negate,setpts=PTS-STARTPTS[ovm${oid}]"
+        .Luma => {
+            let neg = if invert { ",negate" } else { "" }
+            "${base},format=gray${neg},setpts=PTS-STARTPTS[ovm${oid}]"
+        }
+        .None => ""
+    }
+}
+
+priv fn build_overlay_prep_chain(
+    mut st: GraphBuildState,
+    in_idx: u64,
+    oid: u64,
+    c: TrackClip,
+    spec: TimelineV2Spec,
+    eff_dur_ms: u64,
+    meta: [ResolvedMediaMeta],
+) -> Result<str, str> {
+    let ow = if c.width > 0u32 { c.width } else { spec.width }
+    let oh = if c.height > 0u32 { c.height } else { spec.height }
+    let fit = build_fit_filter(c.fit_mode, ow, oh, st.scale_flags)
+    let src_dur = resolve_clip_src_trim_ms(c, eff_dur_ms)
+    let raw = "[${in_idx}:v]setpts=PTS-STARTPTS"
+    if src_dur > 0u64 {
+        raw.push(",trim=duration=${format_ms_seconds(src_dur)}")
+    }
+    if !is_unit_v2_speed(c.speed) {
+        raw.push(",setpts=PTS/${c.speed}")
+    }
+    raw.push(",${fit},fps=${spec.fps},settb=AVTB,format=rgba,setpts=PTS-STARTPTS[ovr${oid}]")
+    push_v2_stmt(mut st, raw)
+
+    let cur = "[ovr${oid}]"
+    let matte_mode = parse_matte_mode(c.matte.mode)?
+    if matte_mode != .None {
+        let m_idx = register_matte_input(mut st, c.matte, spec.fps, eff_dur_ms, meta)
+        push_v2_stmt(mut st, build_matte_plane_stmt(m_idx, oid, matte_mode, c.matte.invert, ow, oh, spec.fps, st.scale_flags))
+        push_v2_stmt(mut st, "${cur}[ovm${oid}]alphamerge[ovmg${oid}]")
+        cur = "[ovmg${oid}]"
+    }
+    let start_s = format_ms_seconds(c.timeline_start_ms)
+    let tail = "${cur}format=rgba"
+    if c.opacity < 0.9999 {
+        tail.push(",colorchannelmixer=aa=${c.opacity}")
+    }
+    tail.push(",setpts=PTS-STARTPTS+${start_s}/TB[ov${oid}]")
+    push_v2_stmt(mut st, tail)
+    .Ok("[ov${oid}]")
+}
+
+priv fn compile_overlay_clip(
+    mut st: GraphBuildState,
+    cur_v: str,
+    oid: u64,
+    c: TrackClip,
+    spec: TimelineV2Spec,
+    meta: [ResolvedMediaMeta],
+) -> Result<str, str> {
+    let eff_dur = resolve_clip_eff_duration_ms(c, meta)
+    let has_a = clip_has_audio(c, meta)
+    let end_ms = c.timeline_start_ms + eff_dur
+    if end_ms > st.total_ms { st.total_ms = end_ms }
+    if st.audio_only && !has_a { return .Ok(cur_v.clone()) }
+    let in_idx = register_clip_input(mut st, c, spec.fps, eff_dur, clip_is_still_image(c, meta))
+    let next_v = if st.audio_only { cur_v.clone() } else {
+        let ov_lbl = build_overlay_prep_chain(mut st, in_idx, oid, c, spec, eff_dur, meta)?
+        let start_s = format_ms_seconds(c.timeline_start_ms)
+        let end_s = format_ms_seconds(end_ms)
+        push_v2_stmt(
+            mut st,
+            "${cur_v}${ov_lbl}overlay=x=${c.x}:y=${c.y}:eof_action=pass:enable='between(t,${start_s},${end_s})'[comp${oid}]",
+        )
+        "[comp${oid}]"
+    }
+    if has_a {
+        let src_dur = resolve_clip_src_trim_ms(c, eff_dur)
+        let a_lbl = "[oa${oid}]"
+        push_v2_stmt(mut st, build_v2_audio_clip_stmt(in_idx, a_lbl, true, eff_dur, src_dur, c.speed, c.timeline_start_ms))
+        st.extra_audio_lbls.push(a_lbl)
+        st.any_audio = true
+    }
+    .Ok(next_v)
+}
+
+priv fn compile_audio_layers_v2(
+    mut st: GraphBuildState,
+    layers: [AudioLayer],
+) {
+    let idx: u64 = 0u64
+    for layer in layers {
+        let in_idx = st.next_input
+        st.next_input += 1u64
+        push_v2_input(mut st, layer.source_path)
+        let gain = safe_f64_in(layer.gain_db, -60.0, 24.0, 0.0)
+        let delay = if layer.offset_ms > 0u64 { "adelay=${layer.offset_ms}:all=1," } else { "" }
+        let bed_lbl = "[al${idx}]"
+        push_v2_stmt(
+            mut st,
+            "[${in_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,${delay}volume=${gain}dB${bed_lbl}",
+        )
+        if layer.duck_under_speech && !st.base_audio_lbl.is_empty() {
+            let dlg = "[dlg${idx}]"
+            let sc = "[sc${idx}]"
+            let dk = "[dk${idx}]"
+            push_v2_stmt(mut st, "${st.base_audio_lbl}asplit=2${dlg}${sc}")
+            push_v2_stmt(mut st, "${bed_lbl}${sc}sidechaincompress=threshold=0.03:ratio=8.0:attack=20.0:release=250.0${dk}")
+            st.base_audio_lbl = dlg
+            st.extra_audio_lbls.push(dk)
+        } else {
+            st.extra_audio_lbls.push(bed_lbl)
+        }
+        st.any_audio = true
+        idx += 1u64
+    }
+}
+
+priv fn finalize_v2_audio_chain(
+    mut st: GraphBuildState,
+    loudnorm_filter: str,
+) -> str {
+    if !st.any_audio { return "" }
+    if st.base_audio_lbl.is_empty() {
+        let dur = format_ms_seconds(if st.total_ms > 0u64 { st.total_ms } else { 1000u64 })
+        push_v2_stmt(
+            mut st,
+            "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=${dur},aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[abed]",
+        )
+        st.base_audio_lbl = "[abed]"
+    }
+    let cur_a = st.base_audio_lbl.clone()
+    if !st.extra_audio_lbls.is_empty() {
+        let inputs = cur_a.clone()
+        for lbl in st.extra_audio_lbls {
+            inputs.push(lbl)
+        }
+        let count = 1u64 + st.extra_audio_lbls.len()
+        push_v2_stmt(mut st, "${inputs}amix=inputs=${count}:duration=first:normalize=0[amixed]")
+        cur_a = "[amixed]"
+    }
+    if !loudnorm_filter.is_empty() {
+        push_v2_stmt(mut st, "${cur_a}${loudnorm_filter},aresample=48000[aout]")
+        return "[aout]"
+    }
+    cur_a
+}
+
+/// Compiles the base track and every overlay track of `spec` into `st`, returning the composited
+/// video label (unused when `st.audio_only`).
+priv fn compile_v2_tracks(
+    mut st: GraphBuildState,
+    spec: TimelineV2Spec,
+    media_meta: [ResolvedMediaMeta],
+) -> Result<str, str> {
+    let _ = validate_timeline_v2(spec)?
+    st.fps = spec.fps
+    let sorted = sort_tracks_by_z_index(spec.tracks.view_of())
+    let base_idx: u64 = 0u64
+    while base_idx < sorted.len() && sorted[base_idx].clips.is_empty() {
+        base_idx += 1u64
+    }
+    if base_idx >= sorted.len() {
+        return .Err("timeline v2 contains no non-empty tracks")
+    }
+    let cur_v = compile_base_track(mut st, sorted[base_idx], spec, media_meta)?
+    let oid: u64 = 0u64
+    let ti = base_idx + 1u64
+    while ti < sorted.len() {
+        for oc in sorted[ti].clips {
+            cur_v = compile_overlay_clip(mut st, cur_v, oid, oc, spec, media_meta)?
+            oid += 1u64
+        }
+        ti += 1u64
+    }
+    .Ok(cur_v)
+}
+
+/// Pure compiler from a multi-track `TimelineV2Spec` into a single fused FFmpeg `-filter_complex`
+/// script, returning `(pre_input_args, filtergraph, video_label, audio_label)`. Sources are
+/// resized with swscale `scale_flags` (`hollyblood.core.scale_flags_for`).
+pub fn build_timeline_v2_filtergraph(
+    spec: TimelineV2Spec,
+    media_meta: [ResolvedMediaMeta],
+    ass_path: str,
+    loudnorm_filter: str,
+    include_ass: bool,
+    scale_flags: str,
+) -> Result<(Vec<str>, str, str, str), str> {
+    let pre: Vec<str> = ["-y", "-loglevel", "error"]
+    if spec.emit_progress_ndjson {
+        pre.push("-nostats")
+        pre.push("-progress")
+        pre.push("pipe:2")
+    }
+    let st = new_v2_state(pre, scale_flags, false)
+    let cur_v = compile_v2_tracks(mut st, spec, media_meta)?
+    let post_v = "${cur_v}format=yuv420p"
+    if include_ass && !ass_path.is_empty() {
+        post_v.push(",ass=${escape_ass_filter_path(ass_path)}")
+    }
+    post_v.push("[vout]")
+    push_v2_stmt(mut st, post_v)
+    compile_audio_layers_v2(mut st, spec.audio_layers.view_of())
+    let a_lbl = finalize_v2_audio_chain(mut st, loudnorm_filter)
+    .Ok((st.pre, st.fc, "[vout]", a_lbl))
+}
+
+priv fn estimate_base_track_ms(clips: [TrackClip], meta: [ResolvedMediaMeta]) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < clips.len {
+        let c = clips[i]
+        let d = resolve_clip_eff_duration_ms(c, meta)
+        let td = if i > 0u64 && c.transition_in.kind != "none" { c.transition_in.duration_ms } else { 0u64 }
+        total = if total + d > td { total + d - td } else { total + d }
+        i += 1u64
+    }
+    total
+}
+
+priv fn max_overlay_track_end_ms(clips: [TrackClip], meta: [ResolvedMediaMeta], current_max: u64) -> u64 {
+    let best = current_max
+    for oc in clips {
+        let end_ms = oc.timeline_start_ms + resolve_clip_eff_duration_ms(oc, meta)
+        if end_ms > best { best = end_ms }
+    }
+    best
+}
+
+priv fn estimate_timeline_v2_duration_ms(spec: TimelineV2Spec, meta: [ResolvedMediaMeta]) -> u64 {
+    let sorted = sort_tracks_by_z_index(spec.tracks.view_of())
+    let best: u64 = 0u64
+    let found_base = false
+    for t in sorted {
+        if t.clips.is_empty() { continue }
+        if !found_base {
+            found_base = true
+            best = estimate_base_track_ms(t.clips.view_of(), meta)
+        } else {
+            best = max_overlay_track_end_ms(t.clips.view_of(), meta, best)
+        }
+    }
+    if best > 0u64 { best } else { 1000u64 }
+}
+
+priv fn probe_and_cache_v2_source(
+    path: str,
+    output_path: str,
+    mut out: Vec<ResolvedMediaMeta>,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if path == output_path {
+        return .Err("output_path must differ from media source_path: ${path}")
+    }
+    for existing in out {
+        if existing.source_path == path { return .Ok(true) }
+    }
+    if !fs_path_exists(path) {
+        return .Err("media source not found: ${path}")
+    }
+    let info = probe_media_info(path)?
+    let img = is_image_ext(path) || (!info.has_audio && info.duration_ms == 0u64)
+    out.push(ResolvedMediaMeta {
+        source_path: path.clone(),
+        duration_ms: info.duration_ms,
+        width: info.width,
+        height: info.height,
+        has_audio: info.has_audio,
+        is_image: img,
+    })
+    .Ok(true)
+}
+
+priv fn probe_timeline_v2_sources(
+    spec: TimelineV2Spec,
+) -> Result<Vec<ResolvedMediaMeta>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out: Vec<ResolvedMediaMeta> = []
+    for t in spec.tracks {
+        for c in t.clips {
+            let _ = probe_and_cache_v2_source(c.source_path, spec.export.output_path, mut out)?
+            if parse_matte_mode(c.matte.mode)? != .None {
+                let _ = probe_and_cache_v2_source(c.matte.source_path, spec.export.output_path, mut out)?
+            }
+        }
+    }
+    for l in spec.audio_layers {
+        let _ = probe_and_cache_v2_source(l.source_path, spec.export.output_path, mut out)?
+    }
+    .Ok(out)
+}
+
+priv fn resolve_v2_ass_path(
+    spec: TimelineV2Spec,
+    mut temps: Vec<str>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if !spec.captions.enabled { return .Ok("") }
+    let existing = spec.captions.ass_path.clone()
+    if !existing.is_empty() {
+        return if fs_path_exists(existing) { .Ok(existing) } else { .Err("ass file not found: ${existing}") }
+    }
+    let preset = parse_caption_preset(spec.captions.preset)?
+    let tmp_ass = make_temp_file_path("capv2", "ass")?
+    temps.push(tmp_ass.clone())
+    let _written = write_ass_subtitles(spec.captions.words.view_of(), preset, spec.width, spec.height, tmp_ass)?
+    .Ok(tmp_ass)
+}
+
+priv fn push_arg_slice(mut dst: Vec<str>, items: [str]) {
+    for it in items { dst.push(it.clone()) }
+}
+
+priv fn build_v2_post_args(spec: TimelineV2Spec, v_lbl: str, a_lbl: str) -> Vec<str> {
+    let preset = if spec.export.preset.trim().is_empty() { "fast" } else { spec.export.preset.trim() }
+    let args: Vec<str> = ["-map", v_lbl.clone()]
+    if !a_lbl.is_empty() {
+        push_arg_slice(mut args, ["-map", a_lbl.clone()])
+    }
+    push_arg_slice(mut args, [
+        "-c:v", "libx264", "-preset", preset, "-crf", "${spec.export.crf}", "-pix_fmt", "yuv420p",
+    ])
+    if !a_lbl.is_empty() {
+        push_arg_slice(mut args, ["-c:a", "aac", "-ar", "48000", "-b:a", "192k"])
+    } else {
+        args.push("-an")
+    }
+    push_arg_slice(mut args, ["-movflags", "+faststart", spec.export.output_path.clone()])
+    args
+}
+
+priv fn count_v2_clips(spec: TimelineV2Spec) -> u64 {
+    let total: u64 = 0u64
+    for t in spec.tracks { total += t.clips.len() }
+    total
+}
+
+/// Renders a multi-track `TimelineV2Spec` in a single fused FFmpeg `-filter_complex` pass,
+/// emitting monotonic 0-100% NDJSON `ProgressEvent`s on stderr when `emit_progress_ndjson == true`,
+/// and verifying the output MP4 via `probe_media_info`.
+pub fn render_timeline_v2(
+    spec: TimelineV2Spec,
+) -> Result<ExportResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    render_timeline_v2_scaled(spec, hollyblood.core.scale_flags_for(hollyblood.core.RenderQuality.Final))
+}
+
+/// `render_timeline_v2` resizing sources with swscale `scale_flags` (drafts use a cheaper scaler).
+pub fn render_timeline_v2_scaled(
+    spec: TimelineV2Spec,
+    scale_flags: str,
+) -> Result<ExportResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+    let _ = validate_timeline_v2(spec)?
+    let meta = probe_timeline_v2_sources(spec)?
+    let est_ms = estimate_timeline_v2_duration_ms(spec, meta.view_of())
+    if spec.emit_progress_ndjson {
+        emit_progress_stderr_fs(ProgressEvent {
+            schema: PROGRESS_SCHEMA_VERSION,
+            stage: "init",
+            pct: 0.0,
+            out_time_ms: 0u64,
+            total_ms: est_ms,
+            frame: 0u64,
+            speed: "",
+        })
+    }
+    let temps: Vec<str> = []
+    let ass_path = match resolve_v2_ass_path(spec, mut temps) {
+        .Ok(p) => p
+        .Err(e) => {
+            for tp in temps { cleanup_temp_file(tp) }
+            return .Err(e)
+        }
+    }
+    let (loudnorm_f, two_pass) = resolve_v2_loudnorm_filter(spec, meta.view_of())
+    let graph_res = build_timeline_v2_filtergraph(spec, meta.view_of(), ass_path, loudnorm_f, true, scale_flags)
+    let (pre, fc, v_lbl, a_lbl) = match graph_res {
+        .Ok(g) => g
+        .Err(e) => {
+            for tp in temps { cleanup_temp_file(tp) }
+            return .Err(e)
+        }
+    }
+    let post = build_v2_post_args(spec, v_lbl, a_lbl)
+    let cmd_res = run_ffmpeg_with_script(pre.view_of(), "-/filter_complex", fc, post.view_of(), DEFAULT_FFMPEG_TIMEOUT_MS)
+    for tp in temps { cleanup_temp_file(tp) }
+    if !cmd_res.ok {
+        return .Err("ffmpeg render_timeline_v2 failed: ${cmd_res.stderr.trim()} ${cmd_res.blocked_reason}")
+    }
+    let out_info = probe_media_info(spec.export.output_path)?
+    if !out_info.has_video || out_info.width == 0u32 || out_info.height == 0u32 {
+        return .Err("render_timeline_v2 output has no valid video stream: ${spec.export.output_path}")
+    }
+    if spec.emit_progress_ndjson {
+        let final_ms = if out_info.duration_ms > 0u64 { out_info.duration_ms } else { est_ms }
+        emit_v2_progress_from_stderr(cmd_res.stderr, final_ms)
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(ExportResult {
+        output_path: spec.export.output_path.clone(),
+        width: out_info.width,
+        height: out_info.height,
+        duration_ms: out_info.duration_ms,
+        file_bytes: out_info.file_bytes,
+        aspect_ratio: v2_reduced_ratio(out_info.width, out_info.height),
+        tracks_rendered: spec.tracks.len(),
+        clips_rendered: count_v2_clips(spec),
+        loudness_normalized: !a_lbl.is_empty() && spec.export.normalize_loudness,
+        captions_burned: !ass_path.is_empty(),
+        elapsed_ms: elapsed_ms,
+        loudnorm_two_pass: two_pass && !a_lbl.is_empty(),
+    })
+}
+
+/// Reduces real output dimensions to a `w:h` label (1920x1080 -> `16:9`), so the result
+/// reports what was rendered instead of the v1 export default.
+priv fn v2_reduced_ratio(w: u32, h: u32) -> str {
+    if w == 0u32 || h == 0u32 { return "0:0" }
+    let a = w
+    let b = h
+    while b != 0u32 {
+        let t = a % b
+        a = b
+        b = t
+    }
+    "${w / a}:${h / a}"
+}

@@ -1,0 +1,102 @@
+/// Unified 100% headless JSON CLI entrypoint for `hollyblood` (`edit`, `motion`, `gen`).
+namespace hollyblood.cli
+
+priv fn build_version_payload() -> (u8, str) {
+    let pkgs: Vec<str> = [
+        hollyblood.core.package_name(),
+        hollyblood.edit.package_name(),
+        hollyblood.motion.package_name(),
+        hollyblood.gen.package_name(),
+        "hollyblood.cli",
+    ]
+    for dep in cli_runtime_deps() {
+        pkgs.push(dep.clone())
+    }
+    let payload = VersionPayload {
+        ok: true,
+        name: "hollyblood",
+        version: hollyblood.core.version(),
+        toolchain: "0.0.23",
+        headless: true,
+        packages: pkgs,
+    }
+    (0u8, std.json.encode(payload))
+}
+
+priv fn build_doctor_payload(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env } {
+    let _ = flag_bool(args, "--json")
+    let media = hollyblood.edit.media_doctor()
+    let vendor = hollyblood.motion.bloodshot_vendor_info()
+    let templates = hollyblood.motion.list_motion_templates()
+    let adapters = hollyblood.gen.list_adapters()
+    let payload = DoctorPayload {
+        ok: media.ready && templates.len() == 4u64 && adapters.len() >= 11u64,
+        name: "hollyblood",
+        version: hollyblood.core.version(),
+        headless: true,
+        ffmpeg_ready: media.ready,
+        ffmpeg_path: media.ffmpeg_path,
+        ffprobe_path: media.ffprobe_path,
+        motion_templates: templates.len(),
+        gen_adapters: adapters.len(),
+        bloodshot_commit: vendor.upstream_commit,
+    }
+    let code = if payload.ok { 0u8 } else { 1u8 }
+    (code, std.json.encode(payload))
+}
+
+/// Executes a unified `hollyblood` CLI invocation and returns `(exit_code, json_output)`.
+pub fn run_cli(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    let argv = match precheck_cli_args(args) {
+        .Ok(a) => a
+        .Err(done) => return done
+    }
+    let cmd = argv[0u64].clone()
+    let rest = slice_args(argv.view_of(), 1u64)
+    match cmd {
+        "version" => build_version_payload()
+        "batch" => cmd_batch(rest.view_of())
+        "doctor" => build_doctor_payload(rest.view_of())
+        "qa" => cmd_qa(rest.view_of())
+        "storyboard" => cmd_storyboard(rest.view_of())
+        "edit" => dispatch_edit(rest.view_of())
+        "motion" => dispatch_motion(rest.view_of())
+        "film" => dispatch_film(rest.view_of())
+        "gen" => dispatch_gen(rest.view_of())
+        "hybrid" => cmd_hybrid(rest.view_of())
+        "graph" => cmd_graph(rest.view_of())
+        "series" => cmd_series(rest.view_of())
+        "schema" => cmd_schema(rest.view_of())
+        "validate" => cmd_validate(rest.view_of())
+        "mcp" => err_json("mcp_stdio_only", "hollyblood mcp serves JSON-RPC on stdio; run it as its own process")
+        _ => err_json("unknown_command", "unknown command: ${cmd}")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if is_mcp_invocation(args.view_of()) {
+            run_hollyblood_mcp_stdio()
+            0u8
+        } else {
+            let (code, body) = run_cli(args.view_of())
+            let line = "${body}\n"
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line))
+            code
+        }
+    }
+}
+
+/// True for `hollyblood mcp`, which serves MCP over stdio instead of printing one JSON line.
+pub fn is_mcp_invocation(args: [str]) -> bool {
+    !args.is_empty() && hollyblood.core.ascii_lower_trim(args[0u64]) == "mcp"
+}
+
+pub fn cli_runtime_deps() -> Vec<str> {
+    [
+        bloodkit.http.package_name(),
+        bloodkit.sqlite.package_name(),
+        bloodkit.mcp.package_name(),
+    ]
+}

@@ -1,0 +1,379 @@
+/// Multi-speaker dialogue assembly: per-line timestamped TTS with a content-addressed line cache,
+/// per-turn timing offsets (pause / overlap), speaker-tagged word timings and a `$0` dry-run default.
+namespace hollyblood.gen
+
+pub const DIALOGUE_SCHEMA: str = "hollyblood.dialogue.v1"
+pub const DIALOGUE_RESULT_SCHEMA: str = "hollyblood.dialogue.result.v1"
+pub const MAX_DIALOGUE_TURNS: u64 = 500u64
+pub const MAX_DIALOGUE_GAP_MS: u64 = 10_000u64
+
+@derive(std.Json, Eq, Show)
+pub struct DialogueTurn {
+    pub speaker_id: str
+    pub voice_id: str = ""
+    pub text: str
+    pub caption_hex: str = ""
+    pub pause_after_ms: u64 = 250u64
+    pub overlap_ms: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DialogueScriptSpec {
+    pub schema: str = DIALOGUE_SCHEMA
+    pub provider: str = "elevenlabs"
+    pub model: str = "eleven_turbo_v2_5"
+    pub voice_settings_json: str = ""
+    pub lead_in_ms: u64 = 0u64
+    pub words_per_minute: u64 = 165u64
+    pub turns: Vec<DialogueTurn>
+}
+
+@derive(Eq, Show)
+pub struct DialogueRunOptions {
+    pub cache_db_path: str = ":memory:"
+    pub dry_run: bool = true
+    pub allow_live_spend: bool = false
+    pub max_cost_cents: i64 = DEFAULT_MAX_COST_CENTS
+    pub vault_path: str = ""
+    pub vault_passphrase: str = ""
+    pub transport: LiveTransportOptions = LiveTransportOptions {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DialogueLineResult {
+    pub index: u64
+    pub speaker_id: str
+    pub voice_id: str
+    pub text: str
+    pub cache_key: str
+    pub caption_hex: str = ""
+    pub cache_hit: bool
+    pub start_ms: u64
+    pub end_ms: u64
+    pub duration_ms: u64
+    pub audio_path: str
+    pub cost_cents: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DialogueRunReport {
+    pub schema: str = DIALOGUE_RESULT_SCHEMA
+    pub mode: str
+    pub line_count: u64
+    pub cache_hits: u64
+    pub cache_misses: u64
+    pub total_duration_ms: u64
+    pub spent_cents: i64
+    pub lines: Vec<DialogueLineResult>
+    pub words: Vec<hollyblood.core.AlignedWord>
+}
+
+priv fn is_safe_speaker_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+priv fn validate_speaker_id(raw: str) -> Result<bool, str> {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 64u64 { return .Err("speaker_id must be 1..=64 characters") }
+    let bs: [u8] = s
+    for b in bs {
+        if !is_safe_speaker_byte(b) { return .Err("speaker_id may only contain A-Z, a-z, 0-9, '_', '-' or '.'") }
+    }
+    .Ok(true)
+}
+
+/// Validates a dialogue script: schema, 1..=500 turns, safe speaker/voice ids, non-empty text, bounded gaps.
+pub fn validate_dialogue_script(spec: DialogueScriptSpec) -> Result<bool, str> {
+    if spec.schema != DIALOGUE_SCHEMA { return .Err("unsupported dialogue schema: ${spec.schema}") }
+    if spec.turns.is_empty() { return .Err("dialogue script needs at least one turn") }
+    if spec.turns.len() > MAX_DIALOGUE_TURNS { return .Err("dialogue script exceeds ${MAX_DIALOGUE_TURNS} turns") }
+    if spec.lead_in_ms > MAX_DIALOGUE_GAP_MS { return .Err("lead_in_ms exceeds ${MAX_DIALOGUE_GAP_MS}") }
+    let idx: u64 = 0u64
+    for t in spec.turns {
+        if validate_speaker_id(t.speaker_id) is .Err(e) { return .Err("turn ${idx}: ${e}") }
+        if !t.voice_id.trim().is_empty() {
+            if validate_voice_id(t.voice_id) is .Err(e) { return .Err("turn ${idx}: ${e}") }
+        }
+        if !t.caption_hex.is_empty() && !hollyblood.core.is_valid_hex_color(t.caption_hex) { return .Err("invalid caption color") }
+        if t.text.len() > MAX_TTS_LINE_CHARS { return .Err("dialogue line too long") }
+        if t.text.trim().is_empty() { return .Err("turn ${idx}: text must not be empty") }
+        if hollyblood.core.has_nul_byte(t.text) { return .Err("turn ${idx}: text must not contain NUL") }
+        if t.pause_after_ms > MAX_DIALOGUE_GAP_MS || t.overlap_ms > MAX_DIALOGUE_GAP_MS {
+            return .Err("turn ${idx}: pause/overlap exceeds ${MAX_DIALOGUE_GAP_MS} ms")
+        }
+        idx += 1u64
+    }
+    .Ok(true)
+}
+
+/// Decodes and validates a `hollyblood.dialogue.v1` JSON script.
+pub fn parse_dialogue_script(raw: str) -> Result<DialogueScriptSpec, str> {
+    let spec = match try std.json.decode<DialogueScriptSpec>(raw) {
+        .Ok(s) => s
+        .Err(b) => return .Err("invalid dialogue script JSON: ${b.format()}")
+    }
+    let _ = validate_dialogue_script(spec)?
+    .Ok(spec)
+}
+
+priv fn turn_voice(t: DialogueTurn) -> str {
+    if t.voice_id.trim().is_empty() { "default" } else { t.voice_id.trim().clone() }
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn estimate_dialogue_line_with_words(key: str, t: DialogueTurn, wpm: u64) -> (CachedLine, Vec<hollyblood.core.AlignedWord>) {
+    let dur = hollyblood.core.estimate_speech_duration_ms(t.text, wpm)
+    let words = hollyblood.core.distribute_words(t.text, 0u64, dur, t.speaker_id, 0.5)
+    let line = CachedLine {
+        cache_key: key.clone(),
+        mode: "dry_run",
+        voice_id: turn_voice(t),
+        text: normalize_line_text(t.text),
+        duration_ms: dur,
+        words_json: std.json.encode(words),
+    }
+    (line, words)
+}
+
+/// Offline `$0` synthesis: estimated duration at `wpm` with char-weighted word timings (confidence 0.5).
+pub fn estimate_dialogue_line(key: str, t: DialogueTurn, wpm: u64) -> CachedLine {
+    let (line, _) = estimate_dialogue_line_with_words(key, t, wpm)
+    line
+}
+
+priv fn line_cost_cents(adapter: ProviderAdapterSpec, text: str) -> Result<i64, str> {
+    let req = GenRequest.default_for(.Voice, text)
+    req.provider = adapter.provider.clone()
+    req.model = adapter.model.clone()
+    let est = estimate_cost(req)?
+    .Ok(est.estimated_cents)
+}
+
+priv fn live_dialogue_line(
+    key: str,
+    t: DialogueTurn,
+    spec: DialogueScriptSpec,
+    adapter: ProviderAdapterSpec,
+    secret_key: str,
+    cost_cents: i64,
+    opts: DialogueRunOptions,
+) -> Result<CachedLine, str> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if opts.transport.archive_dir.trim().is_empty() {
+        return .Err("live dialogue requires transport.archive_dir for line audio")
+    }
+    let voice = turn_voice(t)
+    let line_adapter = adapter.clone()
+    line_adapter.endpoint_url = timestamped_tts_endpoint(adapter, voice)?
+    let payload = build_timestamped_tts_payload(normalize_line_text(t.text), adapter.model, spec.voice_settings_json)?
+    let req = GenRequest.default_for(.Voice, t.text)
+    req.provider = adapter.provider.clone()
+    req.model = adapter.model.clone()
+    req.voice_id = voice.clone()
+    req.idempotency_key = key.clone()
+    req.vault_path = opts.vault_path.clone()
+    let out = execute_live_http_generation(
+        line_adapter, req, payload, secret_key, cost_cents, opts.transport,
+        FallbackRoutePolicy { enabled: false }, opts.vault_passphrase,
+    )?
+    let .Some(asset) = out.archived_asset else {
+        return .Err("timestamped TTS response carried no audio")
+    }
+    let words = if out.alignment_json.is_empty() {
+        []
+    } else {
+        parse_tts_alignment_json(out.alignment_json, t.speaker_id)?
+    }
+    let last_end = if words.is_empty() { 0u64 } else { words[words.len() - 1u64].end_ms }
+    let dur = if last_end > 0u64 { last_end } else { hollyblood.core.estimate_speech_duration_ms(t.text, spec.words_per_minute) }
+    .Ok(CachedLine {
+        cache_key: key.clone(),
+        mode: "live",
+        voice_id: voice,
+        text: normalize_line_text(t.text),
+        duration_ms: dur,
+        audio_path: asset.local_path.clone(),
+        audio_bytes: asset.bytes,
+        words_json: std.json.encode(words),
+        cost_cents: cost_cents,
+        created_ms: wall_ms(),
+    })
+}
+
+priv fn decode_line_words(line: CachedLine) -> Vec<hollyblood.core.AlignedWord> {
+    match try std.json.decode<Vec<hollyblood.core.AlignedWord>>(line.words_json) {
+        .Ok(ws) => ws
+        .Err(_) => []
+    }
+}
+
+/// Next turn start: `end + pause - overlap`, never earlier than the current turn's start.
+pub fn next_turn_cursor(start_ms: u64, end_ms: u64, pause_after_ms: u64, overlap_ms: u64) -> u64 {
+    let after = end_ms + pause_after_ms
+    if overlap_ms >= after - start_ms { start_ms } else { after - overlap_ms }
+}
+
+priv fn resolve_live_key(adapter: ProviderAdapterSpec, opts: DialogueRunOptions, live: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    if !live { return .Ok("") }
+    let (k, _) = resolve_byo_key(adapter, opts.vault_path, opts.vault_passphrase)?
+    .Ok(k)
+}
+
+/// Assembles a dialogue: each line is served from the line cache or synthesized (dry-run estimate at `$0`,
+/// or armed live timestamped TTS when `!dry_run && allow_live_spend` with a BYO key), then laid out on a
+/// shared timeline with per-speaker word timings.
+pub fn run_dialogue(
+    spec: DialogueScriptSpec,
+    opts: DialogueRunOptions,
+) -> Result<DialogueRunReport, str> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let _ = validate_dialogue_script(spec)?
+    if !opts.dry_run && !opts.allow_live_spend {
+        return .Err("live dialogue requires allow_live_spend = true (dry-run is the $0 default)")
+    }
+    let live = !opts.dry_run && opts.allow_live_spend
+    let mode = if live { "live" } else { "dry_run" }
+    let adapter = resolve_adapter(.Voice, spec.provider, spec.model)?
+    let secret_key = resolve_live_key(adapter, opts, live)?
+    let db = open_line_cache(if opts.cache_db_path.trim().is_empty() { ":memory:" } else { opts.cache_db_path })?
+    let run = assemble_dialogue_lines(mut db, spec, opts, adapter, secret_key, mode)
+    close_line_cache(move db)
+    match run {
+        .Ok(r) => .Ok(r)
+        .Err(e) => .Err(redact_secret_text(e, secret_key))
+    }
+}
+
+priv struct PendingDryLine {
+    line: CachedLine
+    words: Vec<hollyblood.core.AlignedWord>
+}
+
+priv fn lookup_dialogue_line(
+    mut db: bsqlite.Database,
+    mut lookup_st: bsqlite.Statement,
+    pending_map: Map<str, PendingDryLine>,
+    live_mode: bool,
+    key: str,
+) -> Option<(CachedLine, Vec<hollyblood.core.AlignedWord>)> needs { std.sys.Fs, std.sys.Clock } {
+    if !live_mode {
+        if pending_map.lookup(key) is .Some(p) {
+            return .Some((p.line.clone(), p.words.clone()))
+        }
+    }
+    let .Some(c) = line_cache_lookup_prepared(mut db, mut lookup_st, key) else { return .None }
+    let ws = decode_line_words(c)
+    .Some((c, ws))
+}
+
+priv fn synthesize_and_cache_turn(
+    mut db: bsqlite.Database,
+    mut pending_map: Map<str, PendingDryLine>,
+    mut pending_writes: Vec<CachedLine>,
+    mut spent: i64,
+    idx: u64,
+    key: str,
+    t: DialogueTurn,
+    spec: DialogueScriptSpec,
+    opts: DialogueRunOptions,
+    adapter: ProviderAdapterSpec,
+    secret_key: str,
+    live_mode: bool,
+) -> Result<(CachedLine, Vec<hollyblood.core.AlignedWord>), str> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if !live_mode {
+        let (fresh, ws) = estimate_dialogue_line_with_words(key, t, spec.words_per_minute)
+        pending_map.insert(key.clone(), PendingDryLine { line: fresh.clone(), words: ws.clone() })
+        pending_writes.push(fresh.clone())
+        return .Ok((fresh, ws))
+    }
+    let cost = line_cost_cents(adapter, t.text)?
+    if spent + cost > opts.max_cost_cents {
+        return .Err("dialogue spend cap: line ${idx} would raise spend to ${spent + cost}c over max ${opts.max_cost_cents}c")
+    }
+    let fresh = live_dialogue_line(key, t, spec, adapter, secret_key, cost, opts)?
+    spent += cost
+    let _ = line_cache_put(mut db, fresh.clone())?
+    let ws = decode_line_words(fresh)
+    .Ok((fresh, ws))
+}
+
+priv fn assemble_dialogue_lines(
+    mut db: bsqlite.Database,
+    spec: DialogueScriptSpec,
+    opts: DialogueRunOptions,
+    adapter: ProviderAdapterSpec,
+    secret_key: str,
+    mode: str,
+) -> Result<DialogueRunReport, str> needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let live_mode = mode == "live"
+    let settings = if live_mode { spec.voice_settings_json.clone() } else { std.json.encode(spec.words_per_minute) }
+    let lookup_st = match move try db.prepare(LINE_CACHE_SELECT_SQL) {
+        .Ok(s) => move s
+        .Err(_) => return .Err("failed preparing dialogue line cache lookup")
+    }
+    let pending_map: Map<str, PendingDryLine> = Map.new()
+    let pending_writes: Vec<CachedLine> = []
+    let lines: Vec<DialogueLineResult> = Vec.with_capacity(spec.turns.len())
+    let words: Vec<hollyblood.core.AlignedWord> = []
+    let cursor = spec.lead_in_ms
+    let total_end: u64 = 0u64
+    let hits: u64 = 0u64
+    let spent: i64 = 0i64
+    let idx: u64 = 0u64
+    let loop_err = ""
+    for t in spec.turns {
+        let voice = turn_voice(t)
+        let key = line_cache_key(mode, adapter.provider, adapter.model, voice, settings, t.text)
+        let cached = lookup_dialogue_line(mut db, mut lookup_st, pending_map, live_mode, key)
+        let hit = cached.is_some()
+        let (line, line_words) = match cached {
+            .Some(pair) => pair
+            .None => match synthesize_and_cache_turn(
+                mut db, mut pending_map, mut pending_writes, mut spent,
+                idx, key, t, spec, opts, adapter, secret_key, live_mode,
+            ) {
+                .Ok(pair) => pair
+                .Err(e) => { loop_err = e; break }
+            }
+        }
+        if hit { hits += 1u64 }
+        let start = cursor
+        let end = start + line.duration_ms
+        for w in hollyblood.core.shift_words(line_words.view_of(), start, t.speaker_id) {
+            words.push(w.clone())
+        }
+        lines.push(DialogueLineResult {
+            index: idx,
+            speaker_id: t.speaker_id.clone(),
+            voice_id: voice,
+            text: line.text.clone(),
+            cache_key: key,
+            caption_hex: t.caption_hex.clone(),
+            cache_hit: hit,
+            start_ms: start,
+            end_ms: end,
+            duration_ms: line.duration_ms,
+            audio_path: line.audio_path.clone(),
+            cost_cents: if hit { 0i64 } else { line.cost_cents },
+        })
+        if end > total_end { total_end = end }
+        cursor = next_turn_cursor(start, end, t.pause_after_ms, t.overlap_ms)
+        idx += 1u64
+    }
+    bloodkit.sqlite.finish_statement_quiet(move lookup_st, mut db)
+    if !loop_err.is_empty() { return .Err(loop_err) }
+    if !live_mode && !pending_writes.is_empty() {
+        let _ = line_cache_put_batch(mut db, pending_writes.view_of())?
+    }
+    .Ok(DialogueRunReport {
+        mode: mode.clone(),
+        line_count: idx,
+        cache_hits: hits,
+        cache_misses: idx - hits,
+        total_duration_ms: total_end,
+        spent_cents: spent,
+        lines: lines,
+        words: words,
+    })
+}

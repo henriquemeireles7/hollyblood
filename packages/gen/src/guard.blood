@@ -1,0 +1,401 @@
+namespace hollyblood.gen
+
+pub const DEFAULT_SINGLE_JOB_CAP_CENTS: i64 = 500i64
+pub const DEFAULT_SESSION_CAP_CENTS: i64 = 2000i64
+pub const DEFAULT_RATE_LIMIT_RPM: u32 = 30u32
+const DEFAULT_CB_FAIL_THRESHOLD: u32 = 3u32
+const DEFAULT_CB_RECOVERY_MS: i64 = 30_000i64
+const DEFAULT_CB_HALF_OPEN_OK: u32 = 2u32
+
+@derive(std.Json, Eq, Show)
+pub struct SpendGuardPolicy {
+    pub max_single_job_cents: i64 = DEFAULT_SINGLE_JOB_CAP_CENTS
+    pub max_session_cents: i64 = DEFAULT_SESSION_CAP_CENTS
+    pub spent_session_cents: i64 = 0i64
+    pub require_dry_run_override: bool = true
+    pub rate_limit_rpm: u32 = DEFAULT_RATE_LIMIT_RPM
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SpendGuardVerdict {
+    pub allowed: bool
+    pub reason: str
+    pub remaining_session_cents: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct IdempotencyOutcome {
+    pub status: str
+    pub cached_response_json: str
+}
+
+pub struct ProviderResilience {
+    pub provider: str
+    pub breaker: bloodkit.resilience.CircuitBreaker
+    pub bucket: bloodkit.resilience.TokenBucket
+}
+
+pub fn SpendGuardPolicy.default_safe() -> SpendGuardPolicy {
+    SpendGuardPolicy {
+        max_single_job_cents: DEFAULT_SINGLE_JOB_CAP_CENTS,
+        max_session_cents: DEFAULT_SESSION_CAP_CENTS,
+        spent_session_cents: 0i64,
+        require_dry_run_override: true,
+        rate_limit_rpm: DEFAULT_RATE_LIMIT_RPM,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SpendIntent {
+    DryRun,
+    LiveApproved,
+    LiveBlockedNoOptIn,
+}
+
+/// Classifies the caller's spend flags into a single explicit state enum.
+pub fn classify_spend_intent(req: GenRequest, require_override: bool) -> SpendIntent {
+    if req.dry_run { return .DryRun }
+    if require_override && !req.allow_live_spend { return .LiveBlockedNoOptIn }
+    .LiveApproved
+}
+
+priv fn deny_verdict(reason: str, remaining: i64) -> SpendGuardVerdict {
+    SpendGuardVerdict {
+        allowed: false,
+        reason: reason.clone(),
+        remaining_session_cents: if remaining > 0i64 { remaining } else { 0i64 },
+    }
+}
+
+pub fn check_spend_guard(
+    policy: SpendGuardPolicy,
+    req: GenRequest,
+    cost: CostEstimate,
+) -> SpendGuardVerdict {
+    let remaining = policy.max_session_cents - policy.spent_session_cents
+    if cost.estimated_cents <= 0i64 {
+        return deny_verdict("estimated cost must be positive", remaining)
+    }
+    if req.max_cost_cents <= 0i64 {
+        return deny_verdict("request max_cost_cents must be positive", remaining)
+    }
+    if cost.estimated_cents > req.max_cost_cents {
+        return deny_verdict("estimated cost ${cost.estimated_cents}c exceeds request cap ${req.max_cost_cents}c", remaining)
+    }
+    if policy.max_single_job_cents <= 0i64 || cost.estimated_cents > policy.max_single_job_cents {
+        return deny_verdict("estimated cost ${cost.estimated_cents}c exceeds single-job cap ${policy.max_single_job_cents}c", remaining)
+    }
+    if policy.spent_session_cents < 0i64 || remaining < cost.estimated_cents {
+        return deny_verdict("estimated cost ${cost.estimated_cents}c exceeds remaining session budget ${remaining}c", remaining)
+    }
+    if classify_spend_intent(req, policy.require_dry_run_override) == .LiveBlockedNoOptIn {
+        return deny_verdict("live spend blocked: allow_live_spend must be true when dry_run is false", remaining)
+    }
+    SpendGuardVerdict {
+        allowed: true,
+        reason: "ok",
+        remaining_session_cents: remaining,
+    }
+}
+
+pub fn record_session_spend(mut policy: SpendGuardPolicy, cents: i64) -> Result<i64, str> {
+    if cents < 0i64 {
+        return .Err("spend delta must be non-negative")
+    }
+    let remaining = policy.max_session_cents - policy.spent_session_cents
+    if cents > remaining {
+        return .Err("recorded spend ${cents}c exceeds remaining session cap ${remaining}c")
+    }
+    policy.spent_session_cents += cents
+    .Ok(policy.spent_session_cents)
+}
+
+pub fn ProviderResilience.new(
+    provider: str,
+    rate_limit_rpm: u32,
+    now_ms: i64,
+) -> ProviderResilience {
+    let rpm = if rate_limit_rpm > 0u32 { rate_limit_rpm } else { 1u32 }
+    let cap = rpm.to_f64()
+    ProviderResilience {
+        provider: provider.clone(),
+        breaker: bloodkit.resilience.CircuitBreaker.new(
+            DEFAULT_CB_FAIL_THRESHOLD,
+            DEFAULT_CB_RECOVERY_MS,
+            DEFAULT_CB_HALF_OPEN_OK,
+        ),
+        bucket: bloodkit.resilience.TokenBucket.new(cap, cap / 60.0, now_ms),
+    }
+}
+
+pub fn ProviderResilience.try_acquire(
+    mut pr: ProviderResilience,
+    now_ms: i64,
+) -> Result<bool, str> {
+    if !pr.breaker.allow_request(now_ms) {
+        return .Err("circuit breaker open for provider ${pr.provider}")
+    }
+    if !pr.bucket.allow(now_ms, 1.0) {
+        return .Err("rate limit exceeded for provider ${pr.provider}")
+    }
+    .Ok(true)
+}
+
+pub fn ProviderResilience.record_success(mut pr: ProviderResilience) {
+    pr.breaker.record_success()
+}
+
+pub fn ProviderResilience.record_failure(mut pr: ProviderResilience, now_ms: i64) {
+    pr.breaker.record_failure(now_ms)
+}
+
+pub fn ProviderResilience.state(pr: ProviderResilience) -> bloodkit.resilience.CircuitState {
+    pr.breaker.state()
+}
+
+pub fn compute_retry_backoff_ms(attempt: u32, seed: u64) -> u64 {
+    bloodkit.resilience.backoff_delay_ms(attempt, 250u64, 15_000u64, seed)
+}
+
+priv fn validate_resilience_db_path(path: str) -> Result<bool, str> {
+    if path == ":memory:" {
+        return .Ok(true)
+    }
+    validate_safe_file_path(path, "resilience_db_path")
+}
+
+/// Opens the idempotency store once so one generation can claim and complete on one handle
+/// (each `ResilienceStore.open` costs a SQLite open, WAL pragmas and a schema check).
+pub fn open_generation_idempotency_store(
+    resilience_db_path: str,
+) -> Result<bloodkit.resilience.ResilienceStore, str> needs { std.sys.Fs, std.sys.Random } {
+    if validate_resilience_db_path(resilience_db_path) is .Err(e) {
+        return .Err(e)
+    }
+    let opened = try bloodkit.resilience.ResilienceStore.open(resilience_db_path)
+    let .Ok(store) = move opened else {
+        return .Err("failed opening resilience store for idempotency")
+    }
+    .Ok(move store)
+}
+
+/// Atomically claims an idempotency key in SQLite `bloodkit.resilience.ResilienceStore`
+/// so retried generation jobs never double-spend.
+pub fn claim_generation_idempotency(
+    resilience_db_path: str,
+    scope: str,
+    idempotency_key: str,
+    ttl_ms: i64,
+    now_ms: i64,
+) -> Result<IdempotencyOutcome, str> needs { std.sys.Fs, std.sys.Random } {
+    if validate_resilience_db_path(resilience_db_path) is .Err(e) {
+        return .Err(e)
+    }
+    let opened = open_generation_idempotency_store(resilience_db_path)
+    let .Ok(store) = move opened else {
+        return .Err("failed opening resilience store for idempotency")
+    }
+    defer bloodkit.resilience.ResilienceStore.close(move store)
+    claim_generation_idempotency_in(mut store, scope, idempotency_key, ttl_ms, now_ms)
+}
+
+/// Claims `idempotency_key` on an already open store (see `open_generation_idempotency_store`).
+pub fn claim_generation_idempotency_in(
+    mut store: bloodkit.resilience.ResilienceStore,
+    scope: str,
+    idempotency_key: str,
+    ttl_ms: i64,
+    now_ms: i64,
+) -> Result<IdempotencyOutcome, str> needs { std.sys.Fs } {
+    let claimed = try bloodkit.resilience.claim_idempotency_key(
+        mut store,
+        idempotency_key,
+        scope,
+        ttl_ms,
+        now_ms,
+    )
+    match claimed {
+        .Ok(.Claimed) => .Ok(IdempotencyOutcome { status: "claimed", cached_response_json: "" })
+        .Ok(.InFlight) => .Ok(IdempotencyOutcome { status: "in_flight", cached_response_json: "" })
+        .Ok(.Duplicate { response_json }) => .Ok(IdempotencyOutcome {
+            status: "duplicate",
+            cached_response_json: sanitize_output(response_json),
+        })
+        .Err(err) => .Err("idempotency claim failed (${err.code}): ${err.message}")
+    }
+}
+
+priv fn has_url_control_or_ws(url: str) -> bool {
+    let bs: [u8] = url
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b <= 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn extract_https_host(url: str) -> Result<str, str> {
+    if !url.starts_with("https://") {
+        return .Err("provider endpoint must use https://")
+    }
+    if has_url_control_or_ws(url) {
+        return .Err("provider endpoint contains whitespace or control bytes")
+    }
+    let rest = url[8u64..url.len()]
+    let end = rest.len()
+    let i: u64 = 0u64
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    let auth = rest[0u64..end]
+    if auth.is_empty() || auth.contains("@") {
+        return .Err("provider endpoint authority invalid or contains userinfo '@'")
+    }
+    let host_end = auth.len()
+    let j: u64 = 0u64
+    while j < auth.len() {
+        if auth.byte(j) == ':' {
+            host_end = j
+            break
+        }
+        j += 1u64
+    }
+    .Ok(hollyblood.core.ascii_lower_trim(auth[0u64..host_end]))
+}
+
+priv fn is_blocked_ssrf_host(host: str) -> bool {
+    host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.starts_with("127.")
+        || host.starts_with("10.")
+        || host.starts_with("169.254.")
+        || host.starts_with("192.168.")
+        || host.starts_with("0.")
+        || host.starts_with("[")
+        || host.starts_with("172.16.")
+        || host.starts_with("172.17.")
+        || host.starts_with("172.18.")
+        || host.starts_with("172.19.")
+        || host.starts_with("172.2")
+        || host.starts_with("172.30.")
+        || host.starts_with("172.31.")
+}
+
+/// Validates that a provider endpoint URL is strictly HTTPS, has no control bytes or `@`
+/// userinfo spoofing, and never targets loopback, link-local, metadata, or private RFC1918 hosts.
+pub fn validate_provider_endpoint_url(url: str) -> Result<bool, str> {
+    let host = extract_https_host(url)?
+    if is_blocked_ssrf_host(host) {
+        return .Err("blocked SSRF/private endpoint host: ${host}")
+    }
+    if !host.contains(".") {
+        return .Err("provider endpoint host must be a FQDN: ${host}")
+    }
+    .Ok(true)
+}
+
+/// Marks a claimed generation idempotency key completed with a sanitized receipt snapshot.
+pub fn complete_generation_idempotency(
+    resilience_db_path: str,
+    scope: str,
+    idempotency_key: str,
+    response_json: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Random } {
+    if validate_resilience_db_path(resilience_db_path) is .Err(e) {
+        return .Err(e)
+    }
+    let opened = open_generation_idempotency_store(resilience_db_path)
+    let .Ok(store) = move opened else {
+        return .Err("failed opening resilience store to complete idempotency")
+    }
+    defer bloodkit.resilience.ResilienceStore.close(move store)
+    complete_generation_idempotency_in(mut store, scope, idempotency_key, response_json, now_ms)
+}
+
+/// Completes `idempotency_key` on an already open store (see `open_generation_idempotency_store`).
+pub fn complete_generation_idempotency_in(
+    mut store: bloodkit.resilience.ResilienceStore,
+    scope: str,
+    idempotency_key: str,
+    response_json: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let done = try bloodkit.resilience.complete_idempotency_key(
+        mut store,
+        idempotency_key,
+        scope,
+        sanitize_output(response_json),
+        now_ms,
+    )
+    match done {
+        .Ok(updated) => .Ok(updated)
+        .Err(err) => .Err("idempotency complete failed (${err.code}): ${err.message}")
+    }
+}
+
+/// Holds at most one open idempotency store for a whole generation, so the claim and the
+/// completion share one SQLite open instead of paying for two (~3 ms each).
+pub struct GenIdemSession {
+    priv store: Option<bloodkit.resilience.ResilienceStore> = .None
+}
+
+/// Opens the store only when both `resilience_db_path` and `idempotency_key` are set;
+/// otherwise the session is empty and every call reports `skipped`.
+pub fn GenIdemSession.open(resilience_db_path: str, idempotency_key: str) -> Result<GenIdemSession, str> needs { std.sys.Fs, std.sys.Random } {
+    if resilience_db_path.trim().is_empty() || idempotency_key.trim().is_empty() {
+        return .Ok(GenIdemSession {})
+    }
+    let opened = open_generation_idempotency_store(resilience_db_path)
+    let .Ok(store) = move opened else {
+        return .Err("failed opening resilience store for idempotency")
+    }
+    .Ok(GenIdemSession { store: .Some(move store) })
+}
+
+priv fn GenIdemSession.put_back(mut s: GenIdemSession, move store: bloodkit.resilience.ResilienceStore) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut s.store, .Some(move store))
+    if move old is .Some(prev) {
+        bloodkit.resilience.ResilienceStore.close(move prev)
+    }
+}
+
+/// Claims `idempotency_key`; returns the outcome status (`claimed`, `duplicate`, `in_flight`, `skipped`).
+pub fn GenIdemSession.claim(mut s: GenIdemSession, scope: str, idempotency_key: str, ttl_ms: i64, now_ms: i64) -> Result<str, str> needs { std.sys.Fs } {
+    let taken = std.mem.replace(mut s.store, .None)
+    let .Some(store) = move taken else { return .Ok("skipped") }
+    let held = move store
+    let res = claim_generation_idempotency_in(mut held, scope, idempotency_key, ttl_ms, now_ms)
+    GenIdemSession.put_back(mut s, move held)
+    match res {
+        .Ok(outcome) => .Ok(outcome.status)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Completes a claimed key with a sanitized receipt; an empty session returns `.Ok(false)`.
+pub fn GenIdemSession.complete(mut s: GenIdemSession, scope: str, idempotency_key: str, response_json: str, now_ms: i64) -> Result<bool, str> needs { std.sys.Fs } {
+    let taken = std.mem.replace(mut s.store, .None)
+    let .Some(store) = move taken else { return .Ok(false) }
+    let held = move store
+    let res = complete_generation_idempotency_in(mut held, scope, idempotency_key, response_json, now_ms)
+    GenIdemSession.put_back(mut s, move held)
+    res
+}
+
+/// Closes the store if one was opened.
+pub fn GenIdemSession.close(move s: GenIdemSession) needs { std.sys.Fs } {
+    let owned = move s
+    let .Some(store) = move owned.store else { return }
+    bloodkit.resilience.ResilienceStore.close(move store)
+}

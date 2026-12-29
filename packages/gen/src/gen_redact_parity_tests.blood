@@ -1,0 +1,85 @@
+namespace hollyblood.gen
+
+// Parity: every form the old local pass handled that bloodkit now covers must come out of
+// `sanitize_output` exactly as bloodkit alone redacts it, so the deleted local rules lose nothing.
+test "sanitize_output equals bloodkit redaction on the forms bloodkit covers" {
+    let covered: [str] = [
+        "xi-api-key: el_abcdef0123456789",
+        "XI-API-KEY=el_abcdef0123456789",
+        "x-goog-api-key: AIzaSyA0123456789abcdef",
+        "x-api-key: \"anthropic0123456789\"",
+        "{\"x-api-key\":\"sk-abcdefghijklmnop1\"}",
+        "api_key=zz0123456789abcd",
+        "apikey: zz0123456789abcd",
+        "url?api_key=zz0123456789abcd&x=1",
+        "Bearer   tok0123456789abcd",
+        "Authorization: Basic dXNlcjpwYXNzd29yZA",
+        "sk-abcdef0123456789",
+        "(sk-abcdef0123456789)",
+        "AIzaSyA0123456789abcdef",
+    ]
+    let i: u64 = 0u64
+    while i < covered.len {
+        let c = covered[i]
+        let kit = bloodkit.vault.redact_secrets(c)
+        assert sanitize_output(c) == kit
+        assert kit.contains("[REDACTED]")
+        i += 1u64
+    }
+}
+
+// bloodkit cl-90c3 now covers BFL x-key and Authorization: Key|Token (bare & JSON-quoted).
+// Pin both secret scrubbing and exact parity with bloodkit.vault.redact_secrets.
+test "sanitize_output redacts x-key and Authorization Key/Token, bare and JSON-quoted" {
+    let cases: [(str, str, str)] = [
+        ("x-key: bfl_0123456789abcdef", "bfl_0123456789abcdef", "x-key: [REDACTED]"),
+        ("X-Key=bfl0123456789abcdef", "bfl0123456789abcdef", "X-Key=[REDACTED]"),
+        ("x-key: \"bfl_0123456789abcdef\"", "bfl_0123456789abcdef", "x-key: \"[REDACTED]\""),
+        ("{\"x-key\":\"bfl0123456789abcdef\"}", "bfl0123456789abcdef", "{\"x-key\":\"[REDACTED]\"}"),
+        ("Authorization: Key fal_0123456789abcdef", "fal_0123456789abcdef", "Authorization: Key [REDACTED]"),
+        ("Authorization: Token r8_0123456789abcdef", "r8_0123456789abcdef", "Authorization: Token [REDACTED]"),
+        ("{\"authorization\":\"Key fal0123456789abcdef\"}", "fal0123456789abcdef", "{\"authorization\":\"Key [REDACTED]\"}"),
+        ("{\"Authorization\": \"Token r8_0123456789abcdef\"}", "r8_0123456789abcdef", "{\"Authorization\": \"Token [REDACTED]\"}"),
+    ]
+    let i: u64 = 0u64
+    while i < cases.len {
+        let (line, secret, expected) = cases[i]
+        let out = sanitize_output(line)
+        assert out == expected
+        assert out == bloodkit.vault.redact_secrets(line)
+        assert !out.contains(secret)
+        assert out.contains("[REDACTED]")
+        assert sanitize_output(out) == out
+        i += 1u64
+    }
+}
+
+test "sanitize_output keeps bloodkit Bearer redaction readable and leaves look-alikes alone" {
+    assert sanitize_output("authorization=Bearer tok0123456789abcd") == "authorization=Bearer [REDACTED]"
+    assert sanitize_output("Authorization: Bearer [REDACTED]") == "Authorization: Bearer [REDACTED]"
+    assert sanitize_output("{\"authorization_url\":\"https://example.com/oauth\"}") == "{\"authorization_url\":\"https://example.com/oauth\"}"
+    assert sanitize_output("max-key: 12") == "max-key: 12"
+    assert sanitize_output("x-keyframe: 3") == "x-keyframe: 3"
+    assert sanitize_output("prefix-x-key: bfl_0123456789abcdef") == "prefix-x-key: bfl_0123456789abcdef"
+}
+
+test "sanitize_output preserves clean fast-path inputs and existing redacted markers" {
+    let clean: [str] = [
+        "",
+        "ok",
+        "1234",
+        "Sunset timelapse over ocean cliffs",
+        "{\"status\":\"ok\",\"cost_cents\":400,\"dry_run\":true}",
+        "x-key: [REDACTED]",
+        "{\"x-key\":\"[REDACTED]\"}",
+        "Authorization: Key [REDACTED]",
+        "Authorization: Token [REDACTED]",
+    ]
+    let i: u64 = 0u64
+    while i < clean.len {
+        let s = clean[i]
+        assert sanitize_output(s) == s
+        assert sanitize_output(s) == bloodkit.vault.redact_secrets(s)
+        i += 1u64
+    }
+}

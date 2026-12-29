@@ -1,0 +1,31 @@
+namespace hollyblood.cli
+
+priv fn load_anchored_composition(args: [str], raw: str) -> Result<hollyblood.motion.CompositionSpec, str> needs { std.sys.Fs } {
+    let doc: Option<hollyblood.motion.CompositionSpec> = try std.json.decode<hollyblood.motion.CompositionSpec>(raw)
+    let .Some(comp) = move doc else { return .Err("invalid composition JSON") }
+    let transcript = flag_str(args, "--transcript", "")
+    if !transcript.is_empty() {
+        let (words, _) = load_kinetic_transcript(transcript)?
+        comp.words_ms = []
+        for word in words { comp.words_ms.push(word.start_ms) }
+    }
+    let beats = flag_str(args, "--beats", "")
+    if !beats.is_empty() {
+        let data = read_safe_text_file(beats, "beats")?
+        let grid: Option<hollyblood.edit.AudioOnsetGrid> = try std.json.decode<hollyblood.edit.AudioOnsetGrid>(data)
+        let .Some(g) = move grid else { return .Err("expected AudioOnsetGrid JSON") }
+        comp.beats_ms = g.beats_ms
+    }
+    let csv = flag_str(args, "--chart-csv", "")
+    if !csv.is_empty() {
+        let series = hollyblood.motion.chart_points_from_csv(read_safe_text_file(csv, "chart_csv")?)?
+        let i = 0u64
+        while i < comp.sequences.len() {
+            if hollyblood.core.ascii_lower_trim(comp.sequences[i].kind) == "chart" && comp.sequences[i].chart.points.is_empty() {
+                comp.sequences[i].chart.points = series.clone()
+            }
+            i += 1u64
+        }
+    }
+    hollyblood.motion.compile_composition(move comp)
+}

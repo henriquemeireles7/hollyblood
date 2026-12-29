@@ -1,0 +1,120 @@
+/// Explainable, deterministic highlights. Each eligible sentence stands alone,
+/// so selected ranges never overlap and a partial final sentence never wins.
+namespace hollyblood.edit
+
+@derive(std.Json, Eq, Show)
+pub struct HighlightFactors {
+    pub hook_density: u64
+    pub question: u64
+    pub contrast: u64
+    pub energy: u64
+    pub boundary: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HighlightCandidate {
+    pub start_ms: u64
+    pub end_ms: u64
+    pub text: str
+    pub score: u64
+    pub factors: HighlightFactors
+}
+
+priv fn sentence_ends(raw: str) -> bool {
+    let t = raw.trim()
+    t.ends_with(".") || t.ends_with("?") || t.ends_with("!") || t.ends_with("。") || t.ends_with("？") || t.ends_with("！")
+}
+
+priv fn score_peak_audio(peaks: [f64], duration_ms: u64, start_ms: u64, end_ms: u64) -> u64 {
+    if peaks.len == 0u64 || duration_ms == 0u64 || start_ms >= duration_ms { return 0u64 }
+    let i = start_ms * peaks.len / duration_ms
+    let stop = (std.num.min<u64>(end_ms, duration_ms) * peaks.len + duration_ms - 1u64) / duration_ms
+    let peak = 0.0
+    while i < stop {
+        if peaks[i] > peak && peaks[i] <= 1.0 { peak = peaks[i] }
+        i += 1u64
+    }
+    std.f64.round(20.0 * peak).to_u64()
+}
+
+// Lowercase ASCII is already normalized. All scoring keywords are at least
+// three bytes long, so ignore short tokens before allocating a scratch string.
+priv fn scoring_word(text: str) -> str {
+    if text.len() < 3u64 { return "" }
+    let bytes: [u8] = text
+    for b in bytes {
+        if b < 'a' || b > 'z' { return norm_word(text) }
+    }
+    text.clone()
+}
+
+priv fn score_sentence(words: [WordToken], peaks: [f64], duration_ms: u64, clean_break: bool) -> HighlightCandidate {
+    let hooks = 0u64
+    let contrast = 0u64
+    for w in words {
+        match scoring_word(w.text) {
+            "how" | "why" | "what" | "secret" | "mistake" | "never" | "first" | "stop" | "imagine" => { hooks += 1u64 }
+            "but" | "instead" | "however" | "yet" | "despite" | "actually" => { contrast = 20u64 }
+            _ => {}
+        }
+    }
+    let text = words[words.len - 1u64].text.trim()
+    let start = words[0u64].start_ms
+    let end = words[words.len - 1u64].end_ms
+    let f = HighlightFactors {
+        hook_density: std.num.min<u64>(30u64, 90u64 * hooks / words.len),
+        question: if text.ends_with("?") || text.ends_with("？") { 20u64 } else { 0u64 },
+        contrast: contrast,
+        energy: score_peak_audio(peaks, duration_ms, start, end),
+        boundary: if clean_break { 10u64 } else { 5u64 },
+    }
+    let score = f.hook_density + f.question + f.contrast + f.energy + f.boundary
+    HighlightCandidate { start_ms: start, end_ms: end, text: "", score: score, factors: f }
+}
+
+// The bounded list is stable for ties. Never re-score or re-sort the transcript.
+priv fn place_candidate(mut top: Vec<HighlightCandidate>, item: HighlightCandidate, k: u64, words: [WordToken]) {
+    if top.len() == k && item.score <= top[k - 1u64].score { return }
+    if top.len() < k { top.push(item.clone()) }
+    let i = top.len() - 1u64
+    while i > 0u64 && top[i - 1u64].score < item.score {
+        top[i] = top[i - 1u64].clone()
+        i -= 1u64
+    }
+    // Only assemble display text for a winning candidate.
+    let raw = std.bytes.Bytes.with_capacity(128u64)
+    for w in words {
+        if raw.len() > 0u64 { raw.push_byte(' ') }
+        raw.push_str(w.text.trim())
+    }
+    let accepted = item.clone()
+    accepted.text = std.bytes.Bytes.into_str_lossy(move raw)
+    top[i] = accepted
+}
+
+/// Score complete sentences. Optionally supply normalized peak buckets covering the audio.
+pub fn rank_highlights(words: [WordToken], k: u64, peaks: [f64], duration_ms: u64) -> Result<Vec<HighlightCandidate>, str> {
+    if k == 0u64 || k > 100u64 { return .Err("top must be in 1..100") }
+    if words.len == 0u64 || words.len > MAX_CAPTION_WORDS { return .Err("expected 1..20000 timed words") }
+    if peaks.len > MAX_WAVEFORM_BUCKETS || duration_ms > 86_400_000u64 { return .Err("invalid audio envelope") }
+    let top: Vec<HighlightCandidate> = Vec.with_capacity(k)
+    let first = 0u64
+    let i = 0u64
+    let prev_end = 0u64
+    while i < words.len {
+        let w = words[i]
+        if w.start_ms < prev_end || w.end_ms < w.start_ms || w.end_ms > 86_400_000u64 || w.text.trim().is_empty() {
+            return .Err("invalid or overlapping transcript word")
+        }
+        prev_end = w.end_ms
+        if sentence_ends(w.text) {
+            let clean = i + 1u64 == words.len || words[i + 1u64].start_ms >= w.end_ms + 180u64
+            if w.end_ms > words[first].start_ms {
+                place_candidate(mut top, score_sentence(words[first..(i + 1u64)], peaks, duration_ms, clean), k, words[first..(i + 1u64)])
+            }
+            first = i + 1u64
+        }
+        i += 1u64
+    }
+    .Ok(top)
+}

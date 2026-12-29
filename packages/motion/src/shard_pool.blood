@@ -1,0 +1,293 @@
+/// Concurrent local shard worker pool. Spawns up to N `hollyblood ... render-range` child
+/// processes at once (bounded by CPU count), collects their JSON shard results, then stitches
+/// the shard MP4s with the existing stream-copy concat. Replaces the serial `local_direct` loop
+/// when `ShardExecMode.LocalParallel` is selected.
+namespace hollyblood.motion
+
+pub const SHARD_POOL_MAX_WORKERS: u64 = 32u64
+pub const SHARD_POOL_DEFAULT_JOB_TIMEOUT_MS: u64 = 900_000u64
+priv const SHARD_POOL_ERR_SNIPPET_BYTES: u64 = 400u64
+
+/// Tuning knobs for `execute_shard_pool`. `max_workers == 0` means auto (CPU count,
+/// or `HOLLYBLOOD_SHARD_WORKERS` when set).
+@derive(std.Json, Eq, Show)
+pub struct ShardPoolOptions {
+    pub max_workers: u64 = 0u64
+    pub job_timeout_ms: u64 = 900_000u64
+}
+
+/// Outcome of one child job in the pool, in submission order.
+@derive(std.Json, Eq, Show)
+pub struct ShardJobOutcome {
+    pub index: u64 = 0u64
+    pub ok: bool = false
+    pub exit_code: i32 = -1i32
+    pub timed_out: bool = false
+    pub stdout: str = ""
+    pub error: str = ""
+    pub spawn_offset_ms: u64 = 0u64
+    pub elapsed_ms: u64 = 0u64
+}
+
+/// Aggregate report of a pool run: worker cap, waves, peak concurrency and wall time.
+@derive(std.Json, Eq, Show)
+pub struct ShardPoolReport {
+    pub workers: u64 = 0u64
+    pub jobs: u64 = 0u64
+    pub waves: u64 = 0u64
+    pub peak_concurrency: u64 = 0u64
+    pub wall_ms: u64 = 0u64
+    pub outcomes: Vec<ShardJobOutcome> = []
+}
+
+// ── Pure helpers ───────────────────────────────────────────────────────────────────────────
+
+priv fn pool_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn pool_scan_u64(bs: [u8], start: u64) -> (u64, u64, bool) {
+    let i = start
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < bs.len && pool_is_digit(bs[i]) && digits < 9u64 {
+        acc = acc * 10u64 + (bs[i] - '0').to_u64()
+        digits += 1u64
+        i += 1u64
+    }
+    (acc, i, digits > 0u64)
+}
+
+/// Counts CPUs in a Linux cpu list such as `0-7` or `0-3,6,8-9` (returns 0 when malformed).
+pub fn parse_cpu_list_count(text: str) -> u64 {
+    let bs: [u8] = text
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len {
+        if !pool_is_digit(bs[i]) {
+            i += 1u64
+            continue
+        }
+        let (a, next_i, _) = pool_scan_u64(bs, i)
+        i = next_i
+        if i < bs.len && bs[i] == '-' {
+            let (b, after_b, ok_b) = pool_scan_u64(bs, i + 1u64)
+            if !ok_b || b < a { return 0u64 }
+            total += b - a + 1u64
+            i = after_b
+        } else {
+            total += 1u64
+        }
+    }
+    total
+}
+
+/// Picks the worker count: explicit request, else CPU count, capped at
+/// `SHARD_POOL_MAX_WORKERS` and at the number of jobs (never 0 when there are jobs).
+pub fn resolve_pool_workers(requested: u64, jobs: u64, cpus: u64) -> u64 {
+    if jobs == 0u64 { return 0u64 }
+    let base = if requested > 0u64 { requested } else if cpus > 0u64 { cpus } else { 1u64 }
+    let capped = if base > SHARD_POOL_MAX_WORKERS { SHARD_POOL_MAX_WORKERS } else { base }
+    if capped > jobs { jobs } else { capped }
+}
+
+/// Builds the self-exec argv for one shard (`film shards render-range` or `motion render-range`).
+pub fn build_shard_worker_argv(pipeline: str, spec_path: str, shard: RenderShardSpec) -> Vec<str> {
+    let argv: Vec<str> = Vec.with_capacity(12u64)
+    if pipeline == "film" {
+        argv.push("film")
+        argv.push("shards")
+    } else {
+        argv.push("motion")
+    }
+    argv.push("render-range")
+    argv.push("--spec")
+    argv.push(spec_path.clone())
+    argv.push("--start")
+    argv.push("${shard.start_frame}")
+    argv.push("--end")
+    argv.push("${shard.end_frame}")
+    argv.push("--out")
+    argv.push(shard.output_path.clone())
+    argv
+}
+
+priv fn pool_basename(path: str) -> str {
+    let bs: [u8] = path
+    let cut: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == '/' { cut = i + 1u64 }
+        i += 1u64
+    }
+    path[cut..bs.len].clone()
+}
+
+/// Accepts a worker executable only when its file name is exactly `hollyblood`, so a test
+/// runner or foreign host binary is never re-executed as a shard worker.
+pub fn check_worker_bin(path: str) -> Result<str, str> {
+    let p = path.trim()
+    if p.is_empty() { return .Err("worker binary path is empty; set HOLLYBLOOD_BIN") }
+    let base = pool_basename(p)
+    if base != "hollyblood" && base != "hollyblood.exe" {
+        return .Err("local_parallel needs the hollyblood binary as shard worker (got ${base}); set HOLLYBLOOD_BIN")
+    }
+    .Ok(p.clone())
+}
+
+priv fn pool_snippet(s: str) -> str {
+    let t = s.trim()
+    if t.len() <= SHARD_POOL_ERR_SNIPPET_BYTES { return t.clone() }
+    let cut = t.floor_char_boundary(SHARD_POOL_ERR_SNIPPET_BYTES)
+    t[0u64..cut].clone()
+}
+
+// ── Effectful pool ─────────────────────────────────────────────────────────────────────────
+
+/// Online CPU count from `/sys/devices/system/cpu/online` (1 when unreadable).
+pub fn detect_cpu_count() -> u64 needs { std.sys.Fs } {
+    let read_opt: Option<str> = try std.sys.Fs.read_text("/sys/devices/system/cpu/online")
+    match read_opt {
+        .Some(txt) => {
+            let n = parse_cpu_list_count(txt)
+            if n == 0u64 { 1u64 } else { n }
+        }
+        .None => 1u64
+    }
+}
+
+priv fn pool_requested_workers(explicit: u64) -> u64 needs { std.sys.Env } {
+    if explicit > 0u64 { return explicit }
+    let raw = std.sys.Env.var("HOLLYBLOOD_SHARD_WORKERS")
+    let .Some(v) = raw else { return 0u64 }
+    let parsed: Option<u64> = try std.num.parse_u64(v.trim())
+    match parsed {
+        .Some(n) => n
+        .None => 0u64
+    }
+}
+
+priv fn pool_outcome_from_proc(idx: u64, move r: bloodkit.proc.ProcResult) -> ShardJobOutcome {
+    let bloodkit.proc.ProcResult { ok, exit_code, timed_out, stdout, stderr, elapsed_ms, blocked_reason, .. } = move r
+    let err = if ok {
+        ""
+    } else if timed_out {
+        "shard job ${idx} timed out"
+    } else if !blocked_reason.is_empty() {
+        "shard job ${idx} ${blocked_reason}"
+    } else {
+        let detail = if !stdout.trim().is_empty() { stdout } else { stderr }
+        "shard job ${idx} exited ${exit_code}: ${pool_snippet(detail)}"
+    }
+    ShardJobOutcome {
+        index: idx,
+        ok,
+        exit_code,
+        timed_out,
+        stdout: move stdout,
+        error: err,
+        spawn_offset_ms: 0u64,
+        elapsed_ms,
+    }
+}
+
+/// Runs every argv in `argvs` as a child of `program`, at most `workers` at a time, with a
+/// scrubbed environment and a per-job timeout via `bloodkit.proc.run_sandboxed_many`.
+/// Commands are validated by `bloodkit.proc` (no shells, no metacharacters, no path traversal)
+/// before anything is spawned.
+pub fn execute_shard_pool(
+    program: str, argvs: [Vec<str>], opts: ShardPoolOptions,
+) -> Result<ShardPoolReport, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let jobs = argvs.len
+    if jobs == 0u64 { return .Err("shard pool needs at least one job") }
+    if jobs > MAX_DISTRIBUTED_SHARDS { return .Err("shard pool job count (${jobs}) exceeds ${MAX_DISTRIBUTED_SHARDS}") }
+    let timeout_ms = if opts.job_timeout_ms == 0u64 { SHARD_POOL_DEFAULT_JOB_TIMEOUT_MS } else { opts.job_timeout_ms }
+    if timeout_ms > 86_400_000u64 { return .Err("shard timeout exceeds one day") }
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: [program.clone()],
+        allow_leading_dash_args: true,
+        allow_path_traversal: false,
+        timeout_ms,
+    }
+    for av in argvs {
+        let _ = bloodkit.proc.validate_command(policy, program, av.view_of())?
+    }
+    let req = pool_requested_workers(opts.max_workers)
+    let cpus = if req > 0u64 { 0u64 } else { detect_cpu_count() }
+    let workers = resolve_pool_workers(req, jobs, cpus)
+    let t0 = std.sys.Clock.now()
+    let procs = bloodkit.proc.run_sandboxed_many(policy, program, argvs, workers.to_u32())
+    let wall_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    let outcomes: Vec<ShardJobOutcome> = Vec.with_capacity(jobs)
+    let idx: u64 = 0u64
+    std.Vec.drain_with(move procs) { move p =>
+        outcomes.push(pool_outcome_from_proc(idx, move p))
+        idx += 1u64
+    }
+    let waves = (jobs + workers - 1u64) / workers
+    .Ok(ShardPoolReport {
+        workers, jobs, waves, peak_concurrency: workers, wall_ms, outcomes: move outcomes,
+    })
+}
+
+// ── Parallel distributed render ────────────────────────────────────────────────────────────
+
+/// Resolves the shard worker executable: `HOLLYBLOOD_BIN`, else this process's own binary.
+pub fn resolve_hollyblood_worker_bin() -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("HOLLYBLOOD_BIN") is .Some(v) && !v.trim().is_empty() {
+        return check_worker_bin(v)
+    }
+    let self_res = try std.sys.Process.self_path()
+    let .Ok(p) = self_res else { return .Err("cannot resolve own executable for shard workers; set HOLLYBLOOD_BIN") }
+    check_worker_bin(p)
+}
+
+priv fn pool_collect_shard_results(report: ShardPoolReport) -> Result<Vec<ShardRenderResult>, str> {
+    let rs: Vec<ShardRenderResult> = Vec.with_capacity(report.outcomes.len())
+    for o in report.outcomes {
+        if !o.ok { return .Err(o.error.clone()) }
+        let dec = try std.json.decode<ShardRenderResult>(o.stdout.trim())
+        match dec {
+            .Ok(r) => rs.push(r)
+            .Err(std.json.Bad { at, .. }) => return .Err("shard ${o.index} returned invalid JSON at byte ${at}")
+        }
+    }
+    .Ok(move rs)
+}
+
+priv fn pool_run_plan(
+    pipeline: str, spec_json: str, move plan: DistributedRenderPlan, opts: ShardPoolOptions, t0: u64,
+) -> Result<DistributedRenderResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let _ = dist_ensure_shard_dir(plan.shard_dir)?
+    let bin = resolve_hollyblood_worker_bin()?
+    let spec_path = "${plan.shard_dir}/shard_spec_${t0}.json"
+    let wr = try std.sys.Fs.write_atomic(spec_path, std.bytes.of_str(spec_json))
+    if wr is .Err(_) { return .Err("failed writing shard spec: ${spec_path}") }
+    defer { let _ = try std.sys.Fs.remove(spec_path) }
+    let argvs: Vec<Vec<str>> = Vec.with_capacity(plan.shards.len())
+    for s in plan.shards { argvs.push(build_shard_worker_argv(pipeline, spec_path, s)) }
+    let report = execute_shard_pool(bin, argvs.view_of(), opts)?
+    let shard_results = pool_collect_shard_results(report)?
+    let res = dist_stitch_and_finish(ShardExecMode.LocalParallel, move plan, move shard_results, t0)?
+    res.pool_workers = report.workers
+    res.pool_peak_concurrency = report.peak_concurrency
+    .Ok(res)
+}
+
+/// Renders a `MotionSceneSpec` as concurrent frame-range shards and stitches the result.
+pub fn execute_parallel_motion_render(
+    spec: MotionSceneSpec, shard_count: u64, out_mp4: str, shard_dir: str, opts: ShardPoolOptions,
+) -> Result<DistributedRenderResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let plan = dist_plan_motion(spec, shard_count, out_mp4, shard_dir)?
+    pool_run_plan("motion", std.json.encode(spec), move plan, opts, t0)
+}
+
+/// Renders a Cinema 3D `FilmSpec` as concurrent frame-range shards and stitches the result.
+pub fn execute_parallel_film_render(
+    spec: FilmSpec, shard_count: u64, out_mp4: str, shard_dir: str, opts: ShardPoolOptions,
+) -> Result<DistributedRenderResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let plan = dist_plan_film(spec, shard_count, out_mp4, shard_dir)?
+    pool_run_plan("film", std.json.encode(spec), move plan, opts, t0)
+}

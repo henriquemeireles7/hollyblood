@@ -1,0 +1,197 @@
+/// Tiled triangle raster with reciprocal-depth interpolation for texture coordinates.
+namespace hollyblood.motion
+
+priv struct SceneSurface {
+    width: u64
+    height: u64
+    rgb: Vec<u8>
+    inv_depth: Vec<f32>
+}
+
+@derive(Copy)
+priv struct SceneCorner {
+    x: f64
+    y: f64
+    iz: f64
+    u: f64
+    v: f64
+}
+
+@derive(Copy)
+priv struct SceneTri {
+    a: SceneCorner
+    b: SceneCorner
+    c: SceneCorner
+    inv_area: f64
+    color: Rgba8
+    frame_offset: u64
+}
+
+priv fn scene_light(c: Rgb, gain: f64) -> Rgb {
+    let k = gain.to_f32()
+    Rgb.new(c.r * k, c.g * k, c.b * k)
+}
+
+priv fn scene_rig(r: StudioLightRig) -> C3dStudioRig {
+    let rig = c3d_make_rig(c3d_hex_to_linear(r.accent), CinemaGrade.AgX, agx_exposure_gain(r.exposure))
+    rig.key_col = scene_light(rig.key_col, r.key)
+    rig.fill_col = scene_light(rig.fill_col, r.fill)
+    rig.rim_col = scene_light(rig.rim_col, r.rim)
+    rig
+}
+
+priv fn scene_project(cam: C3dCamBasis, v: SceneVertex) -> SceneCorner {
+    let p = c3d_project(cam, v.point)
+    let inv = if p.ok { 1.0 / p.z } else { 0.0 }
+    SceneCorner {
+        x: std.f64.clamp(p.x, -1.0e8, 1.0e8), y: std.f64.clamp(p.y, -1.0e8, 1.0e8),
+        iz: inv, u: v.u * inv, v: v.v * inv,
+    }
+}
+
+@inline
+priv fn scene_fragment(
+    mut dest: SceneSurface, t: SceneTri, tex: SceneTexture, idx: u64, wa: f64, wb: f64,
+) {
+    let wc = 1.0 - wa - wb
+    if wa < -1.0e-9 || wb < -1.0e-9 || wc < -1.0e-9 { return }
+    let iz = wa * t.a.iz + wb * t.b.iz + wc * t.c.iz
+    // Nearer samples have larger reciprocal depth. Only visible UVs need division.
+    if iz.to_f32() <= dest.inv_depth[idx] { return }
+    dest.inv_depth[idx] = iz.to_f32()
+    let color = t.color
+    if tex.frames > 0u64 {
+        let z = 1.0 / iz
+        let u = (wa * t.a.u + wb * t.b.u + wc * t.c.u) * z
+        let v = (wa * t.a.v + wb * t.b.v + wc * t.c.v) * z
+        color = scene_sample(tex, t.frame_offset, u, v)
+    }
+    let p = idx * 3u64
+    dest.rgb[p] = color.r
+    dest.rgb[p + 1u64] = color.g
+    dest.rgb[p + 2u64] = color.b
+}
+
+/// Each barycentric coordinate is affine, so its maximum is at a corner.
+/// Tiles outside any edge can be discarded without visiting their pixels.
+@inline
+priv fn scene_tile_outside(origin: f64, dx: f64, dy: f64) -> bool {
+    origin + std.f64.max(0.0, dx) + std.f64.max(0.0, dy) < -1.0e-8
+}
+
+priv fn scene_tile(
+    mut dest: SceneSurface, t: SceneTri, tex: SceneTexture,
+    x0: i32, y0: i32, x1: i32, y1: i32,
+) {
+    let dx_a = (t.c.y - t.b.y) * t.inv_area
+    let dx_b = (t.a.y - t.c.y) * t.inv_area
+    let px = x0.to_f64() + 0.5
+    let py0 = y0.to_f64() + 0.5
+    let a0 = c3d_edge(t.b.x, t.b.y, t.c.x, t.c.y, px, py0) * t.inv_area
+    let b0 = c3d_edge(t.c.x, t.c.y, t.a.x, t.a.y, px, py0) * t.inv_area
+    let span = (x1 - x0 - 1i32).to_f64()
+    let h = (y1 - y0 - 1i32).to_f64() * t.inv_area
+    let ay = (t.b.x - t.c.x) * h
+    let by = (t.c.x - t.a.x) * h
+    if scene_tile_outside(a0, dx_a * span, ay) || scene_tile_outside(b0, dx_b * span, by) ||
+        scene_tile_outside(1.0 - a0 - b0, -(dx_a + dx_b) * span, -ay - by) { return }
+    let y = y0
+    while y < y1 {
+        let py = y.to_f64() + 0.5
+        let wa = c3d_edge(t.b.x, t.b.y, t.c.x, t.c.y, px, py) * t.inv_area
+        let wb = c3d_edge(t.c.x, t.c.y, t.a.x, t.a.y, px, py) * t.inv_area
+        let idx = y.to_u64() * dest.width + x0.to_u64()
+        let x = x0
+        while x < x1 {
+            scene_fragment(mut dest, t, tex, idx, wa, wb)
+            wa += dx_a
+            wb += dx_b
+            idx += 1u64
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+priv fn scene_tiles(mut dest: SceneSurface, t: SceneTri, tex: SceneTexture, mut budget: u64) -> Result<bool, str> {
+    let (xmin, xmax) = c3d_axis_span(t.a.x, t.b.x, t.c.x, dest.width.to_i32())
+    let (ymin, ymax) = c3d_axis_span(t.a.y, t.b.y, t.c.y, dest.height.to_i32())
+    let area = (xmax - xmin).to_u64() * (ymax - ymin).to_u64()
+    if area > budget { return .Err("scene exceeds overdraw budget") }
+    budget -= area
+    let y = ymin
+    while y < ymax {
+        let x = xmin
+        while x < xmax {
+            scene_tile(mut dest, t, tex, x, y, std.num.min<i32>(xmax, x + 32i32), std.num.min<i32>(ymax, y + 32i32))
+            x += 32i32
+        }
+        y += 32i32
+    }
+    .Ok(true)
+}
+
+priv fn scene_draw_mesh(
+    mut dest: SceneSurface, mesh: SceneMesh, cam: C3dCamBasis, rig: C3dStudioRig, frame: u64, mut budget: u64,
+) -> Result<bool, str> {
+    let tex = mesh.texture
+    let base = if tex.frames == 0u64 { 0u64 } else {
+        std.num.min<u64>(frame, tex.frames - 1u64) * tex.width * tex.height * 3u64
+    }
+    let geo = mesh.geometry
+    let k: u64 = 0u64
+    while k < geo.indices.len() {
+        let v0 = geo.vertices[geo.indices[k]]
+        let v1 = geo.vertices[geo.indices[k + 1u64]]
+        let v2 = geo.vertices[geo.indices[k + 2u64]]
+        k += 3u64
+        let a = scene_project(cam, v0)
+        let b = scene_project(cam, v1)
+        let c = scene_project(cam, v2)
+        if a.iz == 0.0 || b.iz == 0.0 || c.iz == 0.0 { continue }
+        let area = c3d_edge(b.x, b.y, c.x, c.y, a.x, a.y)
+        if area.abs() < 1.0e-8 { continue }
+        let n = v1.point.sub(v0.point).cross(v2.point.sub(v0.point))
+        let center = v0.point.add(v1.point).add(v2.point).scaled(1.0 / 3.0)
+        let (r, g, bl) = c3d_shade_vertex(center, n, mesh.material, cam.eye, rig)
+        let color = Rgba8.new(c3d_clamp_u8(r), c3d_clamp_u8(g), c3d_clamp_u8(bl), 255u8)
+        let tri = SceneTri { a, b, c, inv_area: 1.0 / area, color, frame_offset: base }
+        let _ = scene_tiles(mut dest, tri, tex, mut budget)?
+    }
+    .Ok(true)
+}
+
+priv fn scene_background(spec: Scene3DSpec) -> Vec<u8> {
+    let top = c3d_hex_to_linear(spec.background_top)
+    let bot = c3d_hex_to_linear(spec.background_bottom)
+    let rgba = FrameBuffer.new_gradient_v(spec.width, spec.height, top, bot)
+    let rgb = bs_alloc_zero_vec(spec.width.to_u64() * spec.height.to_u64() * 3u64)
+    pack_rgba_into_rgb24(rgba.rgba.view_of(), mut rgb)
+    move rgb
+}
+
+priv fn scene_surface(spec: Scene3DSpec) -> SceneSurface {
+    let n = spec.width.to_u64() * spec.height.to_u64()
+    let rgb = Vec.with_capacity<u8>(n * 3u64)
+    rgb.resize_u8(n * 3u64, 0u8)
+    SceneSurface {
+        width: spec.width.to_u64(), height: spec.height.to_u64(),
+        rgb: move rgb, inv_depth: Vec.filled<f32>(n, 0.0f32),
+    }
+}
+
+/// Keep RGB and depth buffers allocated for the entire frame range.
+priv fn scene_frame(
+    spec: Scene3DSpec, meshes: [SceneMesh], frame: u64, bg: [u8], rig: C3dStudioRig, mut dest: SceneSurface,
+) -> Result<bool, str> {
+    let ms = (frame * 1000u64) / spec.fps.to_u64()
+    let camera = scene_camera_at(spec.camera.view_of(), ms, spec.fov_deg)
+    let cam = c3d_cam_basis(camera, spec.width, spec.height)
+    dest.rgb.copy_from_slice(0u64, bg, 0u64, bg.len)
+    for i in 0..dest.inv_depth.len() { dest.inv_depth[i] = 0.0f32 }
+    let budget = dest.width * dest.height * 64u64
+    for m in meshes {
+        let _ = scene_draw_mesh(mut dest, m, cam, rig, frame, mut budget)?
+    }
+    .Ok(true)
+}

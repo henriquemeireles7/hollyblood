@@ -1,0 +1,266 @@
+namespace hollyblood.edit
+
+pub const MAX_UPSCALE_FACTOR: f64 = 1.0
+
+// 64-bit ASCII bitmasks for fast path validation:
+// MEDIA_BAD_LO: control bytes 0..31 + '$'(36) '&'(38) '('(40) ')'(41) ':'(58) ';'(59) '<'(60) '>'(62).
+// Blocking ':' prevents FFmpeg protocol/SSRF injection (http:, https:, file:, concat:, pipe:, lavfi:).
+// MEDIA_BAD_HI: '\'(92->28) '`'(96->32) '{'(123->59) '|'(124->60) '}'(125->61) DEL(127->63).
+// FILTER_BAD_LO: MEDIA_BAD_LO + '"'(34) '%'(37) '''(39) ','(44) '='(61).
+// FILTER_BAD_HI: MEDIA_BAD_HI + '['(91->27) ']'(93->29).
+priv const MEDIA_BAD_LO: u64 = 0x5C00_0350_FFFF_FFFFu64
+priv const MEDIA_BAD_HI: u64 = 0xB800_0001_1000_0000u64
+priv const FILTER_BAD_LO: u64 = 0x7C00_13F4_FFFF_FFFFu64
+priv const FILTER_BAD_HI: u64 = 0xB800_0001_3800_0000u64
+
+@inline
+priv fn is_bad_ascii(ch: u8, bad_lo: u64, bad_hi: u64) -> bool {
+    if ch < 64u8 {
+        return ((bad_lo >> ch.to_u64()) & 1u64) != 0u64
+    }
+    if ch < 128u8 {
+        return ((bad_hi >> (ch - 64u8).to_u64()) & 1u64) != 0u64
+    }
+    false
+}
+
+priv fn validate_path_span(path: str, left: u64, right: u64, bad_lo: u64, bad_hi: u64) -> bool {
+    if left >= right || path.byte(left) == 45u8 { return false }
+    let seg_len: u64 = 0u64
+    let dot_count: u64 = 0u64
+    let pos = left
+    while pos < right {
+        let ch = path.byte(pos)
+        if is_bad_ascii(ch, bad_lo, bad_hi) { return false }
+        if ch == 47u8 {
+            if seg_len == 2u64 && dot_count == 2u64 { return false }
+            seg_len = 0u64
+            dot_count = 0u64
+        } else {
+            seg_len += 1u64
+            if ch == 46u8 { dot_count += 1u64 }
+        }
+        pos += 1u64
+    }
+    !(seg_len == 2u64 && dot_count == 2u64)
+}
+
+/// Validates local media file paths (blocks empty, leading flags, control bytes,
+/// backslashes, `..` traversal, and shell metacharacters).
+pub fn is_safe_media_path(path: str) -> bool {
+    let total = path.len()
+    let left: u64 = 0u64
+    while left < total && path.byte(left) == 32u8 { left += 1u64 }
+    let right = total
+    while right > left && path.byte(right - 1u64) == 32u8 { right -= 1u64 }
+    validate_path_span(path, left, right, MEDIA_BAD_LO, MEDIA_BAD_HI)
+}
+
+/// Strict validator for FFmpeg filtergraph & concat-list paths.
+/// Enforces `is_safe_media_path` plus rejects filter metacharacters and outer spaces.
+pub fn is_safe_ffmpeg_filter_path(path: str) -> bool {
+    let total = path.len()
+    if total == 0u64 || path.byte(0u64) == 32u8 || path.byte(total - 1u64) == 32u8 { return false }
+    validate_path_span(path, 0u64, total, FILTER_BAD_LO, FILTER_BAD_HI)
+}
+
+/// Escapes a filesystem path for FFmpeg's `ass=` / `subtitles=` filtergraph argument (single level).
+pub fn escape_ass_filter_path(path: str) -> str {
+    path
+        .replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace(",", "\\,")
+        .replace(";", "\\;")
+}
+
+// Single 64-bit bitmask over byte range [39..=93] for two-level filtergraph escaping:
+// '''(39->0), ','(44->5), ':'(58->19), ';'(59->20), '['(91->52), '\'(92->53), ']'(93->54).
+priv const FG_ESC_MASK: u64 = 0x0070_0000_0018_0021u64
+
+@inline
+priv fn is_fg_escape_byte(b: u8) -> bool {
+    b >= 39u8 && b <= 93u8 && ((FG_ESC_MASK >> (b - 39u8).to_u64()) & 1u64) != 0u64
+}
+
+@inline
+priv fn push_fg_escaped_special(mut out: std.bytes.Bytes, b: u8) {
+    if b == 92u8 {
+        out.push_bytes("\\\\\\\\")
+    } else if b == 39u8 {
+        out.push_bytes("\\\\\\'")
+    } else if b == 58u8 {
+        out.push_bytes("\\\\:")
+    } else {
+        out.push_byte(92u8)
+        out.push_byte(b)
+    }
+}
+
+/// Two-level FFmpeg escape for a filesystem path used inside a `-filter_complex` option value
+/// (option-level `\`, `'`, `:` then graph-level `\`, `'`, `[`, `]`, `,`, `;`).
+/// Matches `eddy.ffmpeg.escape_filter_path` byte-for-byte.
+pub fn escape_filtergraph_path(path: str) -> str {
+    let bs: [u8] = path
+    let n = bs.len
+    let first: u64 = 0u64
+    while first < n && !is_fg_escape_byte(bs[first]) {
+        first += 1u64
+    }
+    if first == n {
+        return path.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 24u64)
+    let run_start: u64 = 0u64
+    let i = first
+    while i < n {
+        let b = bs[i]
+        if is_fg_escape_byte(b) {
+            if i > run_start {
+                out.push_bytes(bs[run_start..i])
+            }
+            push_fg_escaped_special(mut out, b)
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if run_start < n {
+        out.push_bytes(bs[run_start..n])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Computes the effective upscale factor required to fill `(dst_width, dst_height)`
+/// from `(src_width, src_height)`.
+pub fn compute_upscale_factor(src_width: u32, src_height: u32, dst_width: u32, dst_height: u32) -> f64 {
+    if src_width == 0u32 || src_height == 0u32 || dst_width == 0u32 || dst_height == 0u32 {
+        return 999.0
+    }
+    let sx = dst_width.to_f64() / src_width.to_f64()
+    let sy = dst_height.to_f64() / src_height.to_f64()
+    if sx > sy { sx } else { sy }
+}
+
+/// Returns `Ok(upscale_factor)` if within the hard `1.00x` upscale cap, otherwise `Err`.
+pub fn check_upscale_cap(src_width: u32, src_height: u32, dst_width: u32, dst_height: u32) -> Result<f64, str> {
+    let factor = compute_upscale_factor(src_width, src_height, dst_width, dst_height)
+    if factor > MAX_UPSCALE_FACTOR {
+        return .Err("upscale factor ${factor}x exceeds 1.00x cap (${src_width}x${src_height} -> ${dst_width}x${dst_height})")
+    }
+    .Ok(factor)
+}
+
+/// Resolves canonical target dimensions for supported aspect ratios.
+pub fn ratio_dimensions(ratio: str) -> Result<(u32, u32), str> {
+    match ratio {
+        "9:16" => .Ok((1080u32, 1920u32))
+        "16:9" => .Ok((1920u32, 1080u32))
+        "1:1" => .Ok((1080u32, 1080u32))
+        "4:5" => .Ok((1080u32, 1350u32))
+        _ => .Err("unsupported aspect ratio: ${ratio}")
+    }
+}
+
+/// Formats milliseconds as fixed 3-decimal seconds (e.g. `1250` -> `"1.250"`).
+pub fn format_ms_seconds(ms: u64) -> str {
+    let sec = ms / 1000u64
+    let rem = ms % 1000u64
+    let d1 = rem / 100u64
+    let d2 = (rem / 10u64) % 10u64
+    let d3 = rem % 10u64
+    "${sec}.${d1}${d2}${d3}"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MediaToolchain {
+    pub ffmpeg_path: str
+    pub ffprobe_path: str
+    pub ffmpeg_ok: bool
+    pub ffprobe_ok: bool
+    pub ready: bool
+}
+
+pub fn fs_path_exists(p: str) -> bool needs { std.sys.Fs } {
+    if p.is_empty() { return false }
+    try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn fs_file_size(p: str) -> u64 needs { std.sys.Fs } {
+    if p.is_empty() { return 0u64 }
+    try { std.sys.Fs.stat(p)?.len } catch { std.sys.IoError { .. } => 0u64 }
+}
+
+/// Resolves an executable binary checking `$HOME/.local/bin`, `PATH`, and fallback.
+pub fn resolve_binary(name: str, fallback: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let local_bin = std.path.join(std.path.join(home, ".local/bin"), name)
+        if fs_path_exists(local_bin) { return local_bin }
+    }
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            let clean = dir.trim()
+            if clean.is_empty() { continue }
+            let cand = std.path.join(clean, name)
+            if fs_path_exists(cand) { return cand }
+        }
+    }
+    let extras: [str; 2] = [
+        "/opt/homebrew/bin/${name}",
+        "/usr/local/bin/${name}",
+    ]
+    for cand in extras {
+        if fs_path_exists(cand) { return cand.clone() }
+    }
+    if fs_path_exists(fallback) { return fallback.clone() }
+    ""
+}
+
+/// Probes host media toolchain binaries (`ffmpeg` and `ffprobe`).
+pub fn media_doctor() -> MediaToolchain needs { std.sys.Fs, std.sys.Env } {
+    let ffmpeg = resolve_binary("ffmpeg", "/usr/bin/ffmpeg")
+    let ffprobe = resolve_binary("ffprobe", "/usr/bin/ffprobe")
+    let ff_ok = !ffmpeg.is_empty()
+    let fp_ok = !ffprobe.is_empty()
+    MediaToolchain {
+        ffmpeg_path: ffmpeg,
+        ffprobe_path: ffprobe,
+        ffmpeg_ok: ff_ok,
+        ffprobe_ok: fp_ok,
+        ready: ff_ok && fp_ok,
+    }
+}
+
+/// JSON report of host media toolchain availability.
+pub fn media_doctor_json() -> str needs { std.sys.Fs, std.sys.Env } {
+    std.json.encode(media_doctor())
+}
+
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(data.len * 2u64)
+    for b in data {
+        out.push_byte(digits[(b >> 4u8).to_u64()])
+        out.push_byte(digits[(b & 0x0Fu8).to_u64()])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn random_hex(num_bytes: u64) -> str needs { std.sys.Clock, std.sys.Random } {
+    let r = try std.sys.Random.bytes(num_bytes)
+    if r is .Ok(bs) {
+        return bytes_to_hex(bs.view_of())
+    }
+    let ns = std.sys.Clock.now()
+    "${ns}"
+}
+
+/// Reserve an empty 0600 file exclusively. The caller owns cleanup via
+/// defer or the enclosing render's collection of temporary paths.
+pub fn make_temp_file_path(prefix: str, ext: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let dir = bloodkit.fs.temp_dir()?
+    if !is_safe_ffmpeg_filter_path(dir) { return .Err("unsafe FFmpeg temporary directory") }
+    let file = bloodkit.fs.TempFile.create_in(dir, "hb_edit_${prefix}", ext)?
+    .Ok(bloodkit.fs.TempFile.persist(move file))
+}

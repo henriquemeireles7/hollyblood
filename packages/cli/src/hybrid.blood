@@ -1,0 +1,720 @@
+/// Hybrid AI B-roll/voiceover (`hollyblood.gen`, strictly $0 dry-run) + `hollyblood.motion`
+/// Cinema 3D / `bloodui` straight-alpha code/plate overlay pipeline (`hollyblood hybrid`).
+namespace hollyblood.cli
+
+priv const HYBRID_MIN_WIDTH: u32 = 64u32
+priv const HYBRID_MAX_WIDTH: u32 = 3840u32
+priv const HYBRID_MIN_HEIGHT: u32 = 64u32
+priv const HYBRID_MAX_HEIGHT: u32 = 2160u32
+priv const HYBRID_MIN_FPS: u32 = 1u32
+priv const HYBRID_MAX_FPS: u32 = 60u32
+priv const HYBRID_MIN_DURATION_MS: u64 = 200u64
+priv const HYBRID_MAX_DURATION_MS: u64 = 120_000u64
+priv const HYBRID_MAX_ID_BYTES: u64 = 64u64
+priv const HYBRID_MAX_BROLL_SEC: u32 = 600u32
+priv const HYBRID_MAX_META_BYTES: u64 = 128u64
+priv const HYBRID_GUARD_ERR: str = "hybrid pipeline requires dry_run=true and allow_live_spend=false ($0 guard), or explicit dual opt-in dry_run=false and allow_live_spend=true"
+
+@derive(Copy, Eq, Show)
+pub enum HybridSpendState {
+    DryRunSafe
+    LiveApproved
+    BlockedLiveSpend
+}
+
+@derive(Eq, Show)
+priv enum HybridVoiceMuxPlan {
+    KeepBaseAudio
+    MuxFixtureVoiceover(str)
+}
+
+/// Classifies `HybridPipelineSpec` spend flags into an explicit 3-state enum.
+pub fn classify_hybrid_spend(spec: HybridPipelineSpec) -> HybridSpendState {
+    if spec.dry_run && !spec.allow_live_spend {
+        return .DryRunSafe
+    }
+    if !spec.dry_run && spec.allow_live_spend {
+        return .LiveApproved
+    }
+    .BlockedLiveSpend
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HybridBrollSlot {
+    pub id: str = "broll_1"
+    pub modality: str = "video"
+    pub provider: str = ""
+    pub model: str = ""
+    pub prompt: str = ""
+    pub duration_sec: u32 = 4u32
+    pub fixture_media_path: str = ""
+    pub fallback_film_template: str = "liquid_splash"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HybridVoiceSlot {
+    pub enabled: bool = false
+    pub provider: str = "elevenlabs"
+    pub model: str = ""
+    pub script_text: str = ""
+    pub voice_id: str = "default"
+    pub fixture_audio_path: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HybridOverlaySpec {
+    pub template: str = "lower_third_card"
+    pub title: str = "HOLLYBLOOD"
+    pub subtitle: str = "HYBRID STUDIO"
+    pub badge: str = "LIVE"
+    pub kicker: str = ""
+    pub metric_value: str = ""
+    pub metric_label: str = ""
+    pub theme_preset: str = "obsidian"
+    pub theme_mode: str = "dark"
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub start_sec: f64 = 0.2
+    pub end_sec: f64 = 2.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HybridPipelineSpec {
+    pub id: str = "hybrid_promo"
+    pub width: u32 = 1280u32
+    pub height: u32 = 720u32
+    pub fps: u32 = 24u32
+    pub duration_ms: u64 = 2000u64
+    pub dry_run: bool = true
+    pub allow_live_spend: bool = false
+    pub broll: HybridBrollSlot = HybridBrollSlot {}
+    pub voice: HybridVoiceSlot = HybridVoiceSlot {}
+    pub overlay: HybridOverlaySpec = HybridOverlaySpec {}
+    pub output_path: str = ""
+    pub receipt_dir: str = ""
+    pub vault_path: str = ""
+    pub idempotency_key: str = ""
+    pub idempotency_db_path: str = ""
+    pub max_cost_cents: i64 = 500i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HybridPipelineResult {
+    pub ok: bool
+    pub id: str
+    pub mode: str
+    pub total_estimated_cents: i64
+    pub total_spent_cents: i64
+    pub broll_gen: hollyblood.gen.GenResult
+    pub voice_gen_planned: bool
+    pub voice_estimated_cents: i64
+    pub base_broll_source: str
+    pub plate_backend_used: str
+    pub audio_muxed: bool
+    pub output_path: str
+    pub width: u32
+    pub height: u32
+    pub duration_ms: u64
+    pub file_bytes: u64
+    pub elapsed_ms: u64
+}
+
+priv struct HybridGenPlanSummary {
+    broll_gen: hollyblood.gen.GenResult
+    voice_gen_planned: bool
+    voice_estimated_cents: i64
+    total_estimated_cents: i64
+    total_spent_cents: i64
+}
+
+priv fn is_safe_hybrid_id(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if !hollyblood.core.is_safe_ascii_slug(trimmed, HYBRID_MAX_ID_BYTES) {
+        return false
+    }
+    trimmed.byte(0u64) != '-'
+}
+
+priv fn validate_optional_safe_path(path: str, label: str) -> Result<bool, str> {
+    if path.trim().is_empty() {
+        return .Ok(true)
+    }
+    if !hollyblood.edit.is_safe_media_path(path) {
+        return .Err(hollyblood.gen.sanitize_output("unsafe ${label}: ${path}"))
+    }
+    .Ok(true)
+}
+
+priv fn validate_hybrid_paths(spec: HybridPipelineSpec) -> Result<bool, str> {
+    if !hollyblood.edit.is_safe_media_path(spec.output_path) {
+        return .Err(hollyblood.gen.sanitize_output("unsafe output_path: ${spec.output_path}"))
+    }
+    let _ = validate_optional_safe_path(spec.broll.fixture_media_path, "fixture_media_path")?
+    let _ = validate_optional_safe_path(spec.voice.fixture_audio_path, "fixture_audio_path")?
+    let _ = validate_optional_safe_path(spec.receipt_dir, "receipt_dir")?
+    let _ = validate_optional_safe_path(spec.vault_path, "vault_path")?
+    let _ = validate_optional_safe_path(spec.idempotency_db_path, "idempotency_db_path")?
+    let out_t = spec.output_path.trim()
+    if out_t == spec.broll.fixture_media_path.trim() || out_t == spec.voice.fixture_audio_path.trim() {
+        return .Err("output_path must differ from fixture input paths")
+    }
+    .Ok(true)
+}
+
+priv fn validate_hybrid_dimensions(spec: HybridPipelineSpec) -> Result<bool, str> {
+    if spec.width < HYBRID_MIN_WIDTH || spec.width > HYBRID_MAX_WIDTH {
+        return .Err("width must be in ${HYBRID_MIN_WIDTH}..=${HYBRID_MAX_WIDTH}")
+    }
+    if spec.height < HYBRID_MIN_HEIGHT || spec.height > HYBRID_MAX_HEIGHT {
+        return .Err("height must be in ${HYBRID_MIN_HEIGHT}..=${HYBRID_MAX_HEIGHT}")
+    }
+    if (spec.width % 2u32) != 0u32 || (spec.height % 2u32) != 0u32 {
+        return .Err("width and height must be even for H.264 YUV420 compatibility")
+    }
+    if spec.fps < HYBRID_MIN_FPS || spec.fps > HYBRID_MAX_FPS {
+        return .Err("fps must be in ${HYBRID_MIN_FPS}..=${HYBRID_MAX_FPS}")
+    }
+    if spec.duration_ms < HYBRID_MIN_DURATION_MS || spec.duration_ms > HYBRID_MAX_DURATION_MS {
+        return .Err("duration_ms must be in ${HYBRID_MIN_DURATION_MS}..=${HYBRID_MAX_DURATION_MS}")
+    }
+    let raw_frames = (spec.duration_ms * spec.fps.to_u64() + 500u64) / 1000u64
+    let total_frames = if raw_frames == 0u64 { 1u64 } else { raw_frames }
+    if total_frames > hollyblood.motion.MAX_MOTION_TOTAL_FRAMES {
+        return .Err("total frames (${total_frames}) exceeds max cap (${hollyblood.motion.MAX_MOTION_TOTAL_FRAMES})")
+    }
+    let total_pixels = spec.width.to_u64() * spec.height.to_u64() * total_frames
+    if total_pixels > hollyblood.motion.MAX_MOTION_TOTAL_PIXELS {
+        return .Err("total pixel budget (${total_pixels}) exceeds DoS cap (${hollyblood.motion.MAX_MOTION_TOTAL_PIXELS})")
+    }
+    .Ok(true)
+}
+
+priv fn is_known_film_template(name: str) -> bool {
+    let norm = hollyblood.core.ascii_lower_trim(name)
+    for tmpl in hollyblood.motion.list_film_templates() {
+        if tmpl == norm { return true }
+    }
+    false
+}
+
+priv fn build_overlay_plate_spec(spec: HybridPipelineSpec) -> hollyblood.motion.PlateSpec {
+    hollyblood.motion.PlateSpec {
+        template: spec.overlay.template.clone(),
+        title: spec.overlay.title.clone(),
+        subtitle: spec.overlay.subtitle.clone(),
+        badge: spec.overlay.badge.clone(),
+        kicker: spec.overlay.kicker.clone(),
+        metric_value: spec.overlay.metric_value.clone(),
+        metric_label: spec.overlay.metric_label.clone(),
+        theme_preset: spec.overlay.theme_preset.clone(),
+        theme_mode: spec.overlay.theme_mode.clone(),
+        width: spec.width,
+        height: spec.height,
+        transparent_bg: true,
+        capture_backend: "auto",
+    }
+}
+
+priv fn validate_hybrid_meta_token(val: str, label: str) -> Result<bool, str> {
+    if val.len() > HYBRID_MAX_META_BYTES || hollyblood.core.has_crlf_or_nul(val) {
+        return .Err("${label} exceeds max length or contains CR/LF/NUL")
+    }
+    .Ok(true)
+}
+
+priv fn validate_hybrid_slots(spec: HybridPipelineSpec) -> Result<bool, str> {
+    if !is_safe_hybrid_id(spec.id) || !is_safe_hybrid_id(spec.broll.id) {
+        return .Err("hybrid spec/broll id must be 1..=${HYBRID_MAX_ID_BYTES} ASCII [a-zA-Z0-9_-] chars without leading '-'")
+    }
+    let _ = validate_hybrid_meta_token(spec.broll.provider, "broll.provider")?
+    let _ = validate_hybrid_meta_token(spec.broll.model, "broll.model")?
+    let _ = validate_hybrid_meta_token(spec.voice.provider, "voice.provider")?
+    let _ = validate_hybrid_meta_token(spec.voice.model, "voice.model")?
+    let _ = validate_hybrid_meta_token(spec.idempotency_key, "idempotency_key")?
+    if spec.broll.prompt.trim().is_empty() {
+        return .Err("broll.prompt must not be empty")
+    }
+    if spec.broll.prompt.len() > hollyblood.gen.MAX_PROMPT_BYTES || hollyblood.core.has_nul_byte(spec.broll.prompt) {
+        return .Err("broll.prompt exceeds byte limit or contains NUL")
+    }
+    let _ = hollyblood.gen.parse_modality(spec.broll.modality)?
+    if spec.broll.duration_sec == 0u32 || spec.broll.duration_sec > HYBRID_MAX_BROLL_SEC {
+        return .Err("broll.duration_sec must be in 1..=${HYBRID_MAX_BROLL_SEC}")
+    }
+    if !is_known_film_template(spec.broll.fallback_film_template) {
+        return .Err("unsupported fallback_film_template: ${spec.broll.fallback_film_template}")
+    }
+    if spec.voice.enabled {
+        if spec.voice.script_text.trim().is_empty() {
+            return .Err("voice.script_text must not be empty when voice.enabled is true")
+        }
+        if spec.voice.script_text.len() > hollyblood.gen.MAX_PROMPT_BYTES || hollyblood.core.has_nul_byte(spec.voice.script_text) {
+            return .Err("voice.script_text exceeds byte limit or contains NUL")
+        }
+        let _ = validate_hybrid_meta_token(spec.voice.voice_id, "voice.voice_id")?
+    }
+    let _ = hollyblood.motion.validate_plate_spec(build_overlay_plate_spec(spec))?
+    if spec.overlay.x.abs() > hollyblood.motion.MAX_OVERLAY_COORD || spec.overlay.y.abs() > hollyblood.motion.MAX_OVERLAY_COORD {
+        return .Err("overlay coordinates out of bounds")
+    }
+    let s = spec.overlay.start_sec
+    let e = spec.overlay.end_sec
+    if !std.f64.is_finite(s) || !std.f64.is_finite(e) || s < 0.0 || e < 0.0 || s > hollyblood.motion.MAX_OVERLAY_SEC || e > hollyblood.motion.MAX_OVERLAY_SEC {
+        return .Err("overlay start_sec and end_sec must be finite and within 0..=${hollyblood.motion.MAX_OVERLAY_SEC}")
+    }
+    if e > 0.0 && e < s {
+        return .Err("overlay end_sec must be >= start_sec")
+    }
+    .Ok(true)
+}
+
+/// Validates a `HybridPipelineSpec`, enforcing explicit `$0` dry-run or dual live opt-in spend state first.
+pub fn validate_hybrid_spec(spec: HybridPipelineSpec) -> Result<bool, str> {
+    if classify_hybrid_spend(spec) == .BlockedLiveSpend {
+        return .Err(HYBRID_GUARD_ERR)
+    }
+    let _ = validate_hybrid_paths(spec)?
+    let _ = validate_hybrid_dimensions(spec)?
+    validate_hybrid_slots(spec)
+}
+
+/// Decodes a `HybridPipelineSpec` from JSON text.
+pub fn parse_hybrid_spec_json(raw: str) -> Result<HybridPipelineSpec, str> {
+    let dec = try std.json.decode<HybridPipelineSpec>(raw)
+    match dec {
+        .Ok(spec) => .Ok(spec)
+        .Err(std.json.Bad { at, .. }) => .Err("invalid hybrid spec JSON at byte ${at}")
+    }
+}
+
+priv fn make_receipt_path(receipt_dir: str, spec_id: str, suffix: str) -> str {
+    let dir = receipt_dir.trim()
+    if dir.is_empty() { return "" }
+    std.path.join(dir, "${spec_id.trim()}_${suffix}.json")
+}
+
+priv fn assert_zero_spend_gen(res: hollyblood.gen.GenResult, label: str) -> Result<bool, str> {
+    if !res.ok {
+        return .Err(hollyblood.gen.sanitize_output("${label} generation plan blocked: ${res.error}"))
+    }
+    if res.spent_cents != 0i64 || res.mode != "dry_run" {
+        return .Err("FATAL $0 spend guard violation in ${label}: mode=${res.mode}, spent_cents=${res.spent_cents}")
+    }
+    .Ok(true)
+}
+
+priv fn hybrid_vault_passphrase() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOLLYBLOOD_VAULT_PASSPHRASE") {
+        .Some(v) => v
+        .None => ""
+    }
+}
+
+priv fn build_hybrid_broll_gen_req(
+    spec: HybridPipelineSpec,
+    modality: hollyblood.gen.MediaModality,
+    force_dry_run: bool,
+) -> hollyblood.gen.GenRequest {
+    let req_w = if modality == .Image && spec.width < 256u32 { 256i64 } else { spec.width.to_i64() }
+    let req_h = if modality == .Image && spec.height < 256u32 { 256i64 } else { spec.height.to_i64() }
+    let is_live = !force_dry_run && classify_hybrid_spend(spec) == .LiveApproved
+    let cap = if spec.max_cost_cents > 0i64 { spec.max_cost_cents } else { hollyblood.gen.DEFAULT_MAX_COST_CENTS }
+    hollyblood.gen.GenRequest {
+        modality: modality,
+        provider: spec.broll.provider.clone(),
+        model: spec.broll.model.clone(),
+        prompt: spec.broll.prompt.clone(),
+        width: req_w,
+        height: req_h,
+        duration_sec: spec.broll.duration_sec.to_f64(),
+        count: 1i64,
+        idempotency_key: spec.idempotency_key.clone(),
+        dry_run: !is_live,
+        allow_live_spend: is_live,
+        max_cost_cents: cap,
+        output_path: make_receipt_path(spec.receipt_dir, spec.id, "broll_receipt"),
+        vault_path: spec.vault_path.clone(),
+    }
+}
+
+priv fn build_hybrid_voice_gen_req(spec: HybridPipelineSpec, force_dry_run: bool) -> hollyblood.gen.GenRequest {
+    let is_live = !force_dry_run && classify_hybrid_spend(spec) == .LiveApproved
+    let cap = if spec.max_cost_cents > 0i64 { spec.max_cost_cents } else { hollyblood.gen.DEFAULT_MAX_COST_CENTS }
+    let voice_idem = if spec.idempotency_key.trim().is_empty() { "" } else { "${spec.idempotency_key.trim()}:voice" }
+    hollyblood.gen.GenRequest {
+        modality: hollyblood.gen.MediaModality.Voice,
+        provider: spec.voice.provider.clone(),
+        model: spec.voice.model.clone(),
+        prompt: spec.voice.script_text.clone(),
+        voice_id: spec.voice.voice_id.clone(),
+        idempotency_key: voice_idem,
+        dry_run: !is_live,
+        allow_live_spend: is_live,
+        max_cost_cents: cap,
+        output_path: make_receipt_path(spec.receipt_dir, spec.id, "voice_receipt"),
+        vault_path: spec.vault_path.clone(),
+    }
+}
+
+priv fn assert_hybrid_gen_outcome(res: hollyblood.gen.GenResult, is_live: bool, label: str) -> Result<bool, str> {
+    if !is_live {
+        return assert_zero_spend_gen(res, label)
+    }
+    if !res.ok {
+        return .Err(hollyblood.gen.sanitize_output("${label} live generation blocked: ${res.error}"))
+    }
+    .Ok(true)
+}
+
+priv fn plan_hybrid_generation(
+    spec: HybridPipelineSpec,
+    now_ms: i64,
+    force_dry_run: bool,
+) -> Result<HybridGenPlanSummary, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    let modality = hollyblood.gen.parse_modality(spec.broll.modality)?
+    let is_live = !force_dry_run && classify_hybrid_spend(spec) == .LiveApproved
+    let vault_pass = if is_live { hybrid_vault_passphrase() } else { "" }
+    let idem_db = spec.idempotency_db_path.clone()
+    let broll_req = build_hybrid_broll_gen_req(spec, modality, force_dry_run)
+    let guard = hollyblood.gen.SpendGuardPolicy.default_safe()
+    let broll_gen = hollyblood.gen.execute_generation_with_idempotency(broll_req, mut guard, vault_pass.clone(), idem_db.clone(), now_ms)?
+    let _ = assert_hybrid_gen_outcome(broll_gen, is_live, "broll")?
+
+    let total_est = broll_gen.cost.estimated_cents
+    let total_spent = broll_gen.spent_cents
+    let voice_planned = false
+    let voice_est = 0i64
+    if spec.voice.enabled {
+        let voice_req = build_hybrid_voice_gen_req(spec, force_dry_run)
+        let voice_gen = hollyblood.gen.execute_generation_with_idempotency(voice_req, mut guard, vault_pass, idem_db, now_ms)?
+        let _ = assert_hybrid_gen_outcome(voice_gen, is_live, "voice")?
+        voice_planned = true
+        voice_est = voice_gen.cost.estimated_cents
+        total_est += voice_est
+        total_spent += voice_gen.spent_cents
+    }
+    if !is_live && total_spent != 0i64 {
+        return .Err("FATAL $0 spend guard violation: total_spent_cents=${total_spent}")
+    }
+    .Ok(HybridGenPlanSummary {
+        broll_gen: move broll_gen,
+        voice_gen_planned: voice_planned,
+        voice_estimated_cents: voice_est,
+        total_estimated_cents: total_est,
+        total_spent_cents: total_spent,
+    })
+}
+
+priv fn make_hybrid_temp_dir() -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let base = match std.sys.Env.var("TMPDIR") {
+        .Some(d) => {
+            let trimmed = d.trim()
+            if !trimmed.is_empty() && hollyblood.edit.is_safe_media_path(trimmed) { trimmed } else { "/tmp" }
+        }
+        .None => "/tmp"
+    }
+    let dir = std.path.join(base, "hb_hybrid_${hollyblood.edit.random_hex(8u64)}")
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+        return .Err("failed creating hybrid temp dir: ${dir}")
+    }
+    .Ok(dir)
+}
+
+priv fn ensure_hybrid_parent_dir(out_path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if (try std.path.parent(out_path)) is .Ok(dir) {
+        if !dir.is_empty() && dir != "." {
+            if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+                return .Err("failed creating parent directory for output: ${out_path}")
+            }
+        }
+    }
+    .Ok(true)
+}
+
+priv fn resolve_base_broll_mp4(
+    spec: HybridPipelineSpec,
+    tmp_dir: str,
+) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let fixture = spec.broll.fixture_media_path.trim()
+    if !fixture.is_empty() && hollyblood.edit.fs_path_exists(fixture) {
+        return .Ok((fixture.clone(), "fixture"))
+    }
+    let broll_mp4 = std.path.join(tmp_dir, "cinema3d_broll.mp4")
+    let film_spec = hollyblood.motion.FilmSpec {
+        template: spec.broll.fallback_film_template.clone(),
+        width: spec.width,
+        height: spec.height,
+        fps: spec.fps,
+        duration_ms: spec.duration_ms,
+        backend: "auto",
+    }
+    let _ = hollyblood.motion.film_render(film_spec, broll_mp4.clone())?
+    .Ok((broll_mp4, "cinema3d:${spec.broll.fallback_film_template}"))
+}
+
+priv fn mux_voiceover_audio(
+    video_path: str,
+    audio_path: str,
+    out_path: str,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _ = ensure_hybrid_parent_dir(out_path)?
+    let args: [str; 19] = [
+        "-y",
+        "-loglevel", "error",
+        "-i", video_path.clone(),
+        "-i", audio_path.clone(),
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-shortest",
+        "-movflags", "+faststart",
+        out_path.clone(),
+    ]
+    let res = hollyblood.edit.run_ffmpeg_args(args, hollyblood.edit.DEFAULT_FFMPEG_TIMEOUT_MS)
+    if !res.ok {
+        let detail = if !res.blocked_reason.is_empty() { res.blocked_reason } else { res.stderr.trim() }
+        return .Err(hollyblood.gen.sanitize_output("ffmpeg voiceover mux failed (exit ${res.exit_code}): ${detail}"))
+    }
+    .Ok(true)
+}
+
+/// Plans a hybrid pipeline with strictly `$0` spend (no rendering or FFmpeg work).
+pub fn plan_hybrid_pipeline(
+    spec: HybridPipelineSpec,
+) -> Result<HybridPipelineResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    let t0 = std.sys.Clock.now()
+    let _ = validate_hybrid_spec(spec)?
+    let now_ms = (t0 / 1_000_000u64).to_i64()
+    if classify_hybrid_spend(spec) == .LiveApproved {
+        let modality = hollyblood.gen.parse_modality(spec.broll.modality)?
+        let live_req = build_hybrid_broll_gen_req(spec, modality, false)
+        let _ = hollyblood.gen.prepare_live_request(
+            live_req,
+            hollyblood.gen.SpendGuardPolicy.default_safe(),
+            hybrid_vault_passphrase(),
+        )?
+    }
+    let summary = plan_hybrid_generation(spec, now_ms, true)?
+    let fixture = spec.broll.fixture_media_path.trim()
+    let broll_src = if !fixture.is_empty() && hollyblood.edit.fs_path_exists(fixture) {
+        "fixture"
+    } else {
+        "cinema3d:${spec.broll.fallback_film_template}"
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(HybridPipelineResult {
+        ok: true,
+        id: spec.id.clone(),
+        mode: "plan",
+        total_estimated_cents: summary.total_estimated_cents,
+        total_spent_cents: 0i64,
+        broll_gen: move summary.broll_gen,
+        voice_gen_planned: summary.voice_gen_planned,
+        voice_estimated_cents: summary.voice_estimated_cents,
+        base_broll_source: broll_src,
+        plate_backend_used: "planned",
+        audio_muxed: false,
+        output_path: spec.output_path.clone(),
+        width: spec.width,
+        height: spec.height,
+        duration_ms: spec.duration_ms,
+        file_bytes: 0u64,
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+/// Runs the full offline hybrid pipeline: `$0` AI B-roll & voiceover plan -> Cinema 3D or fixture B-roll ->
+/// `bloodui` straight-alpha overlay plate -> FFmpeg overlay composite -> optional voiceover mux -> FFprobe verify.
+pub fn run_hybrid_pipeline(
+    spec: HybridPipelineSpec,
+) -> Result<HybridPipelineResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    let t0 = std.sys.Clock.now()
+    let _ = validate_hybrid_spec(spec)?
+    let now_ms = (t0 / 1_000_000u64).to_i64()
+    let is_live = classify_hybrid_spend(spec) == .LiveApproved
+    let summary = plan_hybrid_generation(spec, now_ms, false)?
+
+    let tmp_dir = make_hybrid_temp_dir()?
+    defer {
+        let _ = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let (base_broll_path, base_broll_source) = resolve_base_broll_mp4(spec, tmp_dir)?
+    let plate_png = std.path.join(tmp_dir, "overlay_plate.png")
+    let plate_res = hollyblood.motion.render_plate_png(build_overlay_plate_spec(spec), plate_png.clone())?
+
+    let fixture_audio = spec.voice.fixture_audio_path.trim()
+    let audio_plan = if spec.voice.enabled && !fixture_audio.is_empty() && hollyblood.edit.fs_path_exists(fixture_audio) {
+        HybridVoiceMuxPlan.MuxFixtureVoiceover(fixture_audio.clone())
+    } else {
+        HybridVoiceMuxPlan.KeepBaseAudio
+    }
+    let audio_muxed = match audio_plan {
+        .MuxFixtureVoiceover(audio_path) => {
+            let comp_mp4 = std.path.join(tmp_dir, "composited.mp4")
+            let _ = hollyblood.motion.composite_plate_over_video(
+                base_broll_path, plate_png, comp_mp4.clone(),
+                spec.overlay.x, spec.overlay.y, spec.overlay.start_sec, spec.overlay.end_sec,
+            )?
+            let _ = mux_voiceover_audio(comp_mp4, audio_path, spec.output_path)?
+            true
+        }
+        .KeepBaseAudio => {
+            let _ = ensure_hybrid_parent_dir(spec.output_path)?
+            let _ = hollyblood.motion.composite_plate_over_video(
+                base_broll_path, plate_png, spec.output_path.clone(),
+                spec.overlay.x, spec.overlay.y, spec.overlay.start_sec, spec.overlay.end_sec,
+            )?
+            false
+        }
+    }
+
+    let probe = hollyblood.edit.probe_media_info(spec.output_path)?
+    if !probe.has_video {
+        return .Err("hybrid output MP4 has no video stream: ${spec.output_path}")
+    }
+    if audio_muxed && !probe.has_audio {
+        return .Err("hybrid output MP4 missing muxed voiceover audio stream: ${spec.output_path}")
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(HybridPipelineResult {
+        ok: true,
+        id: spec.id.clone(),
+        mode: if is_live { "live" } else { "dry_run" },
+        total_estimated_cents: summary.total_estimated_cents,
+        total_spent_cents: summary.total_spent_cents,
+        broll_gen: move summary.broll_gen,
+        voice_gen_planned: summary.voice_gen_planned,
+        voice_estimated_cents: summary.voice_estimated_cents,
+        base_broll_source: base_broll_source,
+        plate_backend_used: plate_res.backend_used,
+        audio_muxed: audio_muxed,
+        output_path: spec.output_path.clone(),
+        width: probe.width,
+        height: probe.height,
+        duration_ms: probe.duration_ms,
+        file_bytes: probe.file_bytes,
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+priv fn hybrid_flag_i32(args: [str], name: str, default_val: i32) -> Result<i32, str> {
+    let v = flag_i64(args, name, default_val.to_i64())?
+    if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
+        return .Err("${name} out of i32 range")
+    }
+    .Ok(v.to_i32())
+}
+
+priv fn load_hybrid_spec_from_file(spec_path: str, args: [str]) -> Result<HybridPipelineSpec, str> needs { std.sys.Fs } {
+    let raw = read_safe_text_file(spec_path, "hybrid_spec")?
+    let spec = parse_hybrid_spec_json(raw)?
+    let out_override = flag_str(args, "--out", "")
+    if !out_override.is_empty() { spec.output_path = out_override }
+    if flag_bool(args, "--no-dry-run") { spec.dry_run = false }
+    if flag_bool(args, "--allow-live-spend") { spec.allow_live_spend = true }
+    .Ok(spec)
+}
+
+priv fn build_hybrid_spec_from_flags(args: [str], is_plan: bool) -> Result<HybridPipelineSpec, str> needs { std.sys.Fs } {
+    let spec_path = flag_str(args, "--spec", "")
+    if !spec_path.is_empty() {
+        return load_hybrid_spec_from_file(spec_path, args)
+    }
+    let width = flag_u32(args, "--width", 1280u32)?
+    let height = flag_u32(args, "--height", 720u32)?
+    let fps = flag_u32(args, "--fps", 24u32)?
+    let duration_ms = flag_u64(args, "--duration-ms", 2000u64)?
+    let duration_sec = flag_u32(args, "--duration-sec", 4u32)?
+    let ox = hybrid_flag_i32(args, "--overlay-x", 0i32)?
+    let oy = hybrid_flag_i32(args, "--overlay-y", 0i32)?
+    let o_start = flag_f64(args, "--overlay-start", 0.2)?
+    let o_end = flag_f64(args, "--overlay-end", 2.0)?
+    let voice_script = flag_str(args, "--voice-script", "")
+    let voice_enabled = flag_bool(args, "--voice-enabled") || !voice_script.trim().is_empty()
+    let out_raw = flag_str(args, "--out", "")
+    let out_path = if out_raw.is_empty() && is_plan { "/tmp/hollyblood_hybrid_plan.mp4" } else { out_raw }
+    .Ok(HybridPipelineSpec {
+        id: flag_str(args, "--id", "hybrid_promo"),
+        width: width,
+        height: height,
+        fps: fps,
+        duration_ms: duration_ms,
+        dry_run: !flag_bool(args, "--no-dry-run"),
+        allow_live_spend: flag_bool(args, "--allow-live-spend"),
+        broll: HybridBrollSlot {
+            id: flag_str(args, "--broll-id", "broll_1"),
+            modality: flag_str(args, "--modality", "video"),
+            provider: flag_str(args, "--provider", ""),
+            model: flag_str(args, "--model", ""),
+            prompt: flag_str(args, "--prompt", ""),
+            duration_sec: duration_sec,
+            fixture_media_path: flag_str(args, "--fixture-broll", ""),
+            fallback_film_template: flag_str(args, "--film-template", "liquid_splash"),
+        },
+        voice: HybridVoiceSlot {
+            enabled: voice_enabled,
+            provider: flag_str(args, "--voice-provider", "elevenlabs"),
+            model: flag_str(args, "--voice-model", ""),
+            script_text: voice_script,
+            voice_id: flag_str(args, "--voice-id", "default"),
+            fixture_audio_path: flag_str(args, "--fixture-audio", ""),
+        },
+        overlay: HybridOverlaySpec {
+            template: flag_str(args, "--overlay-template", "lower_third_card"),
+            title: flag_str(args, "--title", "HOLLYBLOOD"),
+            subtitle: flag_str(args, "--subtitle", "HYBRID STUDIO"),
+            badge: flag_str(args, "--badge", "LIVE"),
+            kicker: flag_str(args, "--kicker", ""),
+            metric_value: flag_str(args, "--metric-value", ""),
+            metric_label: flag_str(args, "--metric-label", ""),
+            theme_preset: flag_str(args, "--theme", "obsidian"),
+            theme_mode: flag_str(args, "--mode", "dark"),
+            x: ox,
+            y: oy,
+            start_sec: o_start,
+            end_sec: o_end,
+        },
+        output_path: out_path,
+        receipt_dir: flag_str(args, "--receipt-dir", ""),
+        vault_path: flag_str(args, "--vault", ""),
+        idempotency_key: flag_str(args, "--idempotency-key", ""),
+        idempotency_db_path: flag_str(args, "--idempotency-db", ""),
+        max_cost_cents: flag_i64(args, "--max-cost-cents", hollyblood.gen.DEFAULT_MAX_COST_CENTS)?,
+    })
+}
+
+/// Dispatches `hollyblood hybrid <plan|run> ...` ready to be wired into `main.blood`.
+pub fn cmd_hybrid(
+    args: [str],
+) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    if args.is_empty() {
+        return err_json("missing_subcommand", "usage: hollyblood hybrid <plan|run> [--spec <json> | --prompt <text> --out <mp4> ...]")
+    }
+    let sub = hollyblood.core.ascii_lower_trim(args[0u64])
+    let rest = slice_args(args, 1u64)
+    match sub {
+        "plan" => {
+            let spec = match build_hybrid_spec_from_flags(rest.view_of(), true) {
+                .Ok(s) => s
+                .Err(e) => return err_json("bad_hybrid_spec", e)
+            }
+            match plan_hybrid_pipeline(spec) {
+                .Ok(res) => (0u8, std.json.encode(res))
+                .Err(e) => err_json("hybrid_plan_failed", e)
+            }
+        }
+        "run" => {
+            let spec = match build_hybrid_spec_from_flags(rest.view_of(), false) {
+                .Ok(s) => s
+                .Err(e) => return err_json("bad_hybrid_spec", e)
+            }
+            match run_hybrid_pipeline(spec) {
+                .Ok(res) => (0u8, std.json.encode(res))
+                .Err(e) => err_json("hybrid_run_failed", e)
+            }
+        }
+        _ => err_json("unknown_subcommand", "unknown hybrid subcommand: ${args[0u64]} (expected plan|run)")
+    }
+}

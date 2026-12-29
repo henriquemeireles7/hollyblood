@@ -1,0 +1,399 @@
+namespace hollyblood.edit
+
+test "wave2: beat audio style parsing, filter construction, and sidechain duck filter" {
+    assert parse_beat_audio_style("PulseMinimal") == .Ok(.PulseMinimal)
+    assert parse_beat_audio_style("pulse_minimal") == .Ok(.PulseMinimal)
+    assert parse_beat_audio_style("cinema_riser") == .Ok(.CinemaRiser)
+    assert parse_beat_audio_style("PERCUSSIVE_PROMO") == .Ok(.PercussivePromo)
+    assert parse_beat_audio_style("dubstep_invalid").is_err()
+
+    let spec = BeatAudioSpec {
+        bpm: 128.0,
+        beats_per_bar: 4u32,
+        duration_ms: 2000u64,
+        sample_rate: 48000u32,
+        style: "percussive_promo",
+        include_foley_clicks: true,
+        target_lufs: -14.0,
+    }
+    assert validate_beat_audio_spec(spec).is_ok()
+
+    let f_promo = build_beat_grid_audio_filter(spec)
+    assert f_promo.contains("aevalsrc=")
+    assert f_promo.contains(":s=48000:d=2.000:")
+    assert f_promo.contains("lowpass=f=12000")
+    assert f_promo.contains("alimiter=limit=0.85")
+    assert f_promo.contains("[aout]")
+    assert f_promo.contains("3100")
+
+    let spec_riser = BeatAudioSpec {
+        bpm: 100.0,
+        beats_per_bar: 4u32,
+        duration_ms: 3000u64,
+        sample_rate: 44100u32,
+        style: "cinema_riser",
+        include_foley_clicks: false,
+        target_lufs: -14.0,
+    }
+    assert validate_beat_audio_spec(spec_riser).is_ok()
+    let f_riser = build_beat_grid_audio_filter(spec_riser)
+    assert f_riser.contains(":s=44100:d=3.000:")
+    assert !f_riser.contains("3100")
+
+    let spec_pulse = BeatAudioSpec { style: "pulse_minimal" }
+    let f_pulse = build_beat_grid_audio_filter(spec_pulse)
+    assert f_pulse.contains("2*PI*110*t")
+
+    let mix_req = DuckedMixRequest {
+        video_or_dialogue_path: "/tmp/speech.mp4",
+        music_bed_path: "/tmp/beat.wav",
+        output_path: "/tmp/master.mp4",
+        music_gain_db: -7.5,
+        duck_threshold: 0.03,
+        duck_ratio: 8.0,
+        attack_ms: 20.0,
+        release_ms: 250.0,
+    }
+    let duck_plain = build_sidechain_duck_filter(mix_req, "")
+    assert duck_plain.contains("[0:a]asplit=2[dlg][sc]")
+    assert duck_plain.contains("[1:a]volume=-7.5dB[bed]")
+    assert duck_plain.contains("[bed][sc]sidechaincompress=threshold=0.03:ratio=8.0:attack=20.0:release=250.0[ducked]")
+    assert duck_plain.contains("[dlg][ducked]amix=inputs=2:duration=first:normalize=0[mixed]")
+    assert duck_plain.contains("[aout]")
+
+    let duck_ln = build_sidechain_duck_filter(mix_req, "loudnorm=I=-14.0:TP=-1.5:LRA=11.0")
+    assert duck_ln.contains("[mixed]loudnorm=I=-14.0:TP=-1.5:LRA=11.0[aout]")
+
+    let layer_duck = AudioLayer { source_path: "/tmp/bed.wav", offset_ms: 250u64, gain_db: -9.0, duck_under_speech: true }
+    let lf_duck = build_audio_layer_filter(layer_duck, true)
+    assert lf_duck.contains("adelay=250:all=1,")
+    assert lf_duck.contains("sidechaincompress=")
+
+    let layer_mix = AudioLayer { source_path: "/tmp/bed.wav", offset_ms: 0u64, gain_db: -4.0, duck_under_speech: false }
+    let lf_mix = build_audio_layer_filter(layer_mix, true)
+    assert !lf_mix.contains("adelay=")
+    assert !lf_mix.contains("sidechaincompress=")
+    assert lf_mix.contains("amix=inputs=2:duration=first:normalize=0[aout]")
+}
+
+test "wave2: platform safe zones and ASS subtitles with explicit margins" {
+    let .Ok(sz_916) = platform_safe_zone("9:16") else { assert false; return }
+    assert sz_916.width == 1080u32 && sz_916.height == 1920u32
+    assert sz_916.margin_top_px == 260u32 && sz_916.margin_bottom_px == 420u32
+    assert sz_916.margin_left_px == 80u32 && sz_916.margin_right_px == 160u32
+    assert sz_916.safe_x == 80u32 && sz_916.safe_y == 260u32
+    assert sz_916.safe_w == 840u32 && sz_916.safe_h == 1240u32
+    assert sz_916.safe_x + sz_916.safe_w + sz_916.margin_right_px == sz_916.width
+    assert sz_916.safe_y + sz_916.safe_h + sz_916.margin_bottom_px == sz_916.height
+
+    let .Ok(sz_11) = platform_safe_zone("1:1") else { assert false; return }
+    assert sz_11.width == 1080u32 && sz_11.height == 1080u32
+    assert sz_11.margin_top_px == 86u32 && sz_11.margin_bottom_px == 86u32
+    assert sz_11.margin_left_px == 86u32 && sz_11.margin_right_px == 86u32
+    assert sz_11.safe_w == 908u32 && sz_11.safe_h == 908u32
+
+    let .Ok(sz_45) = platform_safe_zone("4:5") else { assert false; return }
+    assert sz_45.width == 1080u32 && sz_45.height == 1350u32
+    assert sz_45.margin_top_px == 110u32 && sz_45.margin_bottom_px == 160u32
+    assert sz_45.margin_left_px == 86u32 && sz_45.margin_right_px == 86u32
+    assert sz_45.safe_w == 908u32 && sz_45.safe_h == 1080u32
+
+    let .Ok(sz_169) = platform_safe_zone("16:9") else { assert false; return }
+    assert sz_169.width == 1920u32 && sz_169.height == 1080u32
+    assert sz_169.margin_top_px == 96u32 && sz_169.margin_bottom_px == 96u32
+    assert sz_169.margin_left_px == 160u32 && sz_169.margin_right_px == 160u32
+    assert sz_169.safe_w == 1600u32 && sz_169.safe_h == 888u32
+
+    assert platform_safe_zone("21:9").is_err()
+
+    let words = [
+        WordToken { text: "Ship", start_ms: 0u64, end_ms: 400u64, confidence: 0.99, is_filler: false },
+        WordToken { text: "faster", start_ms: 400u64, end_ms: 900u64, confidence: 0.99, is_filler: false },
+    ]
+    let ass_916 = generate_ass_subtitles_with_margins(
+        words,
+        .HormoziBold,
+        sz_916.width,
+        sz_916.height,
+        sz_916.margin_left_px,
+        sz_916.margin_right_px,
+        sz_916.margin_bottom_px,
+    )
+    assert ass_916.contains("PlayResX: 1080\nPlayResY: 1920")
+    assert ass_916.contains(",2,80,160,420,1\n")
+    assert ass_916.contains("SHIP")
+
+    // Backwards-compatible generate_ass_subtitles preserves default margins
+    let ass_default = generate_ass_subtitles(words, .HormoziBold, 1080u32, 1920u32)
+    assert ass_default.contains(",2,108,108,422,1\n")
+}
+
+test "wave2 security: rejects traversal base_name, unsafe paths, bad BPM, duration, and gain bounds" {
+    // BeatAudioSpec bounds
+    assert validate_beat_audio_spec(BeatAudioSpec { bpm: 39.9 }).is_err()
+    assert validate_beat_audio_spec(BeatAudioSpec { bpm: 240.1 }).is_err()
+    assert validate_beat_audio_spec(BeatAudioSpec { beats_per_bar: 0u32 }).is_err()
+    assert validate_beat_audio_spec(BeatAudioSpec { beats_per_bar: 13u32 }).is_err()
+    assert validate_beat_audio_spec(BeatAudioSpec { duration_ms: 200u64 }).is_err()
+    assert validate_beat_audio_spec(BeatAudioSpec { duration_ms: 120_001u64 }).is_err()
+    assert validate_beat_audio_spec(BeatAudioSpec { sample_rate: 22050u32 }).is_err()
+    assert validate_beat_audio_spec(BeatAudioSpec { target_lufs: -2.0 }).is_err()
+
+    // AdKitSpec security & bounds
+    let valid_kit = AdKitSpec {
+        input_path: "/tmp/source.mp4",
+        output_dir: "/tmp/ad_kit_out",
+        base_name: "launch_q4-v1",
+        ratios: ["9:16", "1:1", "4:5", "16:9"],
+    }
+    assert validate_ad_kit_spec(valid_kit).is_ok()
+
+    // Path traversal in base_name
+    assert validate_ad_kit_spec(AdKitSpec {
+        input_path: "/tmp/source.mp4",
+        output_dir: "/tmp/ad_kit_out",
+        base_name: "../evil",
+    }).is_err()
+    assert validate_ad_kit_spec(AdKitSpec {
+        input_path: "/tmp/source.mp4",
+        output_dir: "/tmp/ad_kit_out",
+        base_name: "a/b",
+    }).is_err()
+    assert validate_ad_kit_spec(AdKitSpec {
+        input_path: "/tmp/source.mp4",
+        output_dir: "/tmp/ad_kit_out",
+        base_name: "",
+    }).is_err()
+
+    // Unsafe input/output/music paths (protocol SSRF / traversal / metachars)
+    assert validate_ad_kit_spec(AdKitSpec {
+        input_path: "http://169.254.169.254/latest",
+        output_dir: "/tmp/ad_kit_out",
+    }).is_err()
+    assert validate_ad_kit_spec(AdKitSpec {
+        input_path: "/tmp/source.mp4",
+        output_dir: "/tmp/evil,drawtext=1",
+    }).is_err()
+    assert validate_ad_kit_spec(AdKitSpec {
+        input_path: "/tmp/source.mp4",
+        output_dir: "/tmp/ad_kit_out",
+        beat_music_path: "lavfi:aevalsrc=0",
+    }).is_err()
+
+    // Duplicate & empty ratios
+    assert validate_ad_kit_spec(AdKitSpec {
+        input_path: "/tmp/source.mp4",
+        output_dir: "/tmp/ad_kit_out",
+        ratios: [],
+    }).is_err()
+    assert validate_ad_kit_spec(AdKitSpec {
+        input_path: "/tmp/source.mp4",
+        output_dir: "/tmp/ad_kit_out",
+        ratios: ["9:16", "9:16"],
+    }).is_err()
+
+    // Runtime rejection of unsafe paths and bad ducking bounds
+    provide { std.sys.Host } {
+        assert synthesize_beat_audio(BeatAudioSpec {}, "file:///tmp/bad.wav").is_err()
+        assert mix_ducked_master(DuckedMixRequest {
+            video_or_dialogue_path: "/tmp/in.mp4",
+            music_bed_path: "/tmp/bed.wav",
+            output_path: "/tmp/out.mp4",
+            music_gain_db: 40.0,
+        }).is_err()
+        assert mix_ducked_master(DuckedMixRequest {
+            video_or_dialogue_path: "pipe:0",
+            music_bed_path: "/tmp/bed.wav",
+            output_path: "/tmp/out.mp4",
+        }).is_err()
+    }
+}
+
+test "wave2 offline FFmpeg: synthesize_beat_audio, mix_ducked_master, and timeline audio_layers" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-wave2-audio-")?
+        defer { let _ = try td.close() }
+
+        // 1. Synthesize deterministic 120 BPM beat-grid WAV (2 seconds = 4 beats)
+        let beat_wav = std.path.join(td.path(), "beat_120.wav")
+        let beat_spec = BeatAudioSpec {
+            bpm: 120.0,
+            beats_per_bar: 4u32,
+            duration_ms: 2000u64,
+            sample_rate: 48000u32,
+            style: "percussive_promo",
+            include_foley_clicks: true,
+            target_lufs: -14.0,
+        }
+        let .Ok(beat_res) = synthesize_beat_audio(beat_spec, beat_wav) else { assert false; return }
+        assert beat_res.file_bytes > 10_000u64
+        assert beat_res.beat_count == 4u32
+        assert beat_res.duration_ms >= 1800u64
+        assert std.f64.is_finite(beat_res.loudness.input_i)
+        assert beat_res.loudness.in_range
+        assert beat_res.loudness.input_i >= -15.0 && beat_res.loudness.input_i <= -13.0
+
+        // Verify measurable PCM beat peaks via extract_waveform_peaks
+        let .Ok(wf) = extract_waveform_peaks(beat_wav, 16u64, 8000u32) else { assert false; return }
+        assert wf.buckets.len() == 16u64
+        assert wf.peak_max > 0.15
+        assert wf.rms_mean > 0.02
+
+        // Also test M4A output encoding
+        let beat_m4a = std.path.join(td.path(), "beat_riser.m4a")
+        let riser_spec = BeatAudioSpec {
+            bpm: 100.0,
+            beats_per_bar: 4u32,
+            duration_ms: 1500u64,
+            sample_rate: 48000u32,
+            style: "cinema_riser",
+            include_foley_clicks: false,
+            target_lufs: -14.0,
+        }
+        let .Ok(m4a_res) = synthesize_beat_audio(riser_spec, beat_m4a) else { assert false; return }
+        assert m4a_res.file_bytes > 1000u64
+
+        // 2. Synthesize 2s speech-like video clip (320x180 + 440Hz tone burst)
+        let speech_mp4 = std.path.join(td.path(), "speech.mp4")
+        let gen_args: [str; 20] = [
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=2",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", speech_mp4.clone(),
+        ]
+        assert run_ffmpeg_args(gen_args, 30_000u64).ok
+
+        // 3. Mix dialogue + beat music bed with sidechaincompress + -14 LUFS mastering
+        let ducked_mp4 = std.path.join(td.path(), "ducked_master.mp4")
+        let duck_req = DuckedMixRequest {
+            video_or_dialogue_path: speech_mp4.clone(),
+            music_bed_path: beat_wav.clone(),
+            output_path: ducked_mp4.clone(),
+            music_gain_db: -6.0,
+            duck_threshold: 0.03,
+            duck_ratio: 8.0,
+            attack_ms: 20.0,
+            release_ms: 250.0,
+            normalize_loudness: true,
+            target_lufs: -14.0,
+        }
+        let .Ok(mix_res) = mix_ducked_master(duck_req) else { assert false; return }
+        assert mix_res.ducked
+        assert mix_res.loudness_normalized
+        assert mix_res.file_bytes > 10_000u64
+        assert std.f64.is_finite(mix_res.loudness.input_i)
+
+        let .Ok(probed) = probe_media_info(ducked_mp4) else { assert false; return }
+        assert probed.has_video && probed.has_audio
+        assert probed.width == 320u32 && probed.height == 180u32
+        assert probed.duration_ms >= 1800u64
+
+        let .Ok(mix_wf) = extract_waveform_peaks(ducked_mp4, 16u64, 8000u32) else { assert false; return }
+        assert mix_wf.peak_max > 0.1
+
+        // 4. Verify render_timeline wires TimelineSpec.audio_layers (offset_ms + duck_under_speech)
+        let tl_out = std.path.join(td.path(), "tl_ducked.mp4")
+        let tl = TimelineSpec {
+            id: "tl-wave2",
+            title: "Ducked Timeline",
+            clips: [
+                TimelineClip { id: "c1", source_path: speech_mp4.clone(), start_ms: 0u64, end_ms: 1500u64 },
+            ],
+            audio_layers: [
+                AudioLayer { id: "bed1", source_path: beat_wav.clone(), offset_ms: 150u64, gain_db: -8.0, duck_under_speech: true },
+            ],
+            export: ExportSpec {
+                output_path: tl_out.clone(),
+                aspect_ratio: "1:1",
+                fps: 15u32,
+                crf: 28u32,
+                preset: "ultrafast",
+                normalize_loudness: true,
+            },
+        }
+        let .Ok(tl_res) = render_timeline(tl) else { assert false; return }
+        assert tl_res.width == 1080u32 && tl_res.height == 1080u32
+        assert tl_res.file_bytes > 5000u64
+    }
+}
+
+test "wave2 offline FFmpeg: end-to-end export_ad_kit across all 4 aspect ratios with safe-zone ASS captions" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-wave2-adkit-")?
+        defer { let _ = try td.close() }
+
+        // Synthesize 0.6s source clip + 0.6s beat bed offline
+        let src_mp4 = std.path.join(td.path(), "ad_src.mp4")
+        let gen_args: [str; 20] = [
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=6:duration=0.6",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.6",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", src_mp4.clone(),
+        ]
+        assert run_ffmpeg_args(gen_args, 30_000u64).ok
+
+        let beat_wav = std.path.join(td.path(), "ad_bed.wav")
+        let .Ok(_) = synthesize_beat_audio(BeatAudioSpec { duration_ms: 600u64, style: "pulse_minimal" }, beat_wav) else { assert false; return }
+
+        let kit_dir = std.path.join(td.path(), "deliverables")
+        let kit_spec = AdKitSpec {
+            input_path: src_mp4.clone(),
+            output_dir: kit_dir.clone(),
+            base_name: "hero_ad",
+            ratios: ["9:16", "1:1", "4:5", "16:9"],
+            words: [
+                WordToken { text: "Build", start_ms: 0u64, end_ms: 300u64, confidence: 0.99, is_filler: false },
+                WordToken { text: "headless", start_ms: 300u64, end_ms: 600u64, confidence: 0.99, is_filler: false },
+            ],
+            caption_preset: "HormoziBold",
+            normalize_loudness: true,
+            target_lufs: -14.0,
+            fps: 6u32,
+            crf: 32u32,
+            preset: "ultrafast",
+            draw_safe_zone_guide: false,
+            beat_music_path: beat_wav,
+            duck_music: true,
+        }
+
+        let .Ok(res) = export_ad_kit(kit_spec) else { assert false; return }
+        assert res.ok
+        assert res.deliverables.len() == 4u64
+
+        // Verify 9:16 deliverable
+        let d0 = res.deliverables[0u64]
+        assert d0.aspect_ratio == "9:16"
+        assert d0.width == 1080u32 && d0.height == 1920u32
+        assert d0.file_bytes > 1000u64
+        assert d0.captions_burned && d0.loudness_normalized
+        assert fs_path_exists(d0.ass_path)
+        let ass0 = std.sys.Fs.read_text(d0.ass_path)?
+        assert ass0.contains("PlayResX: 1080\nPlayResY: 1920")
+        assert ass0.contains(",2,80,160,420,1\n")
+        let .Ok(p0) = probe_media_info(d0.output_path) else { assert false; return }
+        assert p0.width == 1080u32 && p0.height == 1920u32
+
+        // Verify 1:1 deliverable
+        let d1 = res.deliverables[1u64]
+        assert d1.aspect_ratio == "1:1"
+        assert d1.width == 1080u32 && d1.height == 1080u32
+        let .Ok(p1) = probe_media_info(d1.output_path) else { assert false; return }
+        assert p1.width == 1080u32 && p1.height == 1080u32
+
+        // Verify 4:5 deliverable
+        let d2 = res.deliverables[2u64]
+        assert d2.aspect_ratio == "4:5"
+        assert d2.width == 1080u32 && d2.height == 1350u32
+        let .Ok(p2) = probe_media_info(d2.output_path) else { assert false; return }
+        assert p2.width == 1080u32 && p2.height == 1350u32
+
+        // Verify 16:9 deliverable
+        let d3 = res.deliverables[3u64]
+        assert d3.aspect_ratio == "16:9"
+        assert d3.width == 1920u32 && d3.height == 1080u32
+        let .Ok(p3) = probe_media_info(d3.output_path) else { assert false; return }
+        assert p3.width == 1920u32 && p3.height == 1080u32
+    }
+}

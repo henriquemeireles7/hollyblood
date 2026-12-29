@@ -1,0 +1,153 @@
+/// Flexbox-lite container solver: one row or column of fixed-size children with padding, gap,
+/// grow/shrink along the main axis, `justify` along it and `align` across it. Deterministic,
+/// allocation-light, and every rect is clamped inside the container's content box.
+namespace hollyblood.motion
+
+pub const MAX_FLEX_CHILDREN: u64 = 256u64
+
+@derive(std.Json, Eq, Show)
+pub struct FlexChildSpec {
+    pub id: str = ""
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub grow: f64 = 0.0
+    pub shrink: f64 = 1.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FlexBoxSpec {
+    pub direction: str = "row"
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 1280.0
+    pub height: f64 = 720.0
+    pub padding: f64 = 0.0
+    pub gap: f64 = 0.0
+    pub align: str = "start"
+    pub justify: str = "start"
+    pub children: Vec<FlexChildSpec> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LayoutRect {
+    pub id: str = ""
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+}
+
+priv fn flex_finite_nonneg(v: f64, label: str) -> Result<f64, str> {
+    if !std.f64.is_finite(v) || v < 0.0 { return .Err("flex ${label} must be a finite value >= 0") }
+    .Ok(v)
+}
+
+priv fn flex_validate(spec: FlexBoxSpec) -> Result<bool, str> {
+    let _ = flex_finite_nonneg(spec.width, "width")?
+    let _ = flex_finite_nonneg(spec.height, "height")?
+    let _ = flex_finite_nonneg(spec.padding, "padding")?
+    let _ = flex_finite_nonneg(spec.gap, "gap")?
+    if !std.f64.is_finite(spec.x) || !std.f64.is_finite(spec.y) { return .Err("flex x/y must be finite") }
+    if spec.children.len() > MAX_FLEX_CHILDREN { return .Err("flex container exceeds ${MAX_FLEX_CHILDREN} children") }
+    match spec.direction { "row" | "column" => {}, _ => return .Err("flex direction must be row or column") }
+    match spec.align { "start" | "center" | "end" | "stretch" => {}, _ => return .Err("flex align must be start|center|end|stretch") }
+    match spec.justify {
+        "start" | "center" | "end" | "space_between" | "space_around" => {}
+        _ => return .Err("flex justify must be start|center|end|space_between|space_around")
+    }
+    for c in spec.children {
+        let _ = flex_finite_nonneg(c.width, "child width")?
+        let _ = flex_finite_nonneg(c.height, "child height")?
+        let _ = flex_finite_nonneg(c.grow, "child grow")?
+        let _ = flex_finite_nonneg(c.shrink, "child shrink")?
+    }
+    .Ok(true)
+}
+
+/// Main-axis sizes after grow (positive free space) or weighted shrink (negative free space).
+priv fn flex_main_sizes(spec: FlexBoxSpec, row: bool, inner_main: f64) -> Vec<f64> {
+    let n = spec.children.len()
+    let sizes: Vec<f64> = []
+    let total: f64 = 0.0
+    let grow_sum: f64 = 0.0
+    let shrink_sum: f64 = 0.0
+    for c in spec.children {
+        let base = if row { c.width } else { c.height }
+        sizes.push(base)
+        total += base
+        grow_sum += c.grow
+        shrink_sum += c.shrink * base
+    }
+    let gaps = if n > 1u64 { spec.gap * (n - 1u64).to_f64() } else { 0.0 }
+    let free = inner_main - total - gaps
+    let i: u64 = 0u64
+    while i < n {
+        let c = spec.children[i]
+        if free > 0.0 && grow_sum > 0.0 {
+            sizes[i] = sizes[i] + free * c.grow / grow_sum
+        } else if free < 0.0 && shrink_sum > 0.0 {
+            let cut = (0.0 - free) * c.shrink * sizes[i] / shrink_sum
+            sizes[i] = if sizes[i] - cut > 0.0 { sizes[i] - cut } else { 0.0 }
+        }
+        i += 1u64
+    }
+    sizes
+}
+
+/// Solves child rectangles (absolute coordinates) for one flex container.
+pub fn solve_flex_layout(spec: FlexBoxSpec) -> Result<Vec<LayoutRect>, str> {
+    let _ = flex_validate(spec)?
+    let row = spec.direction == "row"
+    let inner_w = std.num.max<f64>(spec.width - spec.padding * 2.0, 0.0f64)
+    let inner_h = std.num.max<f64>(spec.height - spec.padding * 2.0, 0.0f64)
+    let inner_main = if row { inner_w } else { inner_h }
+    let inner_cross = if row { inner_h } else { inner_w }
+    let sizes = flex_main_sizes(spec, row, inner_main)
+    let n = spec.children.len()
+    let used: f64 = 0.0
+    for s in sizes { used += s }
+    let gaps = if n > 1u64 { spec.gap * (n - 1u64).to_f64() } else { 0.0 }
+    let free = std.num.max<f64>(inner_main - used - gaps, 0.0f64)
+    let (lead, between) = match spec.justify {
+        "center" => (free * 0.5, 0.0f64)
+        "end" => (free, 0.0f64)
+        "space_between" => if n > 1u64 { (0.0f64, free / (n - 1u64).to_f64()) } else { (0.0f64, 0.0f64) }
+        "space_around" => if n > 0u64 { (free / (n * 2u64).to_f64(), free / n.to_f64()) } else { (0.0f64, 0.0f64) }
+        _ => (0.0f64, 0.0f64)
+    }
+    let origin_main = (if row { spec.x } else { spec.y }) + spec.padding
+    let origin_cross = (if row { spec.y } else { spec.x }) + spec.padding
+    let out: Vec<LayoutRect> = []
+    let cursor = origin_main + lead
+    let i: u64 = 0u64
+    while i < n {
+        let c = spec.children[i]
+        cursor = std.num.min<f64>(cursor, origin_main + inner_main)
+        let main = std.num.min<f64>(sizes[i], std.num.max<f64>(0.0f64, origin_main + inner_main - cursor))
+        let base_cross = std.num.min<f64>(if row { c.height } else { c.width }, inner_cross)
+        let cross = if spec.align == "stretch" { inner_cross } else { base_cross }
+        let cross_off = match spec.align {
+            "center" => (inner_cross - cross) * 0.5
+            "end" => inner_cross - cross
+            _ => 0.0f64
+        }
+        let r = if row {
+            LayoutRect { id: c.id.clone(), x: cursor, y: origin_cross + cross_off, w: main, h: cross }
+        } else {
+            LayoutRect { id: c.id.clone(), x: origin_cross + cross_off, y: cursor, w: cross, h: main }
+        }
+        out.push(r)
+        cursor = cursor + main + spec.gap + between
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+/// Parses a `FlexBoxSpec` JSON document and solves it.
+pub fn solve_flex_layout_json(json_text: str) -> Result<Vec<LayoutRect>, str> {
+    let spec = match try std.json.decode<FlexBoxSpec>(json_text) {
+        .Ok(s) => s
+        .Err(std.json.Bad { at, .. }) => return .Err("invalid flex layout JSON at byte ${at}")
+    }
+    solve_flex_layout(spec)
+}

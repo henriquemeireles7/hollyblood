@@ -1,0 +1,169 @@
+namespace hollyblood.cli
+
+priv fn demo_ass_header(w: u32, h: u32) -> str {
+    let a = "[Script Info]\nScriptType: v4.00+\nPlayResX: ${w}\nPlayResY: ${h}\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\n"
+    let b = "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+    let c = "Style: Pointer,DejaVu Sans,32,&H00FFFFFF,&H00FFFFFF,&H00191A20,&H99000000,0,0,0,0,100,100,0,0,1,2,1,7,0,0,0,1\n"
+    let d = "Style: Key,DejaVu Sans,38,&H00FFFFFF,&H00FFFFFF,&H20191A20,&H20191A20,-1,0,0,0,100,100,0,0,3,14,0,2,10,10,104,1\n"
+    "${a}${b}${c}${d}\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+}
+
+priv fn demo_dialogue(start: u64, end: u64, style: str, content: str) -> str {
+    "Dialogue: 0,${hollyblood.edit.format_ass_timestamp(start)},${hollyblood.edit.format_ass_timestamp(end)},${style},,0,0,0,,${content}\n"
+}
+
+priv fn demo_keys(s: hollyblood.motion.DemoDirectorSpec, w: u32, h: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str(demo_ass_header(w, h))
+    for e in s.events {
+        if e.kind == "key" {
+            let key = hollyblood.edit.sanitize_ass_text(e.key, false)
+            out.push_str(demo_dialogue(e.at_ms, e.at_ms + 900u64, "Key", "{\\fad(60,140)}${key}"))
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+priv fn demo_pointer_track(s: hollyblood.motion.DemoDirectorSpec, media: hollyblood.edit.MediaProbeInfo) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64 + media.duration_ms * s.fps.to_u64() / 1000u64 * 124u64)
+    out.push_str(demo_ass_header(media.width, media.height))
+    let points: Vec<hollyblood.motion.PointerEvent> = []
+    for e in s.events {
+        if e.kind == "key" { continue }
+        points.push(e.clone())
+        if e.kind == "click" {
+            let x = e.x * media.width.to_f64()
+            let y = e.y * media.height.to_f64()
+            let ring = "{\\an5\\pos(${x},${y})\\bord2\\shad0\\1a&HFF&\\3c&H5EF2FF&\\fad(0,320)\\t(0,320,\\fscx300\\fscy300)\\p1}m 0 10 b 0 4 4 0 10 0 16 0 20 4 20 10 20 16 16 20 10 20 4 20 0 16 0 10"
+            out.push_str(demo_dialogue(e.at_ms, e.at_ms + 320u64, "Pointer", ring))
+        }
+    }
+    if !points.is_empty() { push_cursor_glide(mut out, points.view_of(), s.fps, media) }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+priv fn push_cursor_glide(mut out: std.bytes.Bytes, points: [hollyblood.motion.PointerEvent], fps: u32, media: hollyblood.edit.MediaProbeInfo) {
+    let cursor = 0u64
+    let frame = 0u64
+    let start_stamp = hollyblood.edit.format_ass_timestamp(0u64)
+    let cfg = hollyblood.motion.SpringConfig { stiffness: 324.0, damping: 36.0 }
+    let norm = hollyblood.motion.spring_value(400.0, 1000.0, cfg)
+    while frame * 1000u64 < media.duration_ms * fps.to_u64() {
+        let t = frame * 1000u64 / fps.to_u64()
+        while cursor + 1u64 < points.len && points[cursor + 1u64].at_ms <= t { cursor += 1u64 }
+        let a = points[cursor]
+        let b = points[std.num.min<u64>(cursor + 1u64, points.len - 1u64)]
+        let span = std.num.min<u64>(400u64, b.at_ms - a.at_ms)
+        let progress = if span == 0u64 || t <= b.at_ms - span { 0.0 } else { (t + span - b.at_ms).to_f64() / span.to_f64() }
+        let u = hollyblood.motion.spring_value(progress * 400.0, 1000.0, cfg) / norm
+        let x = (a.x + (b.x - a.x) * u) * media.width.to_f64()
+        let y = (a.y + (b.y - a.y) * u) * media.height.to_f64()
+        frame += 1u64
+        out.push_str("Dialogue: 0,")
+        out.push_str(start_stamp)
+        out.push_byte(',')
+        start_stamp = hollyblood.edit.format_ass_timestamp(frame * 1000u64 / fps.to_u64())
+        out.push_str(start_stamp)
+        out.push_str(",Pointer,,0,0,0,,")
+        out.push_str("{\\pos(")
+        out.push_str("${x}")
+        out.push_byte(',')
+        out.push_str("${y}")
+        out.push_str(")\\p1}m 0 0 l 1 28 8 21 14 33 19 30 13 19 23 19")
+        out.push_byte('\n')
+    }
+}
+
+/// Crop to the viewport aspect first. Translate normalized source points to the cropped
+/// coordinate space before zoompan so targets near the recording edges remain reachable.
+priv fn demo_axis(windows: [hollyblood.motion.ZoomWindow], axis: str, size: u32, viewport: u32, fps: u32) -> (str, str) {
+    let pos = hollyblood.motion.camera_curve(windows, "on/${fps}", axis, 1.0)
+    let offset = "clip((${pos})*${size}-${viewport}/2,0,${size}-${viewport})"
+    let local = "(${pos})*${size}-${offset}-${viewport}/zoom/2"
+    let crop_pos = hollyblood.motion.camera_curve(windows, "t", axis, 1.0)
+    ("clip((${crop_pos})*${size}-${viewport}/2,0,${size}-${viewport})", local)
+}
+
+priv fn demo_blur(windows: [hollyblood.motion.ZoomWindow], angle: u32) -> str {
+    if angle == 0u32 || windows.is_empty() { return "" }
+    let enabled = std.bytes.Bytes.with_capacity(512u64)
+    enabled.push_str("0")
+    for w in windows {
+        for t in [w.start_ms, w.release_ms] {
+            enabled.push_str("+between(t,${t}/1000,${t+350u64}/1000)")
+        }
+    }
+    let expr = std.text.from_utf8_lossy(enabled.view_of())
+    ",tmix=frames=2:weights='${angle} 720':enable='${expr}'"
+}
+
+priv fn demo_graph(s: hollyblood.motion.DemoDirectorSpec, media: hollyblood.edit.MediaProbeInfo, windows: [hollyblood.motion.ZoomWindow], pointer: str, keys: str) -> str {
+    let (w, h) = hollyblood.motion.demo_size(s)
+    let vw = w - 120u32
+    let vh = h - 120u32
+    let ratio = vw.to_f64() / vh.to_f64()
+    let cw = std.num.min<u32>(media.width, (media.height.to_f64() * ratio).to_u32()) / 2u32 * 2u32
+    let ch = std.num.min<u32>(media.height, (media.width.to_f64() / ratio).to_u32()) / 2u32 * 2u32
+    let (cx, x) = demo_axis(windows, "x", media.width, cw, s.fps)
+    let (cy, y) = demo_axis(windows, "y", media.height, ch, s.fps)
+    let z = hollyblood.motion.camera_curve(windows, "on/${s.fps}", "z", s.zoom_scale)
+    let blur = demo_blur(windows, s.motion_blur_shutter)
+    let head = "[0:v]setpts=PTS-STARTPTS,fps=${s.fps},ass='${pointer}',crop=${cw}:${ch}:'${cx}':'${cy}'"
+    let camera = "zoompan=z='${z}':x='${x}':y='${y}':d=1:s=${vw}x${vh}:fps=${s.fps}${blur},setsar=1"
+    "${head},${camera},pad=${w}:${h}:60:60[shot];[shot][1:v]overlay=repeatlast=1,ass='${keys}',format=yuv420p[v]"
+}
+
+pub fn render_demo(s: hollyblood.motion.DemoDirectorSpec, input: str, output: str) -> Result<hollyblood.edit.MediaProbeInfo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !hollyblood.edit.is_safe_media_path(output) || input == output || !output.ends_with(".mp4") { return .Err("expected a separate MP4 output") }
+    if hollyblood.edit.fs_path_exists(output) { return .Err("choose a new output file") }
+    let media = hollyblood.edit.probe_media_info(input)?
+    if media.width < 64u32 || media.height < 64u32 { return .Err("missing or too small video") }
+    let windows = hollyblood.motion.demo_windows(s, media.duration_ms)?
+    let (w, h) = hollyblood.motion.demo_size(s)
+    let bezel = hollyblood.edit.make_temp_file_path("bezel", "svg")?
+    defer { hollyblood.edit.cleanup_temp_file(bezel) }
+    let pointer = hollyblood.edit.make_temp_file_path("pointer", "ass")?
+    defer { hollyblood.edit.cleanup_temp_file(pointer) }
+    let keys = hollyblood.edit.make_temp_file_path("keys", "ass")?
+    defer { hollyblood.edit.cleanup_temp_file(keys) }
+    let svg = hollyblood.motion.demo_bezel(s)?
+    if (try std.sys.write_text(bezel, svg)) is .Err(_) { return .Err("cannot write bezel") }
+    if (try std.sys.write_text(pointer, demo_pointer_track(s, media))) is .Err(_) { return .Err("cannot write pointer") }
+    if (try std.sys.write_text(keys, demo_keys(s, w, h))) is .Err(_) { return .Err("cannot write keys") }
+    let graph = demo_graph(s, media, windows.view_of(), pointer, keys)
+    let pending = pending_mp4(output)
+    defer { hollyblood.edit.cleanup_temp_file(pending) }
+    let res = hollyblood.edit.run_ffmpeg_with_script(["-n", "-v", "error", "-i", input.clone(), "-i", bezel.clone()], "-/filter_complex", graph,
+        ["-map", "[v]", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-c:a", "aac", "-movflags", "+faststart", pending.clone()], 600000u64)
+    if !res.ok { return .Err("demo render failed ${res.blocked_reason} ${res.stderr}") }
+    let probe = hollyblood.edit.probe_media_info(pending)?
+    if !probe.has_video || probe.width != w || probe.height != h { return .Err("invalid demo output") }
+    let _ = publish_video(pending, output)?
+    .Ok(probe)
+}
+
+priv fn cmd_motion_demo(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Ok(raw) = read_safe_text_file(flag_str(args, "--spec", ""), "demo") else { return err_json("missing_spec", "motion demo --spec telemetry.json --in recording.mp4 --out demo.mp4") }
+    let spec: Option<hollyblood.motion.DemoDirectorSpec> = try std.json.decode<hollyblood.motion.DemoDirectorSpec>(raw)
+    let .Some(s) = spec else { return err_json("invalid_demo", "invalid telemetry JSON") }
+    if flag_bool(args, "--plan") { return demo_plan(args, s) }
+    match render_demo(s, flag_str(args, "--in", ""), flag_str(args, "--out", "")) {
+        .Ok(report) => (0u8, std.json.encode(report))
+        .Err(reason) => err_json("demo_failed", reason)
+    }
+}
+
+priv fn demo_plan(args: [str], s: hollyblood.motion.DemoDirectorSpec) -> (u8, str) needs { std.sys.Fs } {
+    let .Ok(duration) = flag_u64(args, "--duration-ms", 0u64) else { return err_json("bad_duration", "expected milliseconds") }
+    let .Ok(windows) = hollyblood.motion.demo_windows(s, duration) else { return err_json("invalid_plan", "check duration and telemetry") }
+    let .Ok(w) = flag_u32(args, "--width", 1920u32) else { return err_json("bad_width", "expected pixel width") }
+    let .Ok(h) = flag_u32(args, "--height", 1080u32) else { return err_json("bad_height", "expected pixel height") }
+    if w < 64u32 || h < 64u32 || w > 16384u32 || h > 16384u32 { return err_json("bad_dimensions", "expected 64..16384 pixels") }
+    let media = hollyblood.edit.MediaProbeInfo { width: w, height: h, duration_ms: duration, has_video: true, has_audio: false, fps: s.fps.to_f64(), sample_rate: 0u32, channels: 0u32, file_bytes: 0u64 }
+    let path = flag_str(args, "--pointer-out", "")
+    if !path.is_empty() {
+        if !hollyblood.edit.is_safe_media_path(path) || !path.ends_with(".ass") || hollyblood.edit.fs_path_exists(path) { return err_json("unsafe_output", "expected new ASS path") }
+        if (try std.sys.write_text(path, demo_pointer_track(s, media))) is .Err(_) { return err_json("write_failed", "cannot write cursor track") }
+    }
+    (0u8, std.json.encode(windows))
+}

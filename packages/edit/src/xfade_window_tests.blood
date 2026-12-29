@@ -1,0 +1,228 @@
+namespace hollyblood.edit
+
+priv fn xfw_two_clip_spec(
+    a: str, b: str, out_mp4: str, fps: u32, d0: u64, d1: u64, td: u64,
+) -> TimelineV2Spec {
+    TimelineV2Spec {
+        id: "xfw-2clip",
+        width: 320u32,
+        height: 180u32,
+        fps: fps,
+        tracks: [
+            VideoTrack {
+                id: "base",
+                clips: [
+                    TrackClip { id: "a", source_path: a.clone(), duration_ms: d0, mute: true },
+                    TrackClip {
+                        id: "b",
+                        source_path: b.clone(),
+                        duration_ms: d1,
+                        mute: true,
+                        transition_in: TransitionSpec { kind: "dissolve", duration_ms: td, audio_crossfade: false },
+                    },
+                ],
+            },
+        ],
+        export: ExportSpec {
+            output_path: out_mp4.clone(), aspect_ratio: "16:9", fps: fps,
+            crf: 18u32, preset: "ultrafast", normalize_loudness: false,
+        },
+    }
+}
+
+priv fn xfw_three_clip_spec(
+    a: str, b: str, c: str, out_mp4: str, fps: u32, dur: u64, td1: u64, td2: u64,
+) -> TimelineV2Spec {
+    TimelineV2Spec {
+        id: "xfw-3clip",
+        width: 320u32,
+        height: 180u32,
+        fps: fps,
+        tracks: [
+            VideoTrack {
+                id: "base",
+                clips: [
+                    TrackClip { id: "a", source_path: a.clone(), duration_ms: dur, mute: true },
+                    TrackClip {
+                        id: "b", source_path: b.clone(), duration_ms: dur, mute: true,
+                        transition_in: TransitionSpec { kind: "dissolve", duration_ms: td1, audio_crossfade: false },
+                    },
+                    TrackClip {
+                        id: "c", source_path: c.clone(), duration_ms: dur, mute: true,
+                        transition_in: TransitionSpec { kind: "dissolve", duration_ms: td2, audio_crossfade: false },
+                    },
+                ],
+            },
+        ],
+        export: ExportSpec {
+            output_path: out_mp4.clone(), aspect_ratio: "16:9", fps: fps,
+            crf: 24u32, preset: "ultrafast", normalize_loudness: false,
+        },
+    }
+}
+
+priv fn xfw_make_chroma_clip(path: str, lavfi: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    run_ffmpeg_args([
+        "-nostdin", "-y", "-loglevel", "error",
+        "-f", "lavfi", "-i", lavfi.clone(),
+        "-c:v", "libx264", "-crf", "0", "-preset", "ultrafast", "-pix_fmt", "yuv420p", path.clone(),
+    ], 30_000u64).ok
+}
+
+priv fn xfw_parse_psnr_avg(stderr: str) -> f64 {
+    let key = "average:"
+    let idx = try { stderr.find(key)? } catch { std.NotFound { .. } => return -1.0 }
+    let rest = stderr[idx + key.len()..stderr.len()]
+    let end_i = try { rest.find(" ")? } catch { std.NotFound { .. } => rest.len() }
+    let tok = rest[0u64..end_i].trim()
+    if tok == "inf" { return 99.0 }
+    try { std.num.parse_f64(tok)? } catch { std.Malformed { .. } => -1.0 }
+}
+
+priv fn xfw_measure_segment_psnr(
+    ref_path: str, out_path: str, ref_trim: str, out_trim: str,
+) -> f64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let fc = "[0:v]${ref_trim},setpts=PTS-STARTPTS[r];[1:v]${out_trim},setpts=PTS-STARTPTS[t];[t][r]psnr=shortest=1[p]"
+    let res = run_ffmpeg_with_script(
+        ["-nostdin", "-y", "-hide_banner", "-loglevel", "info", "-i", ref_path.clone(), "-i", out_path.clone()],
+        "-/filter_complex", fc, ["-map", "[p]", "-f", "null", "-"], 30_000u64,
+    )
+    if !res.ok { return -1.0 }
+    xfw_parse_psnr_avg(res.stderr)
+}
+
+priv fn xfw_count_frames(path: str) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let res = run_ffprobe_args([
+        "-v", "error", "-count_frames", "-select_streams", "v:0",
+        "-show_entries", "stream=nb_read_frames", "-of", "default=nw=1:nk=1", path.clone(),
+    ], 30_000u64)
+    if !res.ok { return 0u64 }
+    try { std.num.parse_u64(res.stdout.trim())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+}
+
+test "xfade window: frame-aligned 2-clip emits frame-exact split/trim/xfade/concat graph" {
+    let spec = xfw_two_clip_spec("/tmp/a.mp4", "/tmp/b.mp4", "/tmp/out.mp4", 30u32, 3000u64, 3000u64, 500u64)
+    let .Ok((_pre, fc, v_lbl, _a)) = build_timeline_v2_filtergraph(spec, [], "", "", false, "lanczos") else {
+        assert false; return
+    }
+    assert v_lbl == "[vout]"
+    assert fc.contains("[bv0]split=2[xa1][xo1]")
+    assert fc.contains("[xa1]trim=end_frame=75[xh1]")
+    assert fc.contains("[xo1]trim=start_frame=75,setpts=PTS-STARTPTS[xt1]")
+    assert fc.contains("[bv1]split=2[xb1][xi1]")
+    assert fc.contains("[xb1]trim=end_frame=15[xbh1]")
+    assert fc.contains("[xi1]trim=start_frame=15,setpts=PTS-STARTPTS[xbt1]")
+    assert fc.contains("[xt1][xbh1]xfade=transition=dissolve:duration=0.500:offset=0,format=yuv420p[xf1]")
+    assert fc.contains("[xh1][xf1][xbt1]concat=n=3:v=1:a=0[bvx1]")
+}
+
+test "xfade window: off-grid td, off-grid offset, and sub-frame tail keep full-length xfade" {
+    // Off-grid td (450ms @ 30fps = 13.5 frames)
+    let s1 = xfw_two_clip_spec("/tmp/a.mp4", "/tmp/b.mp4", "/tmp/out.mp4", 30u32, 3000u64, 3000u64, 450u64)
+    let .Ok((_p1, fc1, _v1, _a1)) = build_timeline_v2_filtergraph(s1, [], "", "", false, "lanczos") else {
+        assert false; return
+    }
+    assert fc1.contains("[bv0][bv1]xfade=transition=dissolve:duration=0.450:offset=2.550[bvx1]")
+    assert !fc1.contains("trim=end_frame=")
+
+    // Off-grid offset (1100ms @ 15fps = 16.5 frames) with aligned td (400ms = 6 frames)
+    let s2 = xfw_two_clip_spec("/tmp/a.mp4", "/tmp/b.mp4", "/tmp/out.mp4", 15u32, 1500u64, 1500u64, 400u64)
+    let .Ok((_p2, fc2, _v2, _a2)) = build_timeline_v2_filtergraph(s2, [], "", "", false, "lanczos") else {
+        assert false; return
+    }
+    assert fc2.contains("[bv0][bv1]xfade=transition=dissolve:duration=0.400:offset=1.100[bvx1]")
+    assert !fc2.contains("trim=end_frame=")
+
+    // Sub-frame remaining tail on incoming clip (d1 - td = 10ms < 33.3ms @ 30fps)
+    let s3 = xfw_two_clip_spec("/tmp/a.mp4", "/tmp/b.mp4", "/tmp/out.mp4", 30u32, 2000u64, 510u64, 500u64)
+    let .Ok((_p3, fc3, _v3, _a3)) = build_timeline_v2_filtergraph(s3, [], "", "", false, "lanczos") else {
+        assert false; return
+    }
+    assert fc3.contains("[bv0][bv1]xfade=transition=dissolve:duration=0.500:offset=1.500[bvx1]")
+    assert !fc3.contains("trim=end_frame=")
+}
+
+test "xfade window: zero-offset and degenerate guards reject unsafe windowing" {
+    assert !can_window_xfade(500u64, 0u64, 2000u64, 30u32)
+    assert !can_window_xfade(0u64, 2000u64, 2000u64, 30u32)
+    assert !can_window_xfade(500u64, 1500u64, 500u64, 30u32)
+    assert !can_window_xfade(500u64, 1500u64, 510u64, 30u32)
+    assert !can_window_xfade(500u64, 1500u64, 2000u64, 0u32)
+    assert can_window_xfade(500u64, 1500u64, 2000u64, 30u32)
+
+    // Transition duration >= clip duration returns clean error
+    let bad = xfw_two_clip_spec("/tmp/a.mp4", "/tmp/b.mp4", "/tmp/out.mp4", 30u32, 1000u64, 1000u64, 1000u64)
+    assert build_timeline_v2_filtergraph(bad, [], "", "", false, "lanczos").is_err()
+}
+
+test "xfade window: 3-clip sequential crossfades chain windowed and mixed graphs cleanly" {
+    // Both aligned: i=1 off=2500ms (75f), i=2 acc=5500ms off=5000ms (150f)
+    let s1 = xfw_three_clip_spec("/tmp/a.mp4", "/tmp/b.mp4", "/tmp/c.mp4", "/tmp/out.mp4", 30u32, 3000u64, 500u64, 500u64)
+    let .Ok((_p1, fc1, _v1, _a1)) = build_timeline_v2_filtergraph(s1, [], "", "", false, "lanczos") else {
+        assert false; return
+    }
+    assert fc1.contains("[xa1]trim=end_frame=75[xh1]")
+    assert fc1.contains("[bvx1]split=2[xa2][xo2]")
+    assert fc1.contains("[xa2]trim=end_frame=150[xh2]")
+    assert fc1.contains("[xh2][xf2][xbt2]concat=n=3:v=1:a=0[bvx2]")
+
+    // Mixed: i=1 aligned (500ms), i=2 off-grid (450ms)
+    let s2 = xfw_three_clip_spec("/tmp/a.mp4", "/tmp/b.mp4", "/tmp/c.mp4", "/tmp/out.mp4", 30u32, 3000u64, 500u64, 450u64)
+    let .Ok((_p2, fc2, _v2, _a2)) = build_timeline_v2_filtergraph(s2, [], "", "", false, "lanczos") else {
+        assert false; return
+    }
+    assert fc2.contains("[xh1][xf1][xbt1]concat=n=3:v=1:a=0[bvx1]")
+    assert fc2.contains("[bvx1][bv2]xfade=transition=dissolve:duration=0.450:offset=5.050[bvx2]")
+}
+
+test "xfade window e2e: non-transition frames preserve source chroma fidelity and exact frame count" {
+    provide { std.sys.Host } {
+        let doc = media_doctor()
+        assert doc.ready
+
+        let td = std.r#test.TempDir.with_prefix("hb-xfw-fid-")?
+        defer { let _ = try td.close() }
+        let a = std.path.join(td.path(), "a.mp4")
+        let b = std.path.join(td.path(), "b.mp4")
+        let out_mp4 = std.path.join(td.path(), "out.mp4")
+        assert xfw_make_chroma_clip(a, "testsrc2=size=320x180:rate=30:duration=2,drawbox=x=20:y=20:w=120:h=80:color=red@1.0:t=fill,drawgrid=w=16:h=16:t=1:c=lime@1.0")
+        assert xfw_make_chroma_clip(b, "smptebars=size=320x180:rate=30:duration=2,drawbox=x=40:y=30:w=120:h=80:color=magenta@1.0:t=fill,drawgrid=w=16:h=16:t=1:c=cyan@1.0")
+
+        let .Ok(res) = render_timeline_v2(xfw_two_clip_spec(a, b, out_mp4, 30u32, 2000u64, 2000u64, 500u64)) else {
+            assert false; return
+        }
+        assert res.width == 320u32 && res.height == 180u32
+        assert res.duration_ms >= 3400u64 && res.duration_ms <= 3600u64
+        // 2s + 2s - 0.5s = 3.5s @ 30fps = 105 frames
+        assert xfw_count_frames(out_mp4) == 105u64
+        // Head (frames 0..44 vs clip A 0..44) and Tail (frames 60..104 vs clip B 15..59) avoid 420->444->420 chroma loss
+        let head_psnr = xfw_measure_segment_psnr(a, out_mp4, "trim=start_frame=0:end_frame=45", "trim=start_frame=0:end_frame=45")
+        let tail_psnr = xfw_measure_segment_psnr(b, out_mp4, "trim=start_frame=15:end_frame=60", "trim=start_frame=60:end_frame=105")
+        assert head_psnr > 38.0
+        assert tail_psnr > 38.0
+    }
+}
+
+test "xfade window e2e: 3-clip chained crossfades render exact frame count and duration" {
+    provide { std.sys.Host } {
+        let doc = media_doctor()
+        assert doc.ready
+
+        let td = std.r#test.TempDir.with_prefix("hb-xfw-3c-")?
+        defer { let _ = try td.close() }
+        let a = std.path.join(td.path(), "a.mp4")
+        let b = std.path.join(td.path(), "b.mp4")
+        let c = std.path.join(td.path(), "c.mp4")
+        let out_mp4 = std.path.join(td.path(), "out3.mp4")
+        assert xfw_make_chroma_clip(a, "testsrc2=size=320x180:rate=30:duration=1.5")
+        assert xfw_make_chroma_clip(b, "smptebars=size=320x180:rate=30:duration=1.5")
+        assert xfw_make_chroma_clip(c, "testsrc=size=320x180:rate=30:duration=1.5")
+
+        let .Ok(res) = render_timeline_v2(xfw_three_clip_spec(a, b, c, out_mp4, 30u32, 1500u64, 500u64, 500u64)) else {
+            assert false; return
+        }
+        assert res.duration_ms >= 3400u64 && res.duration_ms <= 3600u64
+        // 1.5s + 1.5s + 1.5s - 0.5s - 0.5s = 3.5s @ 30fps = 105 frames
+        assert xfw_count_frames(out_mp4) == 105u64
+    }
+}

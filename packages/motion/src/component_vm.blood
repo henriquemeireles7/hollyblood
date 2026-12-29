@@ -1,0 +1,469 @@
+/// Typed Data-Bound `MotionComponentSpec` ViewModels and State-Driven Frame Evaluation
+/// (Rive-style explicit field schema + spring-evaluated state machine presets).
+namespace hollyblood.motion
+
+pub const MAX_COMPONENT_FIELDS: u64 = 32u64
+pub const MAX_COMPONENT_STATES: u64 = 16u64
+pub const MAX_FIELD_NAME_BYTES: u64 = 64u64
+pub const MAX_ENUM_CHOICES: u64 = 32u64
+
+@derive(Copy, Eq, Show)
+pub enum ViewModelFieldType {
+    Str
+    Num
+    Bool
+    HexColor
+    EnumChoice
+}
+
+@derive(Copy, Eq, Show)
+pub enum ComponentState {
+    Idle
+    Enter
+    Highlight
+    Exit
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ViewModelField {
+    pub name: str = ""
+    pub field_type: str = "str"
+    pub required: bool = false
+    pub default_value: str = ""
+    pub min_num: f64 = 0.0
+    pub max_num: f64 = 0.0
+    pub allowed_values: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ComponentStatePreset {
+    pub state: str = "enter"
+    pub duration_frames: u64 = 18u64
+    pub scale: f64 = 1.0
+    pub opacity: f64 = 1.0
+    pub offset_y_px: f64 = 0.0
+    pub spring_stiffness: f64 = 130.0
+    pub spring_damping: f64 = 14.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MotionComponentSpec {
+    pub id: str = "component-1"
+    pub template: str = "typography"
+    pub fields: Vec<ViewModelField> = []
+    pub states: Vec<ComponentStatePreset> = []
+    pub initial_state: str = "enter"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ComponentBinding {
+    pub name: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EvaluatedComponentFrame {
+    pub state: str = "idle"
+    pub progress: f64 = 0.0
+    pub scale: f64 = 1.0
+    pub opacity: f64 = 1.0
+    pub offset_y_px: f64 = 0.0
+    pub resolved_title: str = ""
+    pub resolved_subtitle: str = ""
+    pub resolved_accent_hex: str = "#FF3B5C"
+}
+
+pub fn viewmodel_field_type_name(ft: ViewModelFieldType) -> str {
+    match ft {
+        .Str => "str"
+        .Num => "num"
+        .Bool => "bool"
+        .HexColor => "hex_color"
+        .EnumChoice => "enum_choice"
+    }
+}
+
+pub fn parse_viewmodel_field_type(raw: str) -> Result<ViewModelFieldType, str> {
+    let key = hollyblood.core.ascii_lower_trim(raw)
+    match key {
+        "str" | "string" => .Ok(.Str)
+        "num" | "number" | "f64" => .Ok(.Num)
+        "bool" | "boolean" => .Ok(.Bool)
+        "hex_color" | "hexcolor" | "color" => .Ok(.HexColor)
+        "enum_choice" | "enumchoice" | "enum" => .Ok(.EnumChoice)
+        _ => .Err("unsupported ViewModelFieldType: ${raw}")
+    }
+}
+
+pub fn component_state_name(st: ComponentState) -> str {
+    match st {
+        .Idle => "idle"
+        .Enter => "enter"
+        .Highlight => "highlight"
+        .Exit => "exit"
+    }
+}
+
+pub fn parse_component_state(raw: str) -> Result<ComponentState, str> {
+    let key = hollyblood.core.ascii_lower_trim(raw)
+    match key {
+        "idle" => .Ok(.Idle)
+        "enter" => .Ok(.Enter)
+        "highlight" => .Ok(.Highlight)
+        "exit" => .Ok(.Exit)
+        _ => .Err("unsupported ComponentState: ${raw}")
+    }
+}
+
+priv fn validate_num_value(field: ViewModelField, val: str) -> Result<bool, str> {
+    let parsed = try {
+        std.num.parse_f64(val.trim())?
+    } catch {
+        std.Malformed { .. } => return .Err("field '${field.name}' expects numeric value, got '${val}'")
+    }
+    if !std.f64.is_finite(parsed) {
+        return .Err("field '${field.name}' numeric value must be finite")
+    }
+    let has_bounds = field.min_num != 0.0 || field.max_num != 0.0
+    if has_bounds && (parsed < field.min_num || parsed > field.max_num) {
+        return .Err("field '${field.name}' value ${parsed} out of bounds (${field.min_num}..=${field.max_num})")
+    }
+    .Ok(true)
+}
+
+priv fn validate_enum_value(field: ViewModelField, val: str) -> Result<bool, str> {
+    for choice in field.allowed_values {
+        if choice == val { return .Ok(true) }
+    }
+    .Err("field '${field.name}' value '${val}' is not in allowed_values")
+}
+
+priv fn validate_field_value(field: ViewModelField, ft: ViewModelFieldType, val: str) -> Result<bool, str> {
+    match ft {
+        .Str => {
+            if val.len() > MAX_SUBTITLE_BYTES || has_xml_ctrl_byte(val) {
+                return .Err("field '${field.name}' string exceeds bounds or contains illegal XML control bytes")
+            }
+            .Ok(true)
+        }
+        .Num => validate_num_value(field, val)
+        .Bool => {
+            let k = hollyblood.core.ascii_lower_trim(val)
+            if k != "true" && k != "false" {
+                return .Err("field '${field.name}' expects 'true' or 'false', got '${val}'")
+            }
+            .Ok(true)
+        }
+        .HexColor => {
+            if !bloodui.themes.is_safe_hex_color(val) {
+                return .Err("field '${field.name}' invalid hex color: '${val}'")
+            }
+            .Ok(true)
+        }
+        .EnumChoice => validate_enum_value(field, val)
+    }
+}
+
+priv fn validate_viewmodel_field(field: ViewModelField) -> Result<bool, str> {
+    let name = field.name.trim()
+    if name.is_empty() || name.len() > MAX_FIELD_NAME_BYTES || has_xml_ctrl_byte(name) {
+        return .Err("invalid ViewModelField name: '${field.name}'")
+    }
+    let ft = parse_viewmodel_field_type(field.field_type)?
+    if !std.f64.is_finite(field.min_num) || !std.f64.is_finite(field.max_num) || field.min_num > field.max_num {
+        return .Err("field '${name}' has invalid numeric bounds")
+    }
+    if ft is .EnumChoice {
+        if field.allowed_values.is_empty() || field.allowed_values.len() > MAX_ENUM_CHOICES {
+            return .Err("enum field '${name}' requires 1..=${MAX_ENUM_CHOICES} allowed_values")
+        }
+    }
+    if !field.default_value.is_empty() {
+        let _ = validate_field_value(field, ft, field.default_value)?
+    }
+    .Ok(true)
+}
+
+priv fn validate_state_preset(preset: ComponentStatePreset) -> Result<ComponentState, str> {
+    let st = parse_component_state(preset.state)?
+    if preset.duration_frames == 0u64 || preset.duration_frames > MAX_MOTION_TOTAL_FRAMES {
+        return .Err("state '${preset.state}' duration_frames out of range")
+    }
+    if !std.f64.is_finite(preset.scale) || preset.scale < 0.01 || preset.scale > 10.0 {
+        return .Err("state '${preset.state}' scale must be finite and in 0.01..=10.0")
+    }
+    if !std.f64.is_finite(preset.opacity) || preset.opacity < 0.0 || preset.opacity > 1.0 {
+        return .Err("state '${preset.state}' opacity must be finite and in 0.0..=1.0")
+    }
+    if !std.f64.is_finite(preset.offset_y_px) || preset.offset_y_px.abs() > 4096.0 {
+        return .Err("state '${preset.state}' offset_y_px must be finite and within -4096..=4096")
+    }
+    if !std.f64.is_finite(preset.spring_stiffness) || preset.spring_stiffness <= 0.0 || preset.spring_stiffness > 10000.0 {
+        return .Err("state '${preset.state}' spring_stiffness out of range")
+    }
+    if !std.f64.is_finite(preset.spring_damping) || preset.spring_damping < 0.0 || preset.spring_damping > 1000.0 {
+        return .Err("state '${preset.state}' spring_damping out of range")
+    }
+    .Ok(st)
+}
+
+priv fn is_valid_component_template(template: str) -> bool {
+    parse_sequence_layer_kind(template).is_ok() || parse_plate_template(template).is_ok()
+}
+
+priv fn validate_component_fields_unique(fields: [ViewModelField]) -> Result<bool, str> {
+    if fields.len > MAX_COMPONENT_FIELDS {
+        return .Err("component exceeds max fields (${MAX_COMPONENT_FIELDS})")
+    }
+    let i: u64 = 0u64
+    while i < fields.len {
+        let _ = validate_viewmodel_field(fields[i])?
+        let j: u64 = 0u64
+        while j < i {
+            if fields[j].name == fields[i].name {
+                return .Err("duplicate ViewModelField name: '${fields[i].name}'")
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    .Ok(true)
+}
+
+priv fn validate_component_states(states: [ComponentStatePreset], initial: ComponentState) -> Result<bool, str> {
+    if states.len == 0u64 || states.len > MAX_COMPONENT_STATES {
+        return .Err("component requires 1..=${MAX_COMPONENT_STATES} state presets")
+    }
+    let has_initial = false
+    let i: u64 = 0u64
+    while i < states.len {
+        let st_i = validate_state_preset(states[i])?
+        if st_i == initial { has_initial = true }
+        let j: u64 = 0u64
+        while j < i {
+            let st_j = parse_component_state(states[j].state)?
+            if st_j == st_i {
+                return .Err("duplicate ComponentStatePreset: '${component_state_name(st_i)}'")
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    if !has_initial {
+        return .Err("initial_state '${component_state_name(initial)}' not found in component states")
+    }
+    .Ok(true)
+}
+
+/// Validates a `MotionComponentSpec` including template, field schemas, and state presets.
+pub fn validate_motion_component(spec: MotionComponentSpec) -> Result<bool, str> {
+    if spec.id.trim().is_empty() || spec.id.len() > 128u64 || has_xml_ctrl_byte(spec.id) {
+        return .Err("component id must be non-empty, <= 128 bytes, and contain no XML control bytes")
+    }
+    if !is_valid_component_template(spec.template) {
+        return .Err("unsupported component template: '${spec.template}'")
+    }
+    let init_st = parse_component_state(spec.initial_state)?
+    let _ = validate_component_fields_unique(spec.fields.view_of())?
+    let _ = validate_component_states(spec.states.view_of(), init_st)?
+    .Ok(true)
+}
+
+priv fn find_binding_value(bindings: [ComponentBinding], name: str) -> Option<str> {
+    for b in bindings {
+        if b.name == name { return .Some(b.value.clone()) }
+    }
+    .None
+}
+
+priv fn field_exists(fields: [ViewModelField], name: str) -> bool {
+    for f in fields {
+        if f.name == name { return true }
+    }
+    false
+}
+
+priv fn verify_bindings_known_and_unique(fields: [ViewModelField], bindings: [ComponentBinding]) -> Result<bool, str> {
+    let i: u64 = 0u64
+    while i < bindings.len {
+        if !field_exists(fields, bindings[i].name) {
+            return .Err("unknown ViewModel binding field: '${bindings[i].name}'")
+        }
+        let j: u64 = 0u64
+        while j < i {
+            if bindings[j].name == bindings[i].name {
+                return .Err("duplicate ViewModel binding field: '${bindings[i].name}'")
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    .Ok(true)
+}
+
+/// Strictly validates and resolves `bindings` against `spec.fields`, applying defaults and
+/// rejecting type mismatches, out-of-range numbers, bad hex colors, invalid enums, or missing required fields.
+pub fn bind_component_viewmodel(
+    spec: MotionComponentSpec,
+    bindings: [ComponentBinding],
+) -> Result<Vec<ComponentBinding>, str> {
+    let _ = validate_motion_component(spec)?
+    let _ = verify_bindings_known_and_unique(spec.fields.view_of(), bindings)?
+    let resolved = Vec.with_capacity<ComponentBinding>(spec.fields.len())
+    for field in spec.fields {
+        let ft = parse_viewmodel_field_type(field.field_type)?
+        let val = match find_binding_value(bindings, field.name) {
+            .Some(v) => v
+            .None => field.default_value.clone()
+        }
+        if val.is_empty() {
+            if field.required {
+                return .Err("missing required ViewModel field: '${field.name}'")
+            }
+            resolved.push(ComponentBinding { name: field.name.clone(), value: "" })
+        } else {
+            let _ = validate_field_value(field, ft, val)?
+            resolved.push(ComponentBinding { name: field.name.clone(), value: val })
+        }
+    }
+    .Ok(move resolved)
+}
+
+priv fn find_state_preset(states: [ComponentStatePreset], target: ComponentState) -> Option<ComponentStatePreset> {
+    for p in states {
+        if parse_component_state(p.state) == .Ok(target) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn binding_or_default(bindings: [ComponentBinding], key: str, fallback: str) -> str {
+    match find_binding_value(bindings, key) {
+        .Some(v) => if v.is_empty() { fallback } else { v }
+        .None => fallback
+    }
+}
+
+priv fn binding_f64_or_default(bindings: [ComponentBinding], key: str, fallback: f64) -> f64 {
+    let .Some(raw) = find_binding_value(bindings, key) else { return fallback }
+    if raw.is_empty() { return fallback }
+    try { std.num.parse_f64(raw.trim())? } catch { std.Malformed { .. } => fallback }
+}
+
+/// Evaluates a typed data-bound component at `(state_raw, local_frame, fps)` using analytical `spring_value`.
+pub fn evaluate_component_state(
+    spec: MotionComponentSpec,
+    bindings: [ComponentBinding],
+    state_raw: str,
+    local_frame: u64,
+    fps: u32,
+) -> Result<EvaluatedComponentFrame, str> {
+    if fps < MIN_MOTION_FPS || fps > MAX_MOTION_FPS {
+        return .Err("component evaluation fps out of range (${MIN_MOTION_FPS}..=${MAX_MOTION_FPS})")
+    }
+    let resolved = bind_component_viewmodel(spec, bindings)?
+    let st = parse_component_state(state_raw)?
+    let .Some(preset) = find_state_preset(spec.states.view_of(), st) else {
+        return .Err("state preset '${state_raw}' not defined on component '${spec.id}'")
+    }
+    let cfg = SpringConfig {
+        mass: 1.0,
+        stiffness: preset.spring_stiffness,
+        damping: preset.spring_damping,
+        overshoot_clamping: false,
+    }
+    let raw_p = if local_frame == 0u64 {
+        0.0
+    } else {
+        spring_value(local_frame.to_f64(), fps.to_f64(), cfg)
+    }
+    let p01 = std.num.clamp<f64>(raw_p, 0.0, 1.0)
+    let (progress, scale, opacity, offset_y): (f64, f64, f64, f64) = match st {
+        .Idle => (1.0f64, preset.scale, preset.opacity, preset.offset_y_px)
+        .Enter => (
+            raw_p,
+            0.85 + (preset.scale - 0.85) * raw_p,
+            preset.opacity * p01,
+            (1.0 - raw_p) * 32.0 + preset.offset_y_px * p01,
+        )
+        .Highlight => (
+            raw_p,
+            1.0 + (preset.scale - 1.0) * raw_p,
+            preset.opacity,
+            preset.offset_y_px * raw_p,
+        )
+        .Exit => (
+            raw_p,
+            preset.scale - p01 * 0.08,
+            preset.opacity * (1.0 - p01),
+            preset.offset_y_px + p01 * 24.0,
+        )
+    }
+    let rv = resolved.view_of()
+    let title = binding_or_default(rv, "title", "")
+    let subtitle = binding_or_default(rv, "subtitle", "")
+    let accent = binding_or_default(rv, "accent_hex", binding_or_default(rv, "accent", "#FF3B5C"))
+    .Ok(EvaluatedComponentFrame {
+        state: component_state_name(st),
+        progress: progress,
+        scale: scale,
+        opacity: opacity,
+        offset_y_px: offset_y,
+        resolved_title: title,
+        resolved_subtitle: subtitle,
+        resolved_accent_hex: accent,
+    })
+}
+
+/// Converts a typed data-bound `MotionComponentSpec` into a validated `CompositionSpec` `SequenceSpec`.
+pub fn component_to_sequence_spec(
+    spec: MotionComponentSpec,
+    bindings: [ComponentBinding],
+    from_frame: u64,
+    duration_frames: u64,
+) -> Result<SequenceSpec, str> {
+    if duration_frames == 0u64 || duration_frames > MAX_MOTION_TOTAL_FRAMES || from_frame > MAX_MOTION_TOTAL_FRAMES {
+        return .Err("component sequence timing out of range")
+    }
+    let resolved = bind_component_viewmodel(spec, bindings)?
+    let rv = resolved.view_of()
+    let (kind_str, plate_tmpl) = match parse_sequence_layer_kind(spec.template) {
+        .Ok(k) => (sequence_layer_kind_name(k), "title_card")
+        .Err(_) => match parse_plate_template(spec.template) {
+            .Ok(pt) => ("plate_svg", plate_template_name(pt))
+            .Err(e) => return .Err(e)
+        }
+    }
+    let enter_f = match find_state_preset(spec.states.view_of(), .Enter) {
+        .Some(p) => p.duration_frames
+        .None => 18u64
+    }
+    let exit_f = match find_state_preset(spec.states.view_of(), .Exit) {
+        .Some(p) => p.duration_frames
+        .None => 10u64
+    }
+    let seq = SequenceSpec {
+        id: spec.id.clone(),
+        from_frame: from_frame,
+        duration_in_frames: duration_frames,
+        kind: kind_str,
+        title: binding_or_default(rv, "title", ""),
+        subtitle: binding_or_default(rv, "subtitle", ""),
+        badge: binding_or_default(rv, "badge", ""),
+        font_role: binding_or_default(rv, "font_role", "condensed_display"),
+        x_pct: binding_f64_or_default(rv, "x_pct", 0.08),
+        y_pct: binding_f64_or_default(rv, "y_pct", 0.42),
+        font_size_px: binding_f64_or_default(rv, "font_size_px", 64.0),
+        accent_hex: binding_or_default(rv, "accent_hex", binding_or_default(rv, "accent", "#FF3B5C")),
+        fg_hex: binding_or_default(rv, "fg_hex", "#F5F7FF"),
+        spring_enter: binding_or_default(rv, "spring_enter", "true") == "true",
+        enter_frames: enter_f,
+        exit_frames: exit_f,
+        theme_preset: binding_or_default(rv, "theme_preset", "obsidian"),
+        theme_mode: binding_or_default(rv, "theme_mode", "dark"),
+        plate_template: plate_tmpl,
+    }
+    let _ = validate_sequence_spec(seq)?
+    .Ok(seq)
+}

@@ -1,0 +1,622 @@
+/// Deterministic RGBA8 CPU framebuffer with alpha blending, gradients, and anti-aliased primitives.
+namespace hollyblood.motion
+
+@derive(Copy, Eq, Show)
+pub struct Rgba8 {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+pub struct FrameBuffer {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+@inline
+pub fn Rgba8.new(r: u8, g: u8, b: u8, a: u8) -> Rgba8 {
+    Rgba8 { r, g, b, a }
+}
+
+@inline
+pub fn rgba_from_linear(c: Rgb, alpha01: f32) -> Rgba8 {
+    Rgba8 {
+        r: linear_to_srgb_u8(c.r),
+        g: linear_to_srgb_u8(c.g),
+        b: linear_to_srgb_u8(c.b),
+        a: (clamp01(alpha01) * 255.0 + 0.5).to_u8(),
+    }
+}
+
+priv fn fill_row_rgba_exact(mut row: Vec<u8>, c: Rgba8) {
+    let i: u64 = 0u64
+    let n = row.len()
+    while i < n {
+        row[i] = c.r
+        row[i + 1u64] = c.g
+        row[i + 2u64] = c.b
+        row[i + 3u64] = c.a
+        i += 4u64
+    }
+}
+
+pub fn FrameBuffer.new(width: u32, height: u32, fill: Rgba8) -> FrameBuffer {
+    let row_bytes = width.to_u64() * 4u64
+    let h = height.to_u64()
+    let rgba = Vec.zeroed_u8(row_bytes * h)
+    if row_bytes == 0u64 || h == 0u64 {
+        return FrameBuffer { width, height, rgba: move rgba }
+    }
+    if fill.r == 0u8 && fill.g == 0u8 && fill.b == 0u8 && fill.a == 0u8 {
+        return FrameBuffer { width, height, rgba: move rgba }
+    }
+    if h == 1u64 {
+        fill_row_rgba_exact(mut rgba, fill)
+        return FrameBuffer { width, height, rgba: move rgba }
+    }
+    let row = Vec.zeroed_u8(row_bytes)
+    fill_row_rgba_exact(mut row, fill)
+    let y: u64 = 0u64
+    while y < h {
+        Vec.copy_from_slice(mut rgba, y * row_bytes, row.view_of(), 0u64, row_bytes)
+        y += 1u64
+    }
+    FrameBuffer { width, height, rgba: move rgba }
+}
+
+/// Vertical gradient: each row is one opaque colour, so it is built once per distinct colour and
+/// block-copied into the frame instead of pushed byte by byte.
+pub fn FrameBuffer.new_gradient_v(width: u32, height: u32, top_lin: Rgb, bot_lin: Rgb) -> FrameBuffer {
+    let row_bytes = width.to_u64() * 4u64
+    let h = height.to_u64()
+    let rgba = Vec.zeroed_u8(row_bytes * h)
+    let row = Vec.zeroed_u8(row_bytes)
+    let denom = if height <= 1u32 { 1.0f32 } else { (height - 1u32).to_f32() }
+    let prev = Rgba8.new(0u8, 0u8, 0u8, 0u8)
+    let y: u64 = 0u64
+    while y < h {
+        let col = rgba_from_linear(lerp_linear_rgb(top_lin, bot_lin, y.to_f32() / denom), 1.0f32)
+        if y == 0u64 || col != prev {
+            fill_row_rgba_exact(mut row, Rgba8.new(col.r, col.g, col.b, 255u8))
+            prev = col
+        }
+        Vec.copy_from_slice(mut rgba, y * row_bytes, row.view_of(), 0u64, row_bytes)
+        y += 1u64
+    }
+    FrameBuffer { width, height, rgba: move rgba }
+}
+
+@inline
+priv fn blend_chan(dst: u8, src: u8, alpha: u32) -> u8 {
+    let inv = 255u32 - alpha
+    let v = src.to_u32() * alpha + dst.to_u32() * inv + 128u32
+    ((v + (v >> 8u32)) >> 8u32).to_u8()
+}
+
+@inline
+priv fn write_pixel_unchecked(mut fb: FrameBuffer, idx: u64, c: Rgba8) {
+    if c.a == 255u8 {
+        fb.rgba[idx] = c.r
+        fb.rgba[idx + 1u64] = c.g
+        fb.rgba[idx + 2u64] = c.b
+        fb.rgba[idx + 3u64] = 255u8
+        return
+    }
+    let a = c.a.to_u32()
+    fb.rgba[idx] = blend_chan(fb.rgba[idx], c.r, a)
+    fb.rgba[idx + 1u64] = blend_chan(fb.rgba[idx + 1u64], c.g, a)
+    fb.rgba[idx + 2u64] = blend_chan(fb.rgba[idx + 2u64], c.b, a)
+    fb.rgba[idx + 3u64] = 255u8
+}
+
+/// Alpha-blends a pixel at `(x, y)` in bounds; silently clips outside the framebuffer.
+@inline
+pub fn blend_pixel(mut fb: FrameBuffer, x: i32, y: i32, c: Rgba8) {
+    if c.a == 0u8 || x < 0i32 || y < 0i32 { return }
+    let ux = x.to_u32()
+    let uy = y.to_u32()
+    if ux >= fb.width || uy >= fb.height { return }
+    let idx = (uy.to_u64() * fb.width.to_u64() + ux.to_u64()) * 4u64
+    write_pixel_unchecked(mut fb, idx, c)
+}
+
+priv fn clamp_rect_bounds(fb_w: u32, fb_h: u32, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    let x0 = if x < 0i32 { 0i32 } else { x }
+    let y0 = if y < 0i32 { 0i32 } else { y }
+    let x1 = if x + w > fb_w.to_i32() { fb_w.to_i32() } else { x + w }
+    let y1 = if y + h > fb_h.to_i32() { fb_h.to_i32() } else { y + h }
+    (x0, y0, x1, y1)
+}
+
+@inline
+priv fn write_span_opaque(mut fb: FrameBuffer, start_idx: u64, count: u64, c: Rgba8) {
+    let idx = start_idx
+    let end = start_idx + count * 4u64
+    while idx < end {
+        fb.rgba[idx] = c.r
+        fb.rgba[idx + 1u64] = c.g
+        fb.rgba[idx + 2u64] = c.b
+        fb.rgba[idx + 3u64] = 255u8
+        idx += 4u64
+    }
+}
+
+@inline
+priv fn blend_span_translucent(mut fb: FrameBuffer, start_idx: u64, count: u64, c: Rgba8) {
+    let a = c.a.to_u32()
+    let inv = 255u32 - a
+    let sr = c.r.to_u32() * a + 128u32
+    let sg = c.g.to_u32() * a + 128u32
+    let sb = c.b.to_u32() * a + 128u32
+    let idx = start_idx
+    let end = start_idx + count * 4u64
+    if end > fb.rgba.len() { return }
+    while idx + 3u64 < end {
+        let vr = sr + fb.rgba[idx].to_u32() * inv
+        fb.rgba[idx] = ((vr + (vr >> 8u32)) >> 8u32).to_u8()
+        let vg = sg + fb.rgba[idx + 1u64].to_u32() * inv
+        fb.rgba[idx + 1u64] = ((vg + (vg >> 8u32)) >> 8u32).to_u8()
+        let vb = sb + fb.rgba[idx + 2u64].to_u32() * inv
+        fb.rgba[idx + 2u64] = ((vb + (vb >> 8u32)) >> 8u32).to_u8()
+        fb.rgba[idx + 3u64] = 255u8
+        idx += 4u64
+    }
+}
+
+pub fn fill_rect(mut fb: FrameBuffer, x: i32, y: i32, w: i32, h: i32, c: Rgba8) {
+    if w <= 0i32 || h <= 0i32 || c.a == 0u8 { return }
+    let (x0, y0, x1, y1) = clamp_rect_bounds(fb.width, fb.height, x, y, w, h)
+    if x0 >= x1 || y0 >= y1 { return }
+    let span_w = (x1 - x0).to_u64()
+    let stride = fb.width.to_u64() * 4u64
+    let x0_bytes = x0.to_u64() * 4u64
+    if c.a == 255u8 {
+        if y1 - y0 == 1i32 || span_w < 16u64 {
+            let py = y0
+            while py < y1 {
+                write_span_opaque(mut fb, py.to_u64() * stride + x0_bytes, span_w, c)
+                py += 1i32
+            }
+            return
+        }
+        let span_bytes = span_w * 4u64
+        let row = Vec.zeroed_u8(span_bytes)
+        fill_row_rgba_exact(mut row, c)
+        let py = y0
+        while py < y1 {
+            Vec.copy_from_slice(mut fb.rgba, py.to_u64() * stride + x0_bytes, row.view_of(), 0u64, span_bytes)
+            py += 1i32
+        }
+        return
+    }
+    let py = y0
+    while py < y1 {
+        blend_span_translucent(mut fb, py.to_u64() * stride + x0_bytes, span_w, c)
+        py += 1i32
+    }
+}
+
+@inline
+priv fn rounded_rect_inset(ly: i32, h: i32, r: i32, r2: i32) -> i32 {
+    if ly >= r && ly < h - r { return 0i32 }
+    let dy = if ly < r { r - ly } else { ly - (h - r - 1i32) }
+    let rem = r2 - dy * dy
+    if rem <= 0i32 { return r }
+    let s = std.f64.sqrt(rem.to_f64()).to_i32()
+    while (s + 1i32) * (s + 1i32) <= rem { s += 1i32 }
+    while s * s > rem { s -= 1i32 }
+    r - s
+}
+
+@inline
+priv fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+@inline
+priv fn max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+@inline
+priv fn copy_row_span(mut fb: FrameBuffer, py: u64, stride: u64, sx0: i32, sx1: i32, row: [u8]) {
+    let span_bytes = (sx1 - sx0).to_u64() * 4u64
+    Vec.copy_from_slice(mut fb.rgba, py * stride + sx0.to_u64() * 4u64, row, 0u64, span_bytes)
+}
+
+priv fn fill_rounded_rect_opaque(
+    mut fb: FrameBuffer,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    c: Rgba8,
+) {
+    let r2 = r * r
+    let stride = fb.width.to_u64() * 4u64
+    let max_bytes = (x1 - x0).to_u64() * 4u64
+    let row = Vec.zeroed_u8(max_bytes)
+    fill_row_rgba_exact(mut row, c)
+    let py = y0
+    while py < y1 {
+        let inset = rounded_rect_inset(py - y, h, r, r2)
+        let sx0 = max_i32(x + inset, x0)
+        let sx1 = min_i32(x + w - inset, x1)
+        if sx0 < sx1 {
+            copy_row_span(mut fb, py.to_u64(), stride, sx0, sx1, row.view_of())
+        }
+        py += 1i32
+    }
+}
+
+priv fn fill_rounded_rect_translucent(
+    mut fb: FrameBuffer,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    c: Rgba8,
+) {
+    let r2 = r * r
+    let stride = fb.width.to_u64() * 4u64
+    let py = y0
+    while py < y1 {
+        let inset = rounded_rect_inset(py - y, h, r, r2)
+        let sx0 = if x + inset > x0 { x + inset } else { x0 }
+        let sx1 = if x + w - inset < x1 { x + w - inset } else { x1 }
+        if sx0 < sx1 {
+            blend_span_translucent(mut fb, py.to_u64() * stride + sx0.to_u64() * 4u64, (sx1 - sx0).to_u64(), c)
+        }
+        py += 1i32
+    }
+}
+
+pub fn fill_rounded_rect(mut fb: FrameBuffer, x: i32, y: i32, w: i32, h: i32, radius: i32, c: Rgba8) {
+    if w <= 0i32 || h <= 0i32 || c.a == 0u8 { return }
+    let max_r = if w < h { w / 2i32 } else { h / 2i32 }
+    let r = if radius < 0i32 { 0i32 } else if radius > max_r { max_r } else { radius }
+    if r == 0i32 { fill_rect(mut fb, x, y, w, h, c); return }
+    let (x0, y0, x1, y1) = clamp_rect_bounds(fb.width, fb.height, x, y, w, h)
+    if x0 >= x1 || y0 >= y1 { return }
+    if c.a == 255u8 {
+        fill_rounded_rect_opaque(mut fb, x, y, w, h, r, x0, y0, x1, y1, c)
+    } else {
+        fill_rounded_rect_translucent(mut fb, x, y, w, h, r, x0, y0, x1, y1, c)
+    }
+}
+
+/// Fills a vertical gradient interpolating in linear light via vendored `Transfer.Srgb`.
+pub fn fill_gradient_v(mut fb: FrameBuffer, x: i32, y: i32, w: i32, h: i32, top_lin: Rgb, bot_lin: Rgb) {
+    if w <= 0i32 || h <= 0i32 { return }
+    let (x0, y0, x1, y1) = clamp_rect_bounds(fb.width, fb.height, x, y, w, h)
+    let denom = if h <= 1i32 { 1.0f32 } else { (h - 1i32).to_f32() }
+    let stride = fb.width.to_u64() * 4u64
+    let py = y0
+    while py < y1 {
+        let t = (py - y).to_f32() / denom
+        let col = rgba_from_linear(lerp_linear_rgb(top_lin, bot_lin, t), 1.0f32)
+        let idx = py.to_u64() * stride + x0.to_u64() * 4u64
+        let px = x0
+        while px < x1 {
+            fb.rgba[idx] = col.r
+            fb.rgba[idx + 1u64] = col.g
+            fb.rgba[idx + 2u64] = col.b
+            fb.rgba[idx + 3u64] = 255u8
+            idx += 4u64
+            px += 1i32
+        }
+        py += 1i32
+    }
+}
+
+priv fn write_gradient_h_row(
+    mut dst: Vec<u8>,
+    start_idx: u64,
+    x: i32,
+    x0: i32,
+    x1: i32,
+    denom: f32,
+    left_lin: Rgb,
+    right_lin: Rgb,
+) {
+    let idx = start_idx
+    let px = x0
+    while px < x1 {
+        let t = (px - x).to_f32() / denom
+        let col = rgba_from_linear(lerp_linear_rgb(left_lin, right_lin, t), 1.0f32)
+        dst[idx] = col.r
+        dst[idx + 1u64] = col.g
+        dst[idx + 2u64] = col.b
+        dst[idx + 3u64] = 255u8
+        idx += 4u64
+        px += 1i32
+    }
+}
+
+/// Fills a horizontal gradient interpolating in linear light via vendored `Transfer.Srgb`.
+pub fn fill_gradient_h(mut fb: FrameBuffer, x: i32, y: i32, w: i32, h: i32, left_lin: Rgb, right_lin: Rgb) {
+    if w <= 0i32 || h <= 0i32 { return }
+    let (x0, y0, x1, y1) = clamp_rect_bounds(fb.width, fb.height, x, y, w, h)
+    if x0 >= x1 || y0 >= y1 { return }
+    let denom = if w <= 1i32 { 1.0f32 } else { (w - 1i32).to_f32() }
+    let stride = fb.width.to_u64() * 4u64
+    let x0_bytes = x0.to_u64() * 4u64
+    if y1 - y0 == 1i32 {
+        write_gradient_h_row(mut fb.rgba, y0.to_u64() * stride + x0_bytes, x, x0, x1, denom, left_lin, right_lin)
+        return
+    }
+    let span_bytes = (x1 - x0).to_u64() * 4u64
+    let row = Vec.zeroed_u8(span_bytes)
+    write_gradient_h_row(mut row, 0u64, x, x0, x1, denom, left_lin, right_lin)
+    let py = y0
+    while py < y1 {
+        Vec.copy_from_slice(mut fb.rgba, py.to_u64() * stride + x0_bytes, row.view_of(), 0u64, span_bytes)
+        py += 1i32
+    }
+}
+
+@inline
+priv fn circle_row_span(cx: i32, cy: i32, py: i32, r2: i32, x0: i32, x1: i32) -> (i32, i32) {
+    let dy = py - cy
+    let rem = r2 - dy * dy
+    if rem < 0i32 { return (0i32, 0i32) }
+    let span = std.f64.sqrt(rem.to_f64()).to_i32()
+    (max_i32(cx - span, x0), min_i32(cx + span + 1i32, x1))
+}
+
+priv fn fill_circle_opaque_copy(
+    mut fb: FrameBuffer,
+    cx: i32,
+    cy: i32,
+    r2: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    c: Rgba8,
+) {
+    let stride = fb.width.to_u64() * 4u64
+    let row = Vec.zeroed_u8((x1 - x0).to_u64() * 4u64)
+    fill_row_rgba_exact(mut row, c)
+    let py = y0
+    while py < y1 {
+        let (sx0, sx1) = circle_row_span(cx, cy, py, r2, x0, x1)
+        if sx0 < sx1 {
+            copy_row_span(mut fb, py.to_u64(), stride, sx0, sx1, row.view_of())
+        }
+        py += 1i32
+    }
+}
+
+priv fn fill_circle_opaque_direct(
+    mut fb: FrameBuffer,
+    cx: i32,
+    cy: i32,
+    r2: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    c: Rgba8,
+) {
+    let stride = fb.width.to_u64() * 4u64
+    let py = y0
+    while py < y1 {
+        let (sx0, sx1) = circle_row_span(cx, cy, py, r2, x0, x1)
+        if sx0 < sx1 {
+            write_span_opaque(mut fb, py.to_u64() * stride + sx0.to_u64() * 4u64, (sx1 - sx0).to_u64(), c)
+        }
+        py += 1i32
+    }
+}
+
+priv fn fill_circle_translucent(
+    mut fb: FrameBuffer,
+    cx: i32,
+    cy: i32,
+    r2: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    c: Rgba8,
+) {
+    let stride = fb.width.to_u64() * 4u64
+    let py = y0
+    while py < y1 {
+        let (sx0, sx1) = circle_row_span(cx, cy, py, r2, x0, x1)
+        if sx0 < sx1 {
+            blend_span_translucent(mut fb, py.to_u64() * stride + sx0.to_u64() * 4u64, (sx1 - sx0).to_u64(), c)
+        }
+        py += 1i32
+    }
+}
+
+pub fn fill_circle(mut fb: FrameBuffer, cx: i32, cy: i32, r: i32, c: Rgba8) {
+    if r <= 0i32 || c.a == 0u8 { return }
+    let (x0, y0, x1, y1) = clamp_rect_bounds(fb.width, fb.height, cx - r, cy - r, r * 2i32 + 1i32, r * 2i32 + 1i32)
+    if x0 >= x1 || y0 >= y1 { return }
+    let r2 = r * r
+    if c.a == 255u8 {
+        if y1 - y0 > 1i32 && r >= 8i32 {
+            fill_circle_opaque_copy(mut fb, cx, cy, r2, x0, y0, x1, y1, c)
+        } else {
+            fill_circle_opaque_direct(mut fb, cx, cy, r2, x0, y0, x1, y1, c)
+        }
+    } else {
+        fill_circle_translucent(mut fb, cx, cy, r2, x0, y0, x1, y1, c)
+    }
+}
+
+priv fn build_circle_half_spans(rad: i32) -> Vec<i32> {
+    let r2 = rad * rad
+    let spans = Vec.with_capacity<i32>((rad + 1i32).to_u64())
+    let d: i32 = 0i32
+    while d <= rad {
+        spans.push(std.f64.sqrt((r2 - d * d).to_f64()).to_i32())
+        d += 1i32
+    }
+    spans
+}
+
+priv fn stamp_line_step_bounds(
+    mut bounds: Vec<i32>,
+    spans: [i32],
+    px: i32,
+    py: i32,
+    rad: i32,
+    ry0: i32,
+    ry1: i32,
+) {
+    let cy0 = max_i32(py - rad, ry0)
+    let cy1 = min_i32(py + rad + 1i32, ry1)
+    let b_idx = (cy0 - ry0).to_u64() * 2u64
+    let r_y = cy0
+    while r_y < cy1 {
+        let d = if r_y >= py { r_y - py } else { py - r_y }
+        let sp = spans[d.to_u64()]
+        let sx0 = px - sp
+        let sx1 = px + sp + 1i32
+        if sx0 < bounds[b_idx] { bounds[b_idx] = sx0 }
+        if sx1 > bounds[b_idx + 1u64] { bounds[b_idx + 1u64] = sx1 }
+        b_idx += 2u64
+        r_y += 1i32
+    }
+}
+
+priv fn paint_line_spans_opaque(
+    mut fb: FrameBuffer,
+    ry0: i32,
+    h_rows: u64,
+    bounds: [i32],
+    c: Rgba8,
+) {
+    let fb_w = fb.width.to_i32()
+    let max_w: i32 = 0i32
+    let idx: u64 = 0u64
+    while idx < h_rows {
+        let sx0 = max_i32(bounds[idx * 2u64], 0i32)
+        let sx1 = min_i32(bounds[idx * 2u64 + 1u64], fb_w)
+        if sx1 - sx0 > max_w { max_w = sx1 - sx0 }
+        idx += 1u64
+    }
+    if max_w <= 0i32 { return }
+    let stride = fb.width.to_u64() * 4u64
+    if max_w < 16i32 {
+        idx = 0u64
+        while idx < h_rows {
+            let sx0 = max_i32(bounds[idx * 2u64], 0i32)
+            let sx1 = min_i32(bounds[idx * 2u64 + 1u64], fb_w)
+            if sx0 < sx1 {
+                write_span_opaque(mut fb, (ry0.to_u64() + idx) * stride + sx0.to_u64() * 4u64, (sx1 - sx0).to_u64(), c)
+            }
+            idx += 1u64
+        }
+        return
+    }
+    let row = Vec.zeroed_u8(max_w.to_u64() * 4u64)
+    fill_row_rgba_exact(mut row, c)
+    idx = 0u64
+    while idx < h_rows {
+        let sx0 = max_i32(bounds[idx * 2u64], 0i32)
+        let sx1 = min_i32(bounds[idx * 2u64 + 1u64], fb_w)
+        if sx0 < sx1 {
+            copy_row_span(mut fb, ry0.to_u64() + idx, stride, sx0, sx1, row.view_of())
+        }
+        idx += 1u64
+    }
+}
+
+priv fn draw_line_opaque_thick(
+    mut fb: FrameBuffer,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    steps: i32,
+    rad: i32,
+    c: Rgba8,
+) {
+    let fb_w = fb.width.to_i32()
+    let fb_h = fb.height.to_i32()
+    if fb_w <= 0i32 || fb_h <= 0i32 { return }
+    if max_i32(x0, x1) + rad < 0i32 || min_i32(x0, x1) - rad >= fb_w { return }
+    let ry0 = max_i32(min_i32(y0, y1) - rad, 0i32)
+    let ry1 = min_i32(max_i32(y0, y1) + rad + 1i32, fb_h)
+    if ry0 >= ry1 { return }
+
+    let spans = build_circle_half_spans(rad)
+    let h_rows = (ry1 - ry0).to_u64()
+    let bounds = Vec.with_capacity<i32>(h_rows * 2u64)
+    let k: u64 = 0u64
+    while k < h_rows {
+        bounds.push(fb_w)
+        bounds.push(0i32)
+        k += 1u64
+    }
+
+    let ddx = x1 - x0
+    let ddy = y1 - y0
+    let i: i32 = 0i32
+    while i <= steps {
+        let px = x0 + (ddx * i) / steps
+        if px + rad >= 0i32 && px - rad < fb_w {
+            let py = y0 + (ddy * i) / steps
+            stamp_line_step_bounds(mut bounds, spans.view_of(), px, py, rad, ry0, ry1)
+        }
+        i += 1i32
+    }
+
+    paint_line_spans_opaque(mut fb, ry0, h_rows, bounds.view_of(), c)
+}
+
+pub fn draw_line(mut fb: FrameBuffer, x0: i32, y0: i32, x1: i32, y1: i32, thickness: i32, c: Rgba8) {
+    if c.a == 0u8 { return }
+    let rad = if thickness <= 1i32 { 0i32 } else { thickness / 2i32 }
+    let dx = (x1 - x0).abs()
+    let dy = (y1 - y0).abs()
+    let steps = if dx >= dy { dx } else { dy }
+    if steps == 0i32 {
+        if rad == 0i32 { blend_pixel(mut fb, x0, y0, c) } else { fill_circle(mut fb, x0, y0, rad, c) }
+        return
+    }
+    if c.a == 255u8 && rad > 0i32 {
+        draw_line_opaque_thick(mut fb, x0, y0, x1, y1, steps, rad, c)
+        return
+    }
+    let i: i32 = 0i32
+    while i <= steps {
+        let px = x0 + ((x1 - x0) * i) / steps
+        let py = y0 + ((y1 - y0) * i) / steps
+        if rad == 0i32 { blend_pixel(mut fb, px, py, c) } else { fill_circle(mut fb, px, py, rad, c) }
+        i += 1i32
+    }
+}
+
+/// Linearly crossfades two same-sized framebuffers in-place into a new `FrameBuffer`.
+pub fn crossfade_buffers(a: FrameBuffer, b: FrameBuffer, t01: f32) -> FrameBuffer {
+    let u = clamp01(t01)
+    let w_b = (u * 255.0 + 0.5).to_u32()
+    let w_a = 255u32 - w_b
+    let n = a.rgba.len()
+    let out = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let v = (a.rgba[i].to_u32() * w_a + b.rgba[i].to_u32() * w_b + 127u32) / 255u32
+        out.push(v.to_u8())
+        i += 1u64
+    }
+    FrameBuffer { width: a.width, height: a.height, rgba: move out }
+}

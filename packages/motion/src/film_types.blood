@@ -1,0 +1,483 @@
+/// Film specification types, `--set` `FilmParams` strict allowlist/bounds validation,
+/// and result envelopes for `hollyblood.motion` Cinema 3D & Bloodshot 0.1.1 pipelines.
+namespace hollyblood.motion
+
+pub const FILM_MAX_PARAMS: u64 = 64u64
+priv const FILM_MAX_KEY_BYTES: u64 = 48u64
+priv const FILM_MAX_VAL_BYTES: u64 = 64u64
+
+/// Backend selection policy for `hollyblood film`.
+@derive(Copy, Eq, Show)
+pub enum FilmBackend {
+    Auto
+    Bloodshot
+    BloodserverMetal
+    CpuFallback
+}
+
+/// Key-value override parsed from `--set key=value` without recompilation.
+@derive(std.Json, Eq, Show)
+pub struct FilmParam {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+/// Validated typed parameter set resolved from template defaults + `--set` overrides.
+@derive(Eq, Show)
+pub struct ResolvedFilmParams {
+    pub splash_height: f64 = 1.0
+    pub droplet_count: u32 = 18u32
+    pub viscosity: f64 = 0.35
+    pub glaze: f64 = 0.72
+    pub metallic: f64 = 0.15
+    pub roughness: f64 = 0.14
+    pub exposure: f32 = 0.15f32
+    pub camera_orbit_deg: f64 = 42.0
+    pub accent_hex: str = "#38BDF8"
+    pub bg_hex: str = "#070A12"
+    pub base_hex: str = "#D6E6F5"
+    pub grade_name: str = "agx"
+    pub grade: CinemaGrade = CinemaGrade.AgX
+}
+
+/// Top-level Cinema 3D film specification.
+@derive(std.Json, Eq, Show)
+pub struct FilmSpec {
+    pub template: str = "liquid_splash"
+    pub width: u32 = 1280u32
+    pub height: u32 = 720u32
+    pub fps: u32 = 30u32
+    pub duration_ms: u64 = 2000u64
+    pub bpm: f64 = 120.0
+    pub beats_per_bar: u32 = 4u32
+    pub seed: u64 = 42u64
+    pub grade: str = "agx"
+    pub backend: str = "auto"
+    pub params: Vec<FilmParam> = []
+}
+
+/// Result of probing local `bloodshot` 0.1.1 and `bloodserver` Metal offload availability.
+@derive(std.Json, Eq, Show)
+pub struct BloodshotProbeResult {
+    pub bloodshot_found: bool = false
+    pub bloodshot_path: str = ""
+    pub bloodshot_version: str = ""
+    pub bloodshot_runnable: bool = false
+    pub bloodserver_available: bool = false
+    pub bloodserver_path: str = ""
+    pub selected_backend: str = "cpu_fallback"
+    pub diagnostic: str = ""
+}
+
+/// Bloodshot-compatible JSON film project manifest.
+@derive(std.Json, Eq, Show)
+pub struct FilmProjectManifest {
+    pub schema_version: str = "bloodshot.project/v1"
+    pub engine: str = "hollyblood.motion"
+    pub bloodshot_compat: str = "0.1.1"
+    pub spec: FilmSpec = FilmSpec {}
+    pub total_frames: u64 = 60u64
+    pub beat_count: u64 = 4u64
+    pub selected_backend: str = "cpu_fallback"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FilmBuildResult {
+    pub ok: bool = true
+    pub template: str = ""
+    pub manifest_path: str = ""
+    pub total_frames: u64 = 0u64
+    pub params_applied: u64 = 0u64
+    pub grade: str = "agx"
+    pub selected_backend: str = "cpu_fallback"
+    pub bloodshot_runnable: bool = false
+    pub bloodserver_available: bool = false
+    pub diagnostic: str = ""
+    pub elapsed_ms: u64 = 0u64
+    pub manifest: FilmProjectManifest = FilmProjectManifest {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FilmCheckItem {
+    pub name: str = ""
+    pub passed: bool = false
+    pub detail: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FilmVerifyResult {
+    pub ok: bool = true
+    pub passed: bool = false
+    pub template: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub total_frames: u64 = 0u64
+    pub pixel_budget: u64 = 0u64
+    pub probe_mean_luma: f64 = 0.0
+    pub elapsed_ms: u64 = 0u64
+    pub checks: Vec<FilmCheckItem> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FilmBeatRow {
+    pub beat_idx: u64 = 0u64
+    pub bar: u32 = 1u32
+    pub beat_in_bar: u32 = 1u32
+    pub time_ms: u64 = 0u64
+    pub frame_idx: u64 = 0u64
+    pub accent_weight: f64 = 1.0
+    pub is_downbeat: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FilmBeatsResult {
+    pub ok: bool = true
+    pub bpm: f64 = 120.0
+    pub beats_per_bar: u32 = 4u32
+    pub duration_ms: u64 = 2000u64
+    pub fps: u32 = 30u32
+    pub beat_count: u64 = 0u64
+    pub beats: Vec<FilmBeatRow> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FilmStillResult {
+    pub ok: bool = true
+    pub output_path: str = ""
+    pub template: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub frame_idx: u64 = 0u64
+    pub total_frames: u64 = 0u64
+    pub backend_used: str = ""
+    pub grade: str = ""
+    pub bytes_written: u64 = 0u64
+    pub elapsed_ms: u64 = 0u64
+    pub draft: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FilmRenderResult {
+    pub ok: bool = true
+    pub output_path: str = ""
+    pub template: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub fps: u32 = 0u32
+    pub frame_count: u64 = 0u64
+    pub duration_ms: u64 = 0u64
+    pub backend_used: str = ""
+    pub grade: str = ""
+    pub bytes_written: u64 = 0u64
+    pub elapsed_ms: u64 = 0u64
+    pub draft: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FilmProjectResult {
+    pub ok: bool = true
+    pub action: str = ""
+    pub path: str = ""
+    pub valid: bool = false
+    pub template: str = ""
+    pub total_frames: u64 = 0u64
+    pub beat_count: u64 = 0u64
+    pub params_count: u64 = 0u64
+    pub manifest: FilmProjectManifest = FilmProjectManifest {}
+}
+
+pub fn list_film_templates() -> Vec<str> {
+    ["liquid_splash", "openpbr_product", "celadon", "copper_relay"]
+}
+
+pub fn parse_film_backend(raw: str) -> Result<FilmBackend, str> {
+    let norm = hollyblood.core.ascii_lower_trim(raw)
+    match norm {
+        "auto" => .Ok(FilmBackend.Auto)
+        "bloodshot" => .Ok(FilmBackend.Bloodshot)
+        "bloodserver_metal" | "bloodserver-metal" | "metal" => .Ok(FilmBackend.BloodserverMetal)
+        "cpu_fallback" | "cpu-fallback" | "cpu" => .Ok(FilmBackend.CpuFallback)
+        _ => .Err("unsupported film backend: ${raw} (expected auto|bloodshot|bloodserver_metal|cpu_fallback)")
+    }
+}
+
+pub fn film_backend_name(b: FilmBackend) -> str {
+    match b {
+        FilmBackend.Auto => "auto"
+        FilmBackend.Bloodshot => "bloodshot"
+        FilmBackend.BloodserverMetal => "bloodserver_metal"
+        FilmBackend.CpuFallback => "cpu_fallback"
+    }
+}
+
+pub fn film_total_frames(spec: FilmSpec) -> u64 {
+    let raw = (spec.duration_ms * spec.fps.to_u64() + 500u64) / 1000u64
+    if raw == 0u64 { 1u64 } else { raw }
+}
+
+pub fn bs_clone_params(params: [FilmParam]) -> Vec<FilmParam> {
+    let out: Vec<FilmParam> = Vec.with_capacity(params.len)
+    let i: u64 = 0u64
+    while i < params.len {
+        out.push(FilmParam { key: params[i].key.clone(), value: params[i].value.clone() })
+        i += 1u64
+    }
+    out
+}
+
+pub fn bs_clone_spec(spec: FilmSpec) -> FilmSpec {
+    FilmSpec {
+        template: spec.template.clone(),
+        width: spec.width,
+        height: spec.height,
+        fps: spec.fps,
+        duration_ms: spec.duration_ms,
+        bpm: spec.bpm,
+        beats_per_bar: spec.beats_per_bar,
+        seed: spec.seed,
+        grade: spec.grade.clone(),
+        backend: spec.backend.clone(),
+        params: bs_clone_params(spec.params.view_of()),
+    }
+}
+
+pub fn bs_resized_cpu_spec(spec: FilmSpec, width: u32, height: u32) -> FilmSpec {
+    FilmSpec {
+        template: spec.template.clone(),
+        width,
+        height,
+        fps: spec.fps,
+        duration_ms: spec.duration_ms,
+        bpm: spec.bpm,
+        beats_per_bar: spec.beats_per_bar,
+        seed: spec.seed,
+        grade: spec.grade.clone(),
+        backend: film_backend_name(FilmBackend.CpuFallback),
+        params: bs_clone_params(spec.params.view_of()),
+    }
+}
+
+priv fn bs_is_valid_template(name: str) -> bool {
+    let norm = hollyblood.core.ascii_lower_trim(name)
+    let allowed = list_film_templates()
+    let i: u64 = 0u64
+    while i < allowed.len() {
+        if allowed[i] == norm { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bs_has_ctrl_byte(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bs_check_token_hygiene(label: str, raw: str, max_len: u64) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Err("${label} must not be empty") }
+    if trimmed.len() > max_len { return .Err("${label} exceeds max length of ${max_len} bytes") }
+    if bs_has_ctrl_byte(trimmed) { return .Err("blocked control byte in ${label}") }
+    if bloodkit.proc.has_path_traversal(trimmed) { return .Err("blocked path traversal in ${label}") }
+    if bloodkit.proc.has_shell_metachars(trimmed) { return .Err("blocked shell metacharacter in ${label}") }
+    .Ok(trimmed.clone())
+}
+
+/// Parses and validates a single `--set key=value` string without recompilation.
+pub fn parse_film_param_kv(raw: str) -> Result<FilmParam, str> {
+    if bs_has_ctrl_byte(raw) {
+        return .Err("blocked control byte in --set parameter")
+    }
+    let bs: [u8] = raw
+    let eq_idx: i64 = -1i64
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == '=' {
+            eq_idx = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if eq_idx <= 0i64 || (eq_idx.to_u64() + 1u64) >= bs.len {
+        return .Err("invalid --set syntax (expected key=value): ${raw}")
+    }
+    let key_raw = raw[0u64..eq_idx.to_u64()].clone()
+    let val_raw = raw[(eq_idx.to_u64() + 1u64)..bs.len].clone()
+    let key = hollyblood.core.ascii_lower_trim(bs_check_token_hygiene("param key", key_raw, FILM_MAX_KEY_BYTES)?)
+    let val = bs_check_token_hygiene("param value", val_raw, FILM_MAX_VAL_BYTES)?
+    let p = FilmParam { key, value: val }
+    let _ = bs_validate_single_param(p)?
+    .Ok(p)
+}
+
+priv fn bs_parse_bounded_f64(key: str, raw: str, lo: f64, hi: f64) -> Result<f64, str> {
+    match try std.num.parse_f64(raw) {
+        .Ok(v) => {
+            if !std.f64.is_finite(v) { return .Err("param ${key} must be finite") }
+            if v < lo || v > hi { return .Err("param ${key} (${v}) out of bounds ${lo}..=${hi}") }
+            .Ok(v)
+        }
+        .Err(_) => .Err("param ${key} expects finite float, got: ${raw}")
+    }
+}
+
+priv fn bs_parse_bounded_u32(key: str, raw: str, lo: u32, hi: u32) -> Result<u32, str> {
+    let opt: Option<u64> = try std.num.parse_u64(raw)
+    match opt {
+        .Some(v) => {
+            if v < lo.to_u64() || v > hi.to_u64() {
+                return .Err("param ${key} (${v}) out of bounds ${lo}..=${hi}")
+            }
+            .Ok(v.to_u32())
+        }
+        .None => .Err("param ${key} expects unsigned int, got: ${raw}")
+    }
+}
+
+priv fn bs_validate_hex_param(key: str, hex: str) -> Result<str, str> {
+    if !bloodui.themes.is_safe_hex_color(hex) {
+        return .Err("param ${key} expects #RRGGBB hex color, got: ${hex}")
+    }
+    let ok = try {
+        let _ = bloodkit.visual.parse_hex_rgb(hex)?
+        true
+    } catch {
+        bloodkit.visual.VisualError { .. } => false
+    }
+    if !ok { return .Err("param ${key} expects #RRGGBB hex color, got: ${hex}") }
+    .Ok(hex.clone())
+}
+
+priv fn bs_validate_single_param(p: FilmParam) -> Result<bool, str> {
+    let k = hollyblood.core.ascii_lower_trim(bs_check_token_hygiene("param key", p.key, FILM_MAX_KEY_BYTES)?)
+    let v = bs_check_token_hygiene("param value", p.value, FILM_MAX_VAL_BYTES)?
+    match k {
+        "splash_height" => { let _ = bs_parse_bounded_f64(k, v, 0.2, 2.5)?; .Ok(true) }
+        "droplet_count" => { let _ = bs_parse_bounded_u32(k, v, 0u32, 48u32)?; .Ok(true) }
+        "viscosity" => { let _ = bs_parse_bounded_f64(k, v, 0.05, 1.0)?; .Ok(true) }
+        "glaze" => { let _ = bs_parse_bounded_f64(k, v, 0.0, 1.0)?; .Ok(true) }
+        "metallic" => { let _ = bs_parse_bounded_f64(k, v, 0.0, 1.0)?; .Ok(true) }
+        "roughness" => { let _ = bs_parse_bounded_f64(k, v, 0.04, 0.95)?; .Ok(true) }
+        "exposure" => { let _ = bs_parse_bounded_f64(k, v, -4.0, 4.0)?; .Ok(true) }
+        "camera_orbit_deg" => { let _ = bs_parse_bounded_f64(k, v, -720.0, 720.0)?; .Ok(true) }
+        "accent_hex" | "bg_hex" | "base_hex" => { let _ = bs_validate_hex_param(k, v)?; .Ok(true) }
+        "grade" => { let _ = parse_cinema_grade(v)?; .Ok(true) }
+        _ => .Err("disallowed FilmParam key: ${k}")
+    }
+}
+
+priv fn bs_default_params_for_template(template: str, grade_str: str) -> Result<ResolvedFilmParams, str> {
+    let g = parse_cinema_grade(grade_str)?
+    let gname = cinema_grade_name(g)
+    let norm = hollyblood.core.ascii_lower_trim(template)
+    match norm {
+        "liquid_splash" => .Ok(ResolvedFilmParams {
+            splash_height: 1.0, droplet_count: 18u32, viscosity: 0.35,
+            glaze: 0.78, metallic: 0.18, roughness: 0.12, exposure: 0.18f32,
+            camera_orbit_deg: 44.0, accent_hex: "#38BDF8", bg_hex: "#070B14",
+            base_hex: "#D8EEFF", grade_name: gname, grade: g,
+        })
+        "celadon" => .Ok(ResolvedFilmParams {
+            splash_height: 1.0, droplet_count: 12u32, viscosity: 0.4,
+            glaze: 0.88, metallic: 0.05, roughness: 0.16, exposure: 0.12f32,
+            camera_orbit_deg: 38.0, accent_hex: "#B7E4C7", bg_hex: "#121614",
+            base_hex: "#7FA694", grade_name: gname, grade: g,
+        })
+        "copper_relay" => .Ok(ResolvedFilmParams {
+            splash_height: 1.0, droplet_count: 12u32, viscosity: 0.4,
+            glaze: 0.32, metallic: 0.88, roughness: 0.22, exposure: 0.22f32,
+            camera_orbit_deg: 48.0, accent_hex: "#F59E0B", bg_hex: "#0C0D12",
+            base_hex: "#C87544", grade_name: gname, grade: g,
+        })
+        "openpbr_product" => .Ok(ResolvedFilmParams {
+            splash_height: 1.0, droplet_count: 12u32, viscosity: 0.4,
+            glaze: 0.72, metallic: 0.35, roughness: 0.18, exposure: 0.16f32,
+            camera_orbit_deg: 40.0, accent_hex: "#FF4D6D", bg_hex: "#0A0E18",
+            base_hex: "#CBD5E1", grade_name: gname, grade: g,
+        })
+        _ => .Err("unsupported film template: ${template}")
+    }
+}
+
+priv fn bs_apply_param(mut out: ResolvedFilmParams, p: FilmParam) -> Result<bool, str> {
+    let k = hollyblood.core.ascii_lower_trim(bs_check_token_hygiene("param key", p.key, FILM_MAX_KEY_BYTES)?)
+    let v = bs_check_token_hygiene("param value", p.value, FILM_MAX_VAL_BYTES)?
+    match k {
+        "splash_height" => { out.splash_height = bs_parse_bounded_f64(k, v, 0.2, 2.5)? }
+        "droplet_count" => { out.droplet_count = bs_parse_bounded_u32(k, v, 0u32, 48u32)? }
+        "viscosity" => { out.viscosity = bs_parse_bounded_f64(k, v, 0.05, 1.0)? }
+        "glaze" => { out.glaze = bs_parse_bounded_f64(k, v, 0.0, 1.0)? }
+        "metallic" => { out.metallic = bs_parse_bounded_f64(k, v, 0.0, 1.0)? }
+        "roughness" => { out.roughness = bs_parse_bounded_f64(k, v, 0.04, 0.95)? }
+        "exposure" => { out.exposure = bs_parse_bounded_f64(k, v, -4.0, 4.0)?.to_f32() }
+        "camera_orbit_deg" => { out.camera_orbit_deg = bs_parse_bounded_f64(k, v, -720.0, 720.0)? }
+        "accent_hex" => { out.accent_hex = bs_validate_hex_param(k, v)? }
+        "bg_hex" => { out.bg_hex = bs_validate_hex_param(k, v)? }
+        "base_hex" => { out.base_hex = bs_validate_hex_param(k, v)? }
+        "grade" => {
+            let g = parse_cinema_grade(v)?
+            out.grade = g
+            out.grade_name = cinema_grade_name(g)
+        }
+        _ => return .Err("disallowed FilmParam key: ${k}")
+    }
+    .Ok(true)
+}
+
+/// Resolves template defaults merged with validated `--set` `FilmParam` overrides.
+pub fn resolve_film_params(spec: FilmSpec) -> Result<ResolvedFilmParams, str> {
+    if spec.params.len() > FILM_MAX_PARAMS {
+        return .Err("too many --set params (max ${FILM_MAX_PARAMS})")
+    }
+    let out = bs_default_params_for_template(spec.template, spec.grade)?
+    let i: u64 = 0u64
+    while i < spec.params.len() {
+        let _ = bs_apply_param(mut out, spec.params[i])?
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+/// Validates a `FilmSpec` against template, resolution, timing, DoS pixel budget, beat, and param bounds.
+pub fn validate_film_spec(spec: FilmSpec) -> Result<ResolvedFilmParams, str> {
+    if !bs_is_valid_template(spec.template) {
+        return .Err("unsupported film template: ${spec.template} (expected liquid_splash|openpbr_product|celadon|copper_relay)")
+    }
+    if spec.width < MIN_MOTION_WIDTH || spec.width > MAX_MOTION_WIDTH {
+        return .Err("width must be in ${MIN_MOTION_WIDTH}..=${MAX_MOTION_WIDTH}")
+    }
+    if spec.height < MIN_MOTION_HEIGHT || spec.height > MAX_MOTION_HEIGHT {
+        return .Err("height must be in ${MIN_MOTION_HEIGHT}..=${MAX_MOTION_HEIGHT}")
+    }
+    if (spec.width % 2u32) != 0u32 || (spec.height % 2u32) != 0u32 {
+        return .Err("width and height must be even for H.264 YUV420 compatibility")
+    }
+    if spec.fps < MIN_MOTION_FPS || spec.fps > MAX_MOTION_FPS {
+        return .Err("fps must be in ${MIN_MOTION_FPS}..=${MAX_MOTION_FPS}")
+    }
+    if spec.duration_ms < MIN_MOTION_DURATION_MS || spec.duration_ms > MAX_MOTION_DURATION_MS {
+        return .Err("duration_ms must be in ${MIN_MOTION_DURATION_MS}..=${MAX_MOTION_DURATION_MS}")
+    }
+    let frames = film_total_frames(spec)
+    if frames > MAX_MOTION_TOTAL_FRAMES {
+        return .Err("total frames (${frames}) exceeds max cap (${MAX_MOTION_TOTAL_FRAMES})")
+    }
+    let pixels = spec.width.to_u64() * spec.height.to_u64() * frames
+    if pixels > MAX_MOTION_TOTAL_PIXELS {
+        return .Err("total pixel budget (${pixels}) exceeds DoS cap (${MAX_MOTION_TOTAL_PIXELS})")
+    }
+    if !std.f64.is_finite(spec.bpm) || spec.bpm < 20.0 || spec.bpm > 300.0 {
+        return .Err("bpm must be finite and within 20.0..=300.0")
+    }
+    if spec.beats_per_bar < 1u32 || spec.beats_per_bar > 16u32 {
+        return .Err("beats_per_bar must be within 1..=16")
+    }
+    let _ = parse_film_backend(spec.backend)?
+    resolve_film_params(spec)
+}

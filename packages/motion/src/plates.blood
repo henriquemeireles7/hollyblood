@@ -1,0 +1,655 @@
+/// `bloodui`-themed HTML/CSS/SVG motion plate rendering, capture backend cascade
+/// (`bloodkit.browser` / `bareweb` / sandboxed FFmpeg `librsvg`), alpha video compositing,
+/// and deterministic single-process FFmpeg composition MP4 rendering.
+namespace hollyblood.motion
+
+pub const MAX_KICKER_BYTES: u64 = 160u64
+pub const MAX_METRIC_VALUE_BYTES: u64 = 64u64
+pub const MAX_METRIC_LABEL_BYTES: u64 = 160u64
+pub const MAX_OVERLAY_COORD: i32 = 16384i32
+pub const MAX_OVERLAY_SEC: f64 = 86400.0
+
+@derive(Copy, Eq, Show)
+pub enum PlateTemplate {
+    TitleCard
+    LowerThirdCard
+    MetricCallout
+    CodeCard
+    SplitHero
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlateCaptureBackend {
+    Auto
+    Browser
+    Librsvg
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PlateSpec {
+    pub template: str = "title_card"
+    pub title: str = "HOLLYBLOOD"
+    pub subtitle: str = "Editorial Motion Engine"
+    pub badge: str = "STUDIO"
+    pub kicker: str = "HEADLESS 2D + 3D"
+    pub metric_value: str = "160ms"
+    pub metric_label: str = "STRAIGHT-ALPHA PLATE"
+    pub theme_preset: str = "obsidian"
+    pub theme_mode: str = "dark"
+    pub width: u32 = 1280u32
+    pub height: u32 = 720u32
+    pub transparent_bg: bool = true
+    pub capture_backend: str = "auto"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PlateRenderResult {
+    pub ok: bool = true
+    pub output_path: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub template: str = ""
+    pub theme_preset: str = ""
+    pub theme_mode: str = ""
+    pub backend_used: str = ""
+    pub transparent_bg: bool = true
+    pub bytes_written: u64 = 0u64
+    pub elapsed_ms: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompositeOverlayResult {
+    pub ok: bool = true
+    pub output_path: str = ""
+    pub base_video_path: str = ""
+    pub plate_png_path: str = ""
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub start_sec: f64 = 0.0
+    pub end_sec: f64 = 0.0
+    pub bytes_written: u64 = 0u64
+    pub elapsed_ms: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CaptureProbeInfo {
+    pub browser_path: str = ""
+    pub bareweb_path: str = ""
+    pub ffmpeg_path: str = ""
+    pub librsvg_ready: bool = false
+}
+
+pub fn list_plate_templates() -> Vec<str> {
+    [
+        "title_card",
+        "lower_third_card",
+        "metric_callout",
+        "code_card",
+        "split_hero",
+    ]
+}
+
+pub fn plate_template_name(t: PlateTemplate) -> str {
+    match t {
+        .TitleCard => "title_card"
+        .LowerThirdCard => "lower_third_card"
+        .MetricCallout => "metric_callout"
+        .CodeCard => "code_card"
+        .SplitHero => "split_hero"
+    }
+}
+
+pub fn parse_plate_template(raw: str) -> Result<PlateTemplate, str> {
+    let key = hollyblood.core.ascii_lower_trim(raw)
+    match key {
+        "title_card" | "title" => .Ok(.TitleCard)
+        "lower_third_card" | "lower_third" => .Ok(.LowerThirdCard)
+        "metric_callout" | "metric" => .Ok(.MetricCallout)
+        "code_card" | "code" => .Ok(.CodeCard)
+        "split_hero" | "split" => .Ok(.SplitHero)
+        _ => .Err("unsupported plate template: ${raw}")
+    }
+}
+
+pub fn capture_backend_name(b: PlateCaptureBackend) -> str {
+    match b {
+        .Auto => "auto"
+        .Browser => "browser"
+        .Librsvg => "librsvg"
+    }
+}
+
+pub fn parse_capture_backend(raw: str) -> Result<PlateCaptureBackend, str> {
+    let key = hollyblood.core.ascii_lower_trim(raw)
+    match key {
+        "" | "auto" => .Ok(.Auto)
+        "browser" | "chromium" => .Ok(.Browser)
+        "librsvg" | "svg" => .Ok(.Librsvg)
+        _ => .Err("unsupported capture backend: ${raw}")
+    }
+}
+
+priv fn resolve_plate_theme(
+    preset_name: str,
+    mode_name: str,
+) -> Result<(bloodui.themes.ThemeTokens, bloodui.themes.ThemePalette, str), str> {
+    let .Some(pid) = bloodui.themes.preset_by_name(preset_name) else {
+        return .Err("unsupported bloodui theme preset: ${preset_name} (expected paper, obsidian, or forest)")
+    }
+    let mkey = hollyblood.core.ascii_lower_trim(mode_name)
+    let mode = match mkey {
+        "light" => bloodui.themes.ThemeMode.Light
+        "dark" => bloodui.themes.ThemeMode.Dark
+        _ => return .Err("unsupported theme mode: ${mode_name} (expected light or dark)")
+    }
+    let tokens = bloodui.themes.preset_tokens(pid)
+    let pal = bloodui.themes.palette_for(tokens, mode)
+    .Ok((tokens, pal, mkey))
+}
+
+priv fn validate_plate_text_fields(spec: PlateSpec) -> Result<bool, str> {
+    if spec.title.len() > MAX_TITLE_BYTES || spec.subtitle.len() > MAX_SUBTITLE_BYTES || spec.badge.len() > MAX_BADGE_BYTES {
+        return .Err("plate text fields exceed max byte bounds")
+    }
+    if spec.kicker.len() > MAX_KICKER_BYTES || spec.metric_value.len() > MAX_METRIC_VALUE_BYTES || spec.metric_label.len() > MAX_METRIC_LABEL_BYTES {
+        return .Err("plate metric/kicker fields exceed max byte bounds")
+    }
+    if has_xml_ctrl_byte(spec.title) || has_xml_ctrl_byte(spec.subtitle) || has_xml_ctrl_byte(spec.badge)
+        || has_xml_ctrl_byte(spec.kicker) || has_xml_ctrl_byte(spec.metric_value) || has_xml_ctrl_byte(spec.metric_label)
+    {
+        return .Err("plate text fields must not contain NUL or illegal XML control bytes")
+    }
+    .Ok(true)
+}
+
+/// Validates a `PlateSpec` before rendering HTML, SVG, or PNG.
+pub fn validate_plate_spec(spec: PlateSpec) -> Result<PlateTemplate, str> {
+    let tmpl = parse_plate_template(spec.template)?
+    let _ = parse_capture_backend(spec.capture_backend)?
+    let _ = resolve_plate_theme(spec.theme_preset, spec.theme_mode)?
+    if spec.width < MIN_MOTION_WIDTH || spec.width > MAX_MOTION_WIDTH {
+        return .Err("plate width must be in ${MIN_MOTION_WIDTH}..=${MAX_MOTION_WIDTH}")
+    }
+    if spec.height < MIN_MOTION_HEIGHT || spec.height > MAX_MOTION_HEIGHT {
+        return .Err("plate height must be in ${MIN_MOTION_HEIGHT}..=${MAX_MOTION_HEIGHT}")
+    }
+    let _ = validate_plate_text_fields(spec)?
+    .Ok(tmpl)
+}
+
+/// Builds a WCAG 2.2 AA styled HTML/CSS plate document using `bloodui.core` escaping and `bloodui.themes` tokens.
+pub fn build_bloodui_plate_html(spec: PlateSpec) -> Result<str, str> {
+    let tmpl = validate_plate_spec(spec)?
+    let (tokens, pal, mode_attr) = resolve_plate_theme(spec.theme_preset, spec.theme_mode)?
+    let theme_css = bloodui.themes.emit_theme_vars_css(tokens)
+    let bg_css = if spec.transparent_bg { "transparent" } else { safe_svg_hex(pal.bg, "#0B0C10") }
+    let t_esc = bloodui.core.escape_html(spec.title)
+    let s_esc = bloodui.core.escape_html(spec.subtitle)
+    let b_esc = bloodui.core.escape_html(spec.badge)
+    let k_esc = bloodui.core.escape_html(spec.kicker)
+    let mv_esc = bloodui.core.escape_html(spec.metric_value)
+    let ml_esc = bloodui.core.escape_html(spec.metric_label)
+    let tmpl_attr = bloodui.core.escape_attr(plate_template_name(tmpl))
+    let mode_esc = bloodui.core.escape_attr(mode_attr)
+
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("<!DOCTYPE html><html lang=\"en\" data-theme=\"${mode_esc}\"><head><meta charset=\"utf-8\"/>\n<style>\n")
+    out.push_str(theme_css)
+    out.push_str("html,body{margin:0;width:${spec.width}px;height:${spec.height}px;overflow:hidden;background:${bg_css};color:var(--bui-text);font-family:'Liberation Sans',var(--bui-font-body);}\n")
+    out.push_str(".hb-stage{box-sizing:border-box;width:100%;height:100%;padding:56px;display:flex;align-items:center;}\n")
+    out.push_str(".hb-card{background:var(--bui-surface);border:2px solid var(--bui-border);border-radius:var(--bui-radius-lg);padding:40px 48px;box-shadow:var(--bui-shadow-md);max-width:86%;}\n")
+    out.push_str(".hb-badge{display:inline-block;background:var(--bui-accent);color:var(--bui-accent-ink);font-family:'Nimbus Sans Narrow',sans-serif;font-weight:700;font-size:18px;letter-spacing:0.08em;padding:6px 16px;border-radius:999px;text-transform:uppercase;}\n")
+    out.push_str(".hb-title{margin:18px 0 8px;font-family:'Nimbus Sans Narrow',var(--bui-font-display);font-weight:700;font-size:64px;line-height:1.06;color:var(--bui-text);}\n")
+    out.push_str(".hb-sub{margin:0;font-family:'Liberation Serif','Nimbus Roman',Georgia,serif;font-style:italic;font-size:32px;color:var(--bui-text-muted);}\n")
+    out.push_str(".hb-metric{font-family:'Nimbus Sans Narrow',sans-serif;font-weight:700;font-size:92px;color:var(--bui-accent-text);line-height:1.0;}\n")
+    out.push_str(".hb-code{font-family:'Liberation Mono',var(--bui-font-mono);background:var(--bui-surface-elevated);padding:18px 22px;border-radius:var(--bui-radius-md);font-size:22px;border-left:5px solid var(--bui-accent);}\n")
+    out.push_str("</style></head><body><main class=\"hb-stage\" data-template=\"${tmpl_attr}\"><section class=\"hb-card\">")
+    if !b_esc.is_empty() {
+        out.push_str("<span class=\"hb-badge\">${b_esc}</span>")
+    }
+    match tmpl {
+        .MetricCallout => {
+            out.push_str("<div class=\"hb-metric\">${mv_esc}</div><h1 class=\"hb-title\">${t_esc}</h1><p class=\"hb-sub\">${ml_esc} &mdash; ${s_esc}</p>")
+        }
+        .CodeCard => {
+            out.push_str("<h1 class=\"hb-title\">${t_esc}</h1><pre class=\"hb-code\">${s_esc}</pre><p class=\"hb-sub\">${k_esc}</p>")
+        }
+        _ => {
+            out.push_str("<h1 class=\"hb-title\">${t_esc}</h1><p class=\"hb-sub\">${s_esc}</p>")
+        }
+    }
+    out.push_str("</section></main></body></html>\n")
+    .Ok(try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" })
+}
+
+priv fn push_svg_plate_badge(mut out: std.bytes.Bytes, x: f64, y: f64, badge: str, pal: bloodui.themes.ThemePalette) {
+    if badge.is_empty() { return }
+    let bw = badge.len().to_f64() * 12.5 + 34.0
+    out.push_str("<rect x=\"${x}\" y=\"${y}\" width=\"${bw}\" height=\"36\" rx=\"18\" fill=\"${pal.accent}\"/>\n")
+    out.push_str("<text x=\"${x + 17.0}\" y=\"${y + 24.0}\" font-family=\"Nimbus Sans Narrow, Liberation Sans, sans-serif\" font-weight=\"700\" font-size=\"19\" letter-spacing=\"1.4px\" fill=\"${pal.accent_ink}\">")
+    push_safe_xml_text(mut out, badge)
+    out.push_str("</text>\n")
+}
+
+/// Emits SVG elements (without outer `<svg>` wrapper) for a `PlateSpec` using `bloodui.themes` palette.
+pub fn push_plate_svg_elements(mut out: std.bytes.Bytes, spec: PlateSpec, filter_suffix: u64) {
+    let tmpl = match parse_plate_template(spec.template) {
+        .Ok(t) => t
+        .Err(_) => PlateTemplate.TitleCard
+    }
+    let (_, pal, _) = match resolve_plate_theme(spec.theme_preset, spec.theme_mode) {
+        .Ok(res) => res
+        .Err(_) => (bloodui.themes.preset_tokens(.Obsidian), bloodui.themes.preset_tokens(.Obsidian).dark, "dark")
+    }
+    let w = spec.width.to_f64()
+    let h = spec.height.to_f64()
+    let sx = w / 1280.0
+    let sy = h / 720.0
+    let sh_ref = if filter_suffix == 0u64 { "hb-plate-sh" } else { "hb-comp-sh" }
+
+    match tmpl {
+        .TitleCard => {
+            let cx = 88.0 * sx
+            let cy = 176.0 * sy
+            let cw = 1104.0 * sx
+            let ch = 368.0 * sy
+            out.push_str("<rect x=\"${cx}\" y=\"${cy}\" width=\"${cw}\" height=\"${ch}\" rx=\"18\" fill=\"${pal.surface}\" fill-opacity=\"0.94\" stroke=\"${pal.border}\" stroke-width=\"2\" filter=\"url(#${sh_ref})\"/>\n")
+            out.push_str("<rect x=\"${cx}\" y=\"${cy}\" width=\"12\" height=\"${ch}\" rx=\"6\" fill=\"${pal.accent}\"/>\n")
+            push_svg_plate_badge(mut out, cx + 46.0 * sx, cy + 44.0 * sy, spec.badge, pal)
+            out.push_str("<text x=\"${cx + 46.0 * sx}\" y=\"${cy + 188.0 * sy}\" font-family=\"Nimbus Sans Narrow, Liberation Sans, sans-serif\" font-weight=\"700\" font-size=\"${84.0 * sx}\" fill=\"${pal.text}\" stroke=\"${pal.bg}\" stroke-width=\"2\" paint-order=\"stroke fill\" filter=\"url(#${sh_ref})\">")
+            push_safe_xml_text(mut out, spec.title)
+            out.push_str("</text>\n")
+            out.push_str("<text x=\"${cx + 46.0 * sx}\" y=\"${cy + 258.0 * sy}\" font-family=\"Liberation Serif, Nimbus Roman, Georgia, serif\" font-style=\"italic\" font-weight=\"400\" font-size=\"${40.0 * sx}\" fill=\"${pal.text_muted}\">")
+            push_safe_xml_text(mut out, spec.subtitle)
+            out.push_str("</text>\n")
+            out.push_str("<text x=\"${cx + 46.0 * sx}\" y=\"${cy + 318.0 * sy}\" font-family=\"Liberation Mono, DejaVu Sans Mono, monospace\" font-size=\"${20.0 * sx}\" fill=\"${pal.accent_text}\">")
+            push_safe_xml_text(mut out, spec.kicker)
+            out.push_str("</text>\n")
+        }
+        .LowerThirdCard => {
+            let cx = 64.0 * sx
+            let ch = 156.0 * sy
+            let cy = h - ch - 54.0 * sy
+            let cw = 740.0 * sx
+            out.push_str("<rect x=\"${cx}\" y=\"${cy}\" width=\"${cw}\" height=\"${ch}\" rx=\"16\" fill=\"${pal.surface}\" fill-opacity=\"0.95\" stroke=\"${pal.border}\" stroke-width=\"2\" filter=\"url(#${sh_ref})\"/>\n")
+            out.push_str("<rect x=\"${cx}\" y=\"${cy}\" width=\"10\" height=\"${ch}\" rx=\"5\" fill=\"${pal.accent}\"/>\n")
+            push_svg_plate_badge(mut out, cx + 30.0 * sx, cy + 16.0 * sy, spec.badge, pal)
+            out.push_str("<text x=\"${cx + 30.0 * sx}\" y=\"${cy + 94.0 * sy}\" font-family=\"Nimbus Sans Narrow, Liberation Sans, sans-serif\" font-weight=\"700\" font-size=\"${44.0 * sx}\" fill=\"${pal.text}\">")
+            push_safe_xml_text(mut out, spec.title)
+            out.push_str("</text>\n")
+            out.push_str("<text x=\"${cx + 30.0 * sx}\" y=\"${cy + 132.0 * sy}\" font-family=\"Liberation Serif, Nimbus Roman, Georgia, serif\" font-style=\"italic\" font-size=\"${25.0 * sx}\" fill=\"${pal.text_muted}\">")
+            push_safe_xml_text(mut out, spec.subtitle)
+            out.push_str("</text>\n")
+        }
+        .MetricCallout => {
+            let cx = 140.0 * sx
+            let cy = 150.0 * sy
+            let cw = 1000.0 * sx
+            let ch = 420.0 * sy
+            out.push_str("<rect x=\"${cx}\" y=\"${cy}\" width=\"${cw}\" height=\"${ch}\" rx=\"20\" fill=\"${pal.surface}\" fill-opacity=\"0.95\" stroke=\"${pal.accent}\" stroke-width=\"2.5\" filter=\"url(#${sh_ref})\"/>\n")
+            push_svg_plate_badge(mut out, cx + 48.0 * sx, cy + 44.0 * sy, spec.badge, pal)
+            out.push_str("<text x=\"${cx + 48.0 * sx}\" y=\"${cy + 216.0 * sy}\" font-family=\"Nimbus Sans Narrow, Liberation Sans, sans-serif\" font-weight=\"700\" font-size=\"${128.0 * sx}\" fill=\"${pal.accent_text}\" stroke=\"${pal.bg}\" stroke-width=\"2\" paint-order=\"stroke fill\">")
+            push_safe_xml_text(mut out, spec.metric_value)
+            out.push_str("</text>\n")
+            out.push_str("<text x=\"${cx + 48.0 * sx}\" y=\"${cy + 286.0 * sy}\" font-family=\"Nimbus Sans Narrow, Liberation Sans, sans-serif\" font-weight=\"700\" font-size=\"${44.0 * sx}\" fill=\"${pal.text}\">")
+            push_safe_xml_text(mut out, spec.title)
+            out.push_str("</text>\n")
+            out.push_str("<text x=\"${cx + 48.0 * sx}\" y=\"${cy + 344.0 * sy}\" font-family=\"Liberation Serif, Nimbus Roman, Georgia, serif\" font-style=\"italic\" font-size=\"${30.0 * sx}\" fill=\"${pal.text_muted}\">")
+            push_safe_xml_text(mut out, spec.metric_label)
+            out.push_str("</text>\n")
+        }
+        .CodeCard => {
+            let cx = 104.0 * sx
+            let cy = 136.0 * sy
+            let cw = 1072.0 * sx
+            let ch = 448.0 * sy
+            out.push_str("<rect x=\"${cx}\" y=\"${cy}\" width=\"${cw}\" height=\"${ch}\" rx=\"16\" fill=\"${pal.surface}\" fill-opacity=\"0.96\" stroke=\"${pal.border}\" stroke-width=\"2\" filter=\"url(#${sh_ref})\"/>\n")
+            out.push_str("<rect x=\"${cx}\" y=\"${cy}\" width=\"${cw}\" height=\"54\" rx=\"16\" fill=\"${pal.surface_elevated}\"/>\n")
+            out.push_str("<circle cx=\"${cx + 28.0}\" cy=\"${cy + 27.0}\" r=\"7\" fill=\"${pal.danger}\"/><circle cx=\"${cx + 52.0}\" cy=\"${cy + 27.0}\" r=\"7\" fill=\"${pal.warning}\"/><circle cx=\"${cx + 76.0}\" cy=\"${cy + 27.0}\" r=\"7\" fill=\"${pal.success}\"/>\n")
+            out.push_str("<text x=\"${cx + 108.0}\" y=\"${cy + 34.0}\" font-family=\"Liberation Mono, DejaVu Sans Mono, monospace\" font-size=\"${20.0 * sx}\" fill=\"${pal.text_muted}\">")
+            push_safe_xml_text(mut out, spec.kicker)
+            out.push_str("</text>\n")
+            out.push_str("<text x=\"${cx + 42.0 * sx}\" y=\"${cy + 148.0 * sy}\" font-family=\"Nimbus Sans Narrow, Liberation Sans, sans-serif\" font-weight=\"700\" font-size=\"${54.0 * sx}\" fill=\"${pal.text}\">")
+            push_safe_xml_text(mut out, spec.title)
+            out.push_str("</text>\n")
+            out.push_str("<rect x=\"${cx + 42.0 * sx}\" y=\"${cy + 188.0 * sy}\" width=\"${cw - 84.0 * sx}\" height=\"${148.0 * sy}\" rx=\"10\" fill=\"${pal.surface_elevated}\" stroke=\"${pal.accent}\" stroke-width=\"2\"/>\n")
+            out.push_str("<text x=\"${cx + 68.0 * sx}\" y=\"${cy + 272.0 * sy}\" font-family=\"Liberation Mono, DejaVu Sans Mono, monospace\" font-size=\"${30.0 * sx}\" fill=\"${pal.accent_text}\">")
+            push_safe_xml_text(mut out, spec.subtitle)
+            out.push_str("</text>\n")
+        }
+        .SplitHero => {
+            let pad = 64.0 * sx
+            let left_w = 660.0 * sx
+            let right_x = pad + left_w + 28.0 * sx
+            let right_w = w - right_x - pad
+            let card_h = h - pad * 2.0
+            out.push_str("<rect x=\"${pad}\" y=\"${pad}\" width=\"${left_w}\" height=\"${card_h}\" rx=\"18\" fill=\"${pal.surface}\" fill-opacity=\"0.95\" stroke=\"${pal.border}\" stroke-width=\"2\" filter=\"url(#${sh_ref})\"/>\n")
+            out.push_str("<rect x=\"${right_x}\" y=\"${pad}\" width=\"${right_w}\" height=\"${card_h}\" rx=\"18\" fill=\"${pal.surface_elevated}\" fill-opacity=\"0.95\" stroke=\"${pal.accent}\" stroke-width=\"2\" filter=\"url(#${sh_ref})\"/>\n")
+            push_svg_plate_badge(mut out, pad + 42.0 * sx, pad + 46.0 * sy, spec.badge, pal)
+            out.push_str("<text x=\"${pad + 42.0 * sx}\" y=\"${pad + 220.0 * sy}\" font-family=\"Nimbus Sans Narrow, Liberation Sans, sans-serif\" font-weight=\"700\" font-size=\"${72.0 * sx}\" fill=\"${pal.text}\">")
+            push_safe_xml_text(mut out, spec.title)
+            out.push_str("</text>\n")
+            out.push_str("<text x=\"${pad + 42.0 * sx}\" y=\"${pad + 292.0 * sy}\" font-family=\"Liberation Serif, Nimbus Roman, Georgia, serif\" font-style=\"italic\" font-size=\"${34.0 * sx}\" fill=\"${pal.text_muted}\">")
+            push_safe_xml_text(mut out, spec.subtitle)
+            out.push_str("</text>\n")
+            out.push_str("<text x=\"${right_x + 40.0 * sx}\" y=\"${pad + 270.0 * sy}\" font-family=\"Nimbus Sans Narrow, Liberation Sans, sans-serif\" font-weight=\"700\" font-size=\"${96.0 * sx}\" fill=\"${pal.accent_text}\">")
+            push_safe_xml_text(mut out, spec.metric_value)
+            out.push_str("</text>\n")
+            out.push_str("<text x=\"${right_x + 40.0 * sx}\" y=\"${pad + 332.0 * sy}\" font-family=\"Liberation Mono, DejaVu Sans Mono, monospace\" font-size=\"${22.0 * sx}\" fill=\"${pal.text_muted}\">")
+            push_safe_xml_text(mut out, spec.metric_label)
+            out.push_str("</text>\n")
+        }
+    }
+}
+
+priv fn plate_svg_header(spec: PlateSpec, pal: bloodui.themes.ThemePalette) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${spec.width}\" height=\"${spec.height}\" viewBox=\"0 0 ${spec.width} ${spec.height}\">\n<defs>\n")
+    out.push_str("  <filter id=\"hb-plate-sh\" x=\"-20%\" y=\"-20%\" width=\"140%\" height=\"140%\"><feDropShadow dx=\"0\" dy=\"8\" stdDeviation=\"10\" flood-color=\"#000000\" flood-opacity=\"0.42\"/></filter>\n")
+    out.push_str("</defs>\n")
+    if !spec.transparent_bg {
+        out.push_str("<rect width=\"${spec.width}\" height=\"${spec.height}\" fill=\"${pal.bg}\"/>\n")
+    }
+    move out
+}
+
+/// Builds a standalone straight-alpha SVG plate using `bloodui.themes` + real TTF/OTF typography.
+pub fn build_bloodui_plate_svg(spec: PlateSpec) -> Result<str, str> {
+    let _ = validate_plate_spec(spec)?
+    let (_, pal, _) = resolve_plate_theme(spec.theme_preset, spec.theme_mode)?
+    let out = plate_svg_header(spec, pal)
+    push_plate_svg_elements(mut out, spec, 0u64)
+    out.push_str("</svg>\n")
+    .Ok(try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" })
+}
+
+priv fn discover_bareweb_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+    let home_bw = match std.sys.Env.var("HOME") {
+        .Some(h) => "${h}/.local/bin/bareweb"
+        .None => ""
+    }
+    let cands: [str; 3] = [home_bw, "/usr/local/bin/bareweb", "/usr/bin/bareweb"]
+    for c in cands {
+        if !c.is_empty() && file_exists_ok(c) { return c.clone() }
+    }
+    ""
+}
+
+/// Probes available plate capture backends (`bloodkit.browser`, `bareweb`, and FFmpeg `librsvg`).
+pub fn probe_plate_capture_backends() -> CaptureProbeInfo needs { std.sys.Fs, std.sys.Env } {
+    let browser = match bloodkit.browser.discover_browser() {
+        .Some(p) => p
+        .None => ""
+    }
+    let bareweb = discover_bareweb_bin()
+    let ff = match resolve_ffmpeg_bin() {
+        .Ok(p) => p
+        .Err(_) => ""
+    }
+    CaptureProbeInfo {
+        browser_path: browser,
+        bareweb_path: bareweb,
+        ffmpeg_path: ff.clone(),
+        librsvg_ready: !ff.is_empty(),
+    }
+}
+
+priv fn render_plate_via_browser(
+    browser_bin: str,
+    spec: PlateSpec,
+    safe_path: str,
+    t0: u64,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let html = build_bloodui_plate_html(spec)?
+    let tmp_dir = "${temp_root_dir()}/hollyblood-browser-plate-${t0}"
+    if (try std.sys.Fs.make_dir_all(tmp_dir)) is .Err(_) {
+        return .Err("failed creating browser plate temp dir")
+    }
+    defer {
+        let _ = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let html_path = "${tmp_dir}/plate.html"
+    let html_bs = std.bytes.of_str(html)
+    if (try std.sys.Fs.write_atomic(html_path, html_bs.view_of())) is .Err(_) {
+        return .Err("failed writing temporary plate HTML")
+    }
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: [browser_bin.clone()],
+        allow_leading_dash_args: true,
+        allow_path_traversal: false,
+        max_output_bytes: 65_536u64,
+        timeout_ms: FFMPEG_TIMEOUT_MS,
+    }
+    let args: [str; 8] = [
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--hide-scrollbars",
+        "--window-size=${spec.width},${spec.height}",
+        "--default-background-color=${if spec.transparent_bg { "00000000" } else { "000000ff" }}",
+        "--screenshot=${safe_path}",
+        "file://${html_path}",
+    ]
+    let res = bloodkit.proc.run_sandboxed(policy, browser_bin, args)
+    if !res.ok {
+        return .Err("browser plate capture failed (exit ${res.exit_code}): ${res.stderr}")
+    }
+    .Ok(true)
+}
+
+priv fn render_plate_cpu_fallback_fb(spec: PlateSpec) -> Result<FrameBuffer, str> {
+    let (_, pal, _) = resolve_plate_theme(spec.theme_preset, spec.theme_mode)?
+    let bg_col = if spec.transparent_bg {
+        Rgba8.new(0u8, 0u8, 0u8, 0u8)
+    } else {
+        hex_to_rgba8(pal.bg, 1.0f32, Rgba8.new(11u8, 12u8, 16u8, 255u8))
+    }
+    let fb = FrameBuffer.new(spec.width, spec.height, bg_col)
+    let card_col = hex_to_rgba8(pal.surface, 0.95f32, Rgba8.new(20u8, 22u8, 29u8, 242u8))
+    let accent_col = hex_to_rgba8(pal.accent, 1.0f32, Rgba8.new(245u8, 158u8, 11u8, 255u8))
+    let w = spec.width.to_i32()
+    let h = spec.height.to_i32()
+    let pad_x = scale_px(72i32, spec.width)
+    let pad_y = scale_px(110i32, spec.width)
+    let cw = if w > pad_x * 2i32 { w - pad_x * 2i32 } else { w }
+    let ch = if h > pad_y * 2i32 { h - pad_y * 2i32 } else { h }
+    fill_rounded_rect(mut fb, pad_x, pad_y, cw, ch, scale_px(16i32, spec.width), card_col)
+    fill_rounded_rect(mut fb, pad_x, pad_y, scale_px(10i32, spec.width), ch, scale_px(5i32, spec.width), accent_col)
+    let tx = pad_x + scale_px(38i32, spec.width)
+    let ty = pad_y + scale_px(36i32, spec.width)
+    let title_st = TextStyle {
+        role: .CondensedDisplay,
+        font_size_px: scale_px(60i32, spec.width).to_f32(),
+        fill_hex: pal.text.clone(),
+        stroke_hex: pal.bg.clone(),
+        stroke_width_px: 1.5f32,
+        shadow_dy: 3.0f32,
+        shadow_opacity: 0.4f32,
+    }
+    draw_styled_text(mut fb, tx, ty, spec.title, title_st)
+    let sub_st = TextStyle {
+        role: .SerifItalic,
+        font_size_px: scale_px(32i32, spec.width).to_f32(),
+        fill_hex: pal.text_muted.clone(),
+    }
+    draw_styled_text(mut fb, tx, ty + scale_px(82i32, spec.width), spec.subtitle, sub_st)
+    .Ok(move fb)
+}
+
+/// Renders a `bloodui`-styled plate to a verified straight-alpha RGBA PNG using the capture cascade.
+pub fn render_plate_png(
+    spec: PlateSpec,
+    out_png_path: str,
+) -> Result<PlateRenderResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let tmpl = validate_plate_spec(spec)?
+    let backend = parse_capture_backend(spec.capture_backend)?
+    let safe_path = validate_safe_output_path(out_png_path)?
+    let _ = ensure_parent_dir(safe_path)?
+
+    let used = match backend {
+        .Browser => {
+            let probe = probe_plate_capture_backends()
+            if probe.browser_path.is_empty() {
+                return .Err("requested --capture browser, but no local browser binary was discovered by bloodkit.browser")
+            }
+            let _ = render_plate_via_browser(probe.browser_path, spec, safe_path, t0)?
+            "browser"
+        }
+        .Librsvg => {
+            let svg = build_bloodui_plate_svg(spec)?
+            let _ = rasterize_svg_to_png_via_librsvg(svg, spec.width, spec.height, safe_path)?
+            "librsvg"
+        }
+        .Auto => {
+            let svg = build_bloodui_plate_svg(spec)?
+            if rasterize_svg_to_png_via_librsvg(svg, spec.width, spec.height, safe_path) is .Ok(_) {
+                "librsvg"
+            } else {
+                let fb = render_plate_cpu_fallback_fb(spec)?
+                let _ = write_framebuffer_png_verified(fb, safe_path, 0u64, 1u64)?
+                "cpu_vector"
+            }
+        }
+    }
+    let verified = try {
+        let info = bloodkit.visual.inspect_png_file(safe_path)?
+        info.width == spec.width && info.height == spec.height
+    } catch {
+        bloodkit.visual.VisualError { .. } => false
+    }
+    if !verified {
+        return .Err("plate PNG failed visual header verification: ${safe_path}")
+    }
+    let sz = try { std.sys.Fs.stat(safe_path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(PlateRenderResult {
+        ok: true,
+        output_path: safe_path,
+        width: spec.width,
+        height: spec.height,
+        template: plate_template_name(tmpl),
+        theme_preset: hollyblood.core.ascii_lower_trim(spec.theme_preset),
+        theme_mode: hollyblood.core.ascii_lower_trim(spec.theme_mode),
+        backend_used: used,
+        transparent_bg: spec.transparent_bg,
+        bytes_written: sz,
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+/// Composites a straight-alpha PNG plate over a base video via sandboxed FFmpeg `overlay` filter.
+pub fn composite_plate_over_video(
+    base_video_path: str,
+    plate_png_path: str,
+    out_mp4_path: str,
+    x: i32,
+    y: i32,
+    start_sec: f64,
+    end_sec: f64,
+) -> Result<CompositeOverlayResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let safe_base = validate_safe_output_path(base_video_path)?
+    let safe_plate = validate_safe_output_path(plate_png_path)?
+    let safe_out = validate_safe_output_path(out_mp4_path)?
+    if safe_out == safe_base || safe_out == safe_plate {
+        return .Err("overlay output path must differ from input video and plate paths")
+    }
+    if x.abs() > MAX_OVERLAY_COORD || y.abs() > MAX_OVERLAY_COORD {
+        return .Err("overlay coordinates out of bounds (-${MAX_OVERLAY_COORD}..=${MAX_OVERLAY_COORD})")
+    }
+    if !file_exists_ok(safe_base) {
+        return .Err("base video not found: ${safe_base}")
+    }
+    if !file_exists_ok(safe_plate) {
+        return .Err("plate PNG not found: ${safe_plate}")
+    }
+    if !std.f64.is_finite(start_sec) || !std.f64.is_finite(end_sec) || start_sec < 0.0 || end_sec < 0.0 || start_sec > MAX_OVERLAY_SEC || end_sec > MAX_OVERLAY_SEC {
+        return .Err("overlay start_sec and end_sec must be finite and within 0..=${MAX_OVERLAY_SEC}")
+    }
+    if end_sec > 0.0 && end_sec < start_sec {
+        return .Err("overlay end_sec must be >= start_sec")
+    }
+    let ffmpeg_bin = resolve_ffmpeg_bin()?
+    let _ = ensure_parent_dir(safe_out)?
+
+    let filter = if end_sec > start_sec {
+        "[0:v][1:v]overlay=x=${x}:y=${y}:format=auto:enable='between(t,${start_sec},${end_sec})'[v]"
+    } else {
+        "[0:v][1:v]overlay=x=${x}:y=${y}:format=auto[v]"
+    }
+    let tmp_dir = "${temp_root_dir()}/hollyblood-overlay-${t0}"
+    if (try std.sys.Fs.make_dir_all(tmp_dir)) is .Err(_) {
+        return .Err("failed creating temporary overlay filter dir")
+    }
+    defer {
+        let _ = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let flt_path = "${tmp_dir}/overlay.flt"
+    let flt_bs = std.bytes.of_str(filter)
+    if (try std.sys.Fs.write_atomic(flt_path, flt_bs.view_of())) is .Err(_) {
+        return .Err("failed writing temporary overlay filter script")
+    }
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: [ffmpeg_bin.clone()],
+        allow_leading_dash_args: true,
+        allow_path_traversal: false,
+        max_output_bytes: 65_536u64,
+        timeout_ms: FFMPEG_TIMEOUT_MS,
+    }
+    let args_v8: [str; 22] = [
+        "-y",
+        "-loglevel", "error",
+        "-i", safe_base.clone(),
+        "-i", safe_plate.clone(),
+        "-/filter_complex", flt_path.clone(),
+        "-map", "[v]",
+        "-map", "0:a?",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        safe_out.clone(),
+    ]
+    let res = bloodkit.proc.run_sandboxed(policy.clone(), ffmpeg_bin.clone(), args_v8)
+    let final_res = if !res.ok && res.stderr.contains("Unrecognized option") {
+        let args_v6: [str; 22] = [
+            "-y",
+            "-loglevel", "error",
+            "-i", safe_base.clone(),
+            "-i", safe_plate.clone(),
+            "-filter_complex_script", flt_path.clone(),
+            "-map", "[v]",
+            "-map", "0:a?",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            safe_out.clone(),
+        ]
+        bloodkit.proc.run_sandboxed(policy, ffmpeg_bin, args_v6)
+    } else {
+        res
+    }
+    if !final_res.ok {
+        let detail = if !final_res.blocked_reason.is_empty() { final_res.blocked_reason } else { final_res.stderr }
+        return .Err("ffmpeg plate overlay failed (exit ${final_res.exit_code}): ${detail}")
+    }
+    let sz = try { std.sys.Fs.stat(safe_out)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    if sz == 0u64 {
+        return .Err("composited MP4 is empty: ${safe_out}")
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    .Ok(CompositeOverlayResult {
+        ok: true,
+        output_path: safe_out,
+        base_video_path: safe_base,
+        plate_png_path: safe_plate,
+        x: x,
+        y: y,
+        start_sec: start_sec,
+        end_sec: end_sec,
+        bytes_written: sz,
+        elapsed_ms: elapsed_ms,
+    })
+}

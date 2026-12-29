@@ -1,0 +1,285 @@
+/// Command table rows for every top-level command except `edit` (see cmd_table_edit.blood).
+/// To add a command: push one `CmdSpec` into its group's rows function; a new top-level
+/// command also needs its name in `top_level_names` and an arm in `table_rows_for`.
+namespace hollyblood.cli
+
+priv fn top_level_names() -> Vec<str> {
+    ["version", "doctor", "edit", "motion", "film", "gen", "hybrid", "graph", "series", "batch", "qa", "storyboard", "schema", "validate", "mcp"]
+}
+
+/// All rows for one top-level command (group row first), or empty when unknown.
+pub fn table_rows_for(top: str) -> Vec<CmdSpec> {
+    match top {
+        "edit" => edit_rows()
+        "motion" => motion_rows()
+        "film" => film_rows()
+        "gen" => gen_rows()
+        "hybrid" => hybrid_rows()
+        "graph" => graph_rows()
+        "series" => series_rows()
+        "version" | "doctor" | "batch" | "qa" | "storyboard" | "schema" | "validate" | "mcp" => [single_row(top)]
+        _ => []
+    }
+}
+
+/// First row of each top-level command, in `help` order.
+pub fn top_level_rows() -> Vec<CmdSpec> {
+    let out: Vec<CmdSpec> = []
+    for name in top_level_names() {
+        let rows = table_rows_for(name)
+        if !rows.is_empty() { out.push(rows[0u64].clone()) }
+    }
+    out
+}
+
+priv fn single_row(name: str) -> CmdSpec {
+    match name {
+        "version" => CmdSpec { path: "version", summary: "Print version, toolchain and package list", examples: ["version"] }
+        "doctor" => CmdSpec {
+            path: "doctor", summary: "Check FFmpeg, motion templates and generation adapters",
+            flags: [fb("--json", "Emit JSON output (default)")],
+            examples: ["doctor", "doctor --json"],
+        }
+        "batch" => CmdSpec {
+            path: "batch", summary: "Render one template or spec per data row",
+            flags: [
+                fr("--template", "Template or spec JSON"), fr("--data", "Rows as .jsonl or .csv"), fv("--out-dir", "Output directory (default batch)"),
+                fv("--jobs", "Parallel jobs (default 4)"), fv("--kind", "template|composition|timeline (default template)"), fb("--dry-run", "Plan without rendering"),
+            ],
+            examples: ["batch --template card.json --data rows.csv --out-dir out --dry-run"],
+        }
+        "qa" => CmdSpec {
+            path: "qa", summary: "Inspect a rendered file: black frames, silence, aspect, loudness", operands: "<media>",
+            flags: [fv("--aspect", "Expected aspect ratio, e.g. 9:16"), fv("--profile", "QA profile JSON (instead of --aspect)")],
+            examples: ["qa video.mp4 --aspect 16:9"],
+        }
+        "storyboard" => CmdSpec {
+            path: "storyboard", summary: "Plan (or render with --out) a storyboard without spending",
+            flags: [fr("--spec", "StoryboardSpec JSON"), fv("--quality", "draft_turbo|final_master"), fv("--out", "Render to this new MP4"), fb("--dry-run", "Plan only, even with --out")],
+            examples: ["storyboard --spec story.json --dry-run"],
+        }
+        "schema" => CmdSpec {
+            path: "schema", summary: "Print the JSON Schema for a spec kind; no kind lists the kinds", operands: "[kind]",
+            examples: ["schema timeline-v2", "schema"],
+        }
+        "validate" => CmdSpec {
+            path: "validate", summary: "Check a spec file against its kind's schema and validator, without rendering", operands: "<kind>",
+            flags: [fr("--spec", "Spec JSON file")],
+            examples: ["validate timeline-v2 --spec timeline.json"],
+        }
+        _ => CmdSpec { path: "mcp", summary: "Serve the hollyblood tools over MCP (JSON-RPC on stdio)", examples: ["mcp"] }
+    }
+}
+
+priv fn motion_spec_flags() -> Vec<FlagSpec> {
+    [
+        fv("--spec", "Motion scene JSON (replaces the flags below)"), fv("--template", "Template (default animated_title)"),
+        fv("--title", "Title text"), fv("--subtitle", "Subtitle text"), fv("--badge", "Badge text"),
+        fv("--accent", "Accent colour #RRGGBB"), fv("--bg", "Background colour #RRGGBB"), fv("--fg", "Text colour #RRGGBB"),
+        fv("--width", "Width px (default 1280)"), fv("--height", "Height px (default 720)"), fv("--fps", "Frame rate (default 30)"),
+        fv("--duration-ms", "Length in ms (default 2000)"), fv("--seed", "Random seed (default 42)"), fv("--orbit-deg", "Camera orbit degrees (default 36)"),
+    ]
+}
+
+priv fn shard_flags() -> Vec<FlagSpec> {
+    [
+        fr("--out", "Final MP4"), fr("--shard-dir", "Directory for shard files"),
+        fv("--shards", "Frame-range shards (default 4)"), fv("--workers", "Parallel workers (default: auto)"),
+    ]
+}
+
+priv fn shard_mode_flag() -> FlagSpec { fv("--mode", "plan_only|local_direct|local_parallel|bloodserver_balance") }
+
+priv fn range_flags() -> Vec<FlagSpec> {
+    [fr("--out", "Output MP4 for this range"), fv("--start", "First frame (inclusive)"), fv("--end", "End frame (exclusive)")]
+}
+
+priv fn motion_rows() -> Vec<CmdSpec> {
+    let ms = motion_spec_flags()
+    let rows: Vec<CmdSpec> = [
+        CmdSpec { path: "motion", summary: "Headless motion graphics: templates, plates, compositions, shards", examples: ["motion templates", "motion plate --out card.png --title Launch"] },
+        CmdSpec { path: "motion templates", summary: "List motion and plate templates", examples: ["motion templates"] },
+        CmdSpec { path: "motion fonts", summary: "List fonts the renderer can use", examples: ["motion fonts"] },
+        CmdSpec { path: "motion component", summary: "Render a component sample spec", flags: [fr("--spec", "Component JSON")], examples: ["motion component --spec sample.json"] },
+        CmdSpec {
+            path: "motion demo", summary: "Zoom-and-cursor product demo from pointer telemetry",
+            flags: [
+                fr("--spec", "Telemetry JSON"), fv("--in", "Screen recording MP4"), fv("--out", "Output MP4"), fb("--plan", "Only plan zoom windows"),
+                fv("--duration-ms", "Recording length for --plan"), fv("--width", "Frame width for --plan (default 1920)"), fv("--height", "Frame height for --plan (default 1080)"),
+                fv("--pointer-out", "With --plan, write the cursor track as .ass"),
+            ],
+            examples: ["motion demo --plan --spec events.json --duration-ms 3000", "motion demo --spec events.json --in rec.mp4 --out demo.mp4"],
+        },
+        CmdSpec { path: "motion frame", summary: "Render one PNG frame of a motion scene", flags: plus_flags(ms.view_of(), [fr("--out", "Output PNG"), fv("--frame", "Frame index (default 0)")]), examples: ["motion frame --template product_reveal_3d --frame 10 --out hero.png"] },
+        CmdSpec { path: "motion render", summary: "Render a motion scene to MP4", flags: plus_flags(ms.view_of(), [fr("--out", "Output MP4"), fb("--draft", DRAFT_FLAG_HELP)]), examples: ["motion render --template animated_title --title Launch --out title.mp4"] },
+        CmdSpec { path: "motion render-range", summary: "Render one frame range of a motion scene (shard worker)", flags: plus_flags(ms.view_of(), range_flags().view_of()), examples: ["motion render-range --start 0 --end 30 --out part0.mp4"] },
+        CmdSpec { path: "motion shards", summary: "Render a motion scene as parallel frame-range shards", flags: plus_flags(plus_flags(ms.view_of(), shard_flags().view_of()).view_of(), [shard_mode_flag()]), examples: ["motion shards --out final.mp4 --shard-dir shards --shards 4"] },
+        CmdSpec {
+            path: "motion plate", summary: "Render a still design plate PNG",
+            flags: [
+                fr("--out", "Output PNG"), fv("--template", "title_card|lower_third_card|metric_callout|code_card|split_hero"),
+                fv("--title", "Title text"), fv("--subtitle", "Subtitle text"), fv("--badge", "Badge text"), fv("--kicker", "Kicker text"),
+                fv("--metric-value", "Metric value"), fv("--metric-label", "Metric label"), fv("--theme", "obsidian|paper|forest"), fv("--mode", "dark|light"),
+                fv("--width", "Width px (default 1280)"), fv("--height", "Height px (default 720)"), fb("--transparent", "Transparent background"),
+                fv("--capture", "Capture backend (default auto)"), fv("--fit", "Fit text to the plate: shrink|... (bare --fit last = shrink)"),
+            ],
+            examples: ["motion plate --out card.png --template title_card --title Launch"],
+        },
+        CmdSpec {
+            path: "motion compose", summary: "Render a composition to MP4, or one PNG frame",
+            flags: [
+                fr("--out", "Output .mp4 or .png"), fv("--spec", "Composition JSON"), fv("--frame", "Render only this frame as PNG"),
+                fv("--title", "Title text"), fv("--subtitle", "Subtitle text"), fv("--badge", "Badge text"),
+                fv("--width", "Width px (default 1280)"), fv("--height", "Height px (default 720)"), fv("--fps", "Frame rate (default 30)"),
+                fv("--duration-frames", "Length in frames (default 45)"), fv("--cache-dir", "Reuse rendered segments from this cache"),
+                fv("--transcript", "Anchor events to transcript words"), fv("--beats", "Anchor events to beats JSON"), fv("--chart-csv", "Chart data CSV"),
+            ],
+            examples: ["motion compose --out promo.mp4 --title Launch", "motion compose --spec comp.json --frame 12 --out f12.png"],
+        },
+    ]
+    rows
+}
+
+priv fn film_spec_flags() -> Vec<FlagSpec> {
+    [
+        fv("--spec", "Film spec JSON (replaces the flags below)"), fv("--project", "Film project manifest; --set adds params"),
+        fv("--template", "Film template (default liquid_splash)"), fm("--set", "Template param key=value (repeatable)"),
+        fv("--width", "Width px (default 1280)"), fv("--height", "Height px (default 720)"), fv("--fps", "Frame rate (default 30)"),
+        fv("--duration-ms", "Length in ms (default 2000)"), fv("--bpm", "Tempo (default 120)"), fv("--beats-per-bar", "Beats per bar (default 4)"),
+        fv("--seed", "Random seed (default 42)"), fv("--grade", "Colour grade (default agx)"), fv("--backend", "Render backend (default auto)"),
+    ]
+}
+
+priv fn film_cmd(path: str, summary: str, extra: [FlagSpec], example: str) -> CmdSpec {
+    CmdSpec { path: path.clone(), summary: summary.clone(), flags: plus_flags(film_spec_flags().view_of(), extra), examples: [example.clone()] }
+}
+
+priv fn film_shard_rows(mut rows: Vec<CmdSpec>) {
+    rows.push(CmdSpec { path: "film shards", summary: "Parallel frame-range rendering for films", examples: ["film shards plan --out film.mp4 --shard-dir shards"] })
+    rows.push(CmdSpec { path: "film shards workers", summary: "Probe bloodserver workers", examples: ["film shards workers"] })
+    rows.push(film_cmd("film shards plan", "Plan film shards without rendering", shard_flags().view_of(), "film shards plan --out film.mp4 --shard-dir shards --shards 4"))
+    rows.push(film_cmd("film shards run", "Render a film as frame-range shards and stitch them", plus_flags(shard_flags().view_of(), [shard_mode_flag()]).view_of(), "film shards run --out film.mp4 --shard-dir shards --mode local_parallel"))
+    rows.push(film_cmd("film shards render-range", "Render one film frame range (shard worker)", range_flags().view_of(), "film shards render-range --start 0 --end 30 --out part0.mp4"))
+    rows.push(CmdSpec {
+        path: "film shards stitch", summary: "Concatenate shard MP4s",
+        flags: [frm("--in", "Shard MP4 (repeat in order)"), fr("--out", "Final MP4")],
+        examples: ["film shards stitch --in part0.mp4 --in part1.mp4 --out film.mp4"],
+    })
+}
+
+priv fn film_tool_rows(mut rows: Vec<CmdSpec>) {
+    rows.push(CmdSpec { path: "film project", summary: "Create and check film project manifests", examples: ["film project init --out film.project.json"] })
+    rows.push(film_cmd("film project init", "Write a film project manifest from flags", [fv("--out", "Manifest path")], "film project init --template liquid_splash --out film.project.json"))
+    rows.push(CmdSpec { path: "film project validate", summary: "Validate a film project manifest", operands: "[<manifest>]", flags: [fv("--file", "Manifest path")], examples: ["film project validate --file film.project.json"] })
+    rows.push(CmdSpec { path: "film project inspect", summary: "Describe a film project manifest", operands: "[<manifest>]", flags: [fv("--file", "Manifest path")], examples: ["film project inspect --file film.project.json"] })
+    rows.push(CmdSpec { path: "film measure", summary: "Colour and frame measurements", examples: ["film measure solve-color --hex #FF3B5C"] })
+    rows.push(CmdSpec {
+        path: "film measure solve-color", summary: "Solve the material colour that renders as a target hex", operands: "[<hex>]",
+        flags: [fv("--hex", "Target colour #RRGGBB"), fv("--exposure", "Exposure stops (default 0)"), fb("--punchy", "Use the punchy look")],
+        examples: ["film measure solve-color --hex #FF3B5C"],
+    })
+    rows.push(film_cmd("film measure probe", "Measure one rendered frame", [fv("--at", "Frame fN or time Nms (default f0)")], "film measure probe --template liquid_splash --at f12"))
+    rows.push(film_cmd("film measure diff", "Compare two rendered frames", [fv("--a", "First frame (default f0)"), fv("--b", "Second frame (default f1)")], "film measure diff --template liquid_splash --a f0 --b f10"))
+}
+
+priv fn film_rows() -> Vec<CmdSpec> {
+    let rows: Vec<CmdSpec> = [CmdSpec { path: "film", summary: "Cinema 3D films: build, render, QA, measure, shards", examples: ["film render --template liquid_splash --out film.mp4"] }]
+    rows.push(film_cmd("film build", "Resolve a film spec (and write it with --out)", [fv("--out", "Write the resolved spec here")], "film build --template liquid_splash --out spec.json"))
+    rows.push(film_cmd("film verify", "Check a film spec without rendering", [], "film verify --spec film.json"))
+    rows.push(film_cmd("film beats", "List the beat grid of a film spec", [], "film beats --bpm 120 --duration-ms 4000"))
+    rows.push(film_cmd("film still", "Render one PNG still of a film", [fr("--out", "Output PNG"), fv("--at", "Frame fN or time Nms"), fv("--frame", "Frame index"), fb("--draft", DRAFT_FLAG_HELP)], "film still --template liquid_splash --at f12 --out still.png"))
+    rows.push(film_cmd("film render", "Render a film to MP4", [fr("--out", "Output MP4"), fb("--draft", DRAFT_FLAG_HELP)], "film render --template liquid_splash --out film.mp4"))
+    rows.push(film_cmd("film qa", "Sample a film (or a Scene3D with --scene) for picture health", [fv("--samples", "Frames to sample (default 5)"), fb("--scene", "Treat --spec as a Scene3D spec")], "film qa --template liquid_splash --samples 5"))
+    rows.push(CmdSpec {
+        path: "film scene", summary: "Render a custom-mesh Scene3D spec",
+        flags: [
+            fr("--spec", "Scene3D JSON"), fv("--out", "Output MP4"), fv("--workers", "Workers 1..4 (default 1)"), fv("--start", "First frame"), fv("--end", "End frame"),
+            fb("--measure", "Print metrics instead of rendering"), fv("--samples", "Frames sampled by --measure (default 24)"),
+        ],
+        examples: ["film scene --spec scene.json --out film.mp4 --workers 2"],
+    })
+    film_tool_rows(mut rows)
+    film_shard_rows(mut rows)
+    rows
+}
+
+priv fn gen_request_flags() -> Vec<FlagSpec> {
+    [
+        fr("--prompt", "Text prompt"), fv("--modality", "image|video|audio|... (default image)"), fv("--provider", "Provider id"), fv("--model", "Model id"),
+        fv("--negative-prompt", "Negative prompt"), fv("--width", "Width px (default 1024)"), fv("--height", "Height px (default 1024)"),
+        fv("--count", "Outputs to generate (default 1)"), fv("--duration-sec", "Clip length for video/audio (default 5)"), fv("--voice-id", "Voice id for speech"),
+        fv("--seed", "Random seed (default 0)"), fv("--max-cost-cents", "Spend cap in cents"),
+        fb("--dry-run", "Plan only (the default)"), fb("--no-dry-run", "Call the provider (needs --allow-live-spend)"), fb("--allow-live-spend", "Opt in to paid calls"),
+        fv("--idempotency-key", "Deduplicate repeat runs"), fv("--out", "Write the receipt JSON here"), fv("--vault", "Credential vault path"), fv("--otel", "Append OpenTelemetry JSONL here"),
+    ]
+}
+
+priv fn gen_rows() -> Vec<CmdSpec> {
+    [
+        CmdSpec { path: "gen", summary: "AI generation through provider adapters; dry-run and $0 by default", examples: ["gen catalog --modality image", "gen estimate --modality image --prompt \"red fox\""] },
+        CmdSpec { path: "gen catalog", summary: "List provider adapters", flags: [fv("--modality", "Only adapters for this modality")], examples: ["gen catalog --modality video"] },
+        CmdSpec { path: "gen estimate", summary: "Estimate the cost of a generation job (never spends)", flags: gen_request_flags(), examples: ["gen estimate --modality video --provider google --model veo-3 --prompt \"Studio orbit\" --duration-sec 4"] },
+        CmdSpec {
+            path: "gen run", summary: "Run a generation job (dry-run unless --no-dry-run --allow-live-spend)",
+            flags: plus_flags(gen_request_flags().view_of(), [fv("--idempotency-db", "SQLite store for idempotency keys")]),
+            examples: ["gen run --modality image --prompt \"Product hero monolith\" --out receipt.json"],
+        },
+        CmdSpec {
+            path: "gen dialogue", summary: "Voice a multi-speaker dialogue script (dry-run by default)",
+            flags: [
+                fr("--script", "Dialogue script JSON"), fv("--cache", "SQLite line cache (default in-memory)"), fv("--out", "Write the dialogue report here"),
+                fv("--max-cost-cents", "Spend cap in cents"), fb("--dry-run", "Plan only (the default)"), fb("--no-dry-run", "Call the provider (needs --allow-live-spend)"),
+                fb("--allow-live-spend", "Opt in to paid calls"), fv("--vault", "Credential vault path"), fv("--archive-dir", "Archive raw provider responses here"),
+            ],
+            examples: ["gen dialogue --script script.json --out dialogue_report.json"],
+        },
+    ]
+}
+
+priv fn hybrid_flags() -> Vec<FlagSpec> {
+    [
+        fv("--spec", "Hybrid pipeline JSON (replaces the flags below)"), fv("--out", "Output MP4"), fv("--id", "Pipeline id"),
+        fv("--width", "Width px (default 1280)"), fv("--height", "Height px (default 720)"), fv("--fps", "Frame rate (default 24)"), fv("--duration-ms", "Length in ms (default 2000)"),
+        fv("--broll-id", "B-roll slot id"), fv("--modality", "B-roll modality (default video)"), fv("--provider", "B-roll provider"), fv("--model", "B-roll model"),
+        fv("--prompt", "B-roll prompt"), fv("--duration-sec", "B-roll seconds (default 4)"), fv("--fixture-broll", "Use this local clip instead of generating"),
+        fv("--film-template", "Fallback film template (default liquid_splash)"),
+        fb("--voice-enabled", "Add a voiceover"), fv("--voice-script", "Voiceover text (enables voice)"), fv("--voice-provider", "Voice provider (default elevenlabs)"),
+        fv("--voice-model", "Voice model"), fv("--voice-id", "Voice id"), fv("--fixture-audio", "Use this local audio instead of generating"),
+        fv("--overlay-template", "Overlay plate template (default lower_third_card)"), fv("--title", "Overlay title"), fv("--subtitle", "Overlay subtitle"),
+        fv("--badge", "Overlay badge"), fv("--kicker", "Overlay kicker"), fv("--metric-value", "Overlay metric value"), fv("--metric-label", "Overlay metric label"),
+        fv("--theme", "Overlay theme (default obsidian)"), fv("--mode", "Overlay mode dark|light"), fv("--overlay-x", "Overlay x px"), fv("--overlay-y", "Overlay y px"),
+        fv("--overlay-start", "Overlay start seconds"), fv("--overlay-end", "Overlay end seconds"),
+        fb("--no-dry-run", "Call providers (needs --allow-live-spend)"), fb("--allow-live-spend", "Opt in to paid calls"), fv("--max-cost-cents", "Spend cap in cents"),
+        fv("--receipt-dir", "Write generation receipts here"), fv("--vault", "Credential vault path"),
+        fv("--idempotency-key", "Deduplicate repeat runs"), fv("--idempotency-db", "SQLite store for idempotency keys"),
+    ]
+}
+
+priv fn hybrid_rows() -> Vec<CmdSpec> {
+    [
+        CmdSpec { path: "hybrid", summary: "Generated b-roll + voiceover + motion overlay in one MP4", examples: ["hybrid plan --prompt \"city at dusk\""] },
+        CmdSpec { path: "hybrid plan", summary: "Plan a hybrid pipeline without rendering or spending", flags: hybrid_flags(), examples: ["hybrid plan --prompt \"city at dusk\" --title Launch"] },
+        CmdSpec { path: "hybrid run", summary: "Run a hybrid pipeline (dry-run generation by default)", flags: hybrid_flags(), examples: ["hybrid run --prompt \"city at dusk\" --fixture-broll broll.mp4 --out promo.mp4"] },
+    ]
+}
+
+priv fn graph_rows() -> Vec<CmdSpec> {
+    [
+        CmdSpec { path: "graph", summary: "Cached render graphs: plan, run, prune", examples: ["graph plan --spec graph.json"] },
+        CmdSpec { path: "graph plan", summary: "Validate and topologically order a render graph", flags: [fr("--spec", "Render graph JSON")], examples: ["graph plan --spec graph.json"] },
+        CmdSpec { path: "graph run", summary: "Run a render graph with node caching", flags: [fr("--spec", "Render graph JSON"), fv("--cache-dir", "Cache directory (default .hollyblood-cache)")], examples: ["graph run --spec graph.json --cache-dir .hollyblood-cache"] },
+        CmdSpec {
+            path: "graph prune", summary: "Shrink a graph cache to a size cap (least recently used first)",
+            flags: [fr("--cache-dir", "Cache directory"), fv("--max-mb", "Size cap in MB"), fv("--max-bytes", "Size cap in bytes (wins over --max-mb)")],
+            examples: ["graph prune --cache-dir .hollyblood-cache --max-mb 512"],
+        },
+    ]
+}
+
+priv fn series_rows() -> Vec<CmdSpec> {
+    [
+        CmdSpec { path: "series", summary: "TransitionSeries: scenes, transitions and media layers", examples: ["series plan --spec series.json"] },
+        CmdSpec { path: "series plan", summary: "Compile a series to a timeline v2 without rendering", flags: [fr("--spec", "Series JSON")], examples: ["series plan --spec series.json"] },
+        CmdSpec { path: "series render", summary: "Render a series to MP4", flags: [fr("--spec", "Series JSON")], examples: ["series render --spec series.json"] },
+    ]
+}

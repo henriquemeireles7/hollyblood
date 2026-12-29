@@ -1,0 +1,144 @@
+namespace hollyblood.motion
+
+priv const BATCH_LEAK_CANARY: str = "sk-hbbatchleakcanary0123456789"
+
+/// Host env plus a provider key and a marker, with `HOLLYBLOOD_FFMPEG` pointing at a fake.
+/// The marker only reaches a child when the batch hands it an explicit (scrubbed) env.
+priv layer BatchLeakEnv(ffmpeg: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> std.Option<str> {
+        if name == "HOLLYBLOOD_FFMPEG" { return .Some(ffmpeg.clone()) }
+        if name == "OPENAI_API_KEY" { return .Some(BATCH_LEAK_CANARY) }
+        std.sys.Env.var(name)
+    }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
+        let picked = if name == "HOLLYBLOOD_FFMPEG" { ffmpeg.clone() } else if name == "OPENAI_API_KEY" { BATCH_LEAK_CANARY } else { return std.sys.Env.var_bytes(name) }
+        let b = std.bytes.of_str(picked)
+        .Some(std.bytes.Bytes.from_vec(move b))
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let out = std.sys.Env.vars_bytes()
+        out.push(batch_env_entry("OPENAI_API_KEY", BATCH_LEAK_CANARY))
+        out.push(batch_env_entry("HB_BATCH_ENV_MARK", "scrubbed-env-applied"))
+        out
+    }
+    fn arg(i: u64) -> std.Option<str> { std.sys.Env.arg(i) }
+    fn arg_bytes(i: u64) -> std.Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+priv fn batch_env_entry(k: str, v: str) -> std.sys.EnvEntryBytes {
+    let kb = std.bytes.of_str(k)
+    let vb = std.bytes.of_str(v)
+    std.sys.EnvEntryBytes { key: std.bytes.Bytes.from_vec(move kb), value: std.bytes.Bytes.from_vec(move vb) }
+}
+
+test "P11 batch encode children get a scrubbed env, never provider keys" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-batch-env-")?
+        defer { let _ = try td.close() }
+        // Fake ffmpeg: dumps its environment into the output file (the last argv entry).
+        let fake = std.path.join(td.path(), "ffmpeg")
+        let script = "#!/bin/sh\nfor a in \"$$@\"; do last=\"$$a\"; done\nenv > \"$$last\"\n"
+        std.sys.Fs.write_atomic(fake, std.bytes.of_str(script).view_of())?
+        let chmod = bloodkit.proc.ProcPolicy { allowed_bins: ["/bin/chmod"], timeout_ms: 10_000u64 }
+        let args: Vec<str> = ["755", fake.clone()]
+        assert bloodkit.proc.run_sandboxed(chmod, "/bin/chmod", args.view_of()).ok
+
+        let dir = std.path.join(td.path(), "cards")
+        let .Ok(rows) = parse_csv_rows("slug,title\nalpha,Alpha\nbeta,Beta") else { assert false; return }
+        let tmpl = "{\"kind\":\"plate\",\"output\":\"{{slug}}.mp4\",\"plate\":{\"template\":\"title_card\",\"title\":\"{{title}}\",\"width\":320,\"height\":180},\"fps\":2,\"duration_ms\":500}"
+        let ran = provide { BatchLeakEnv(fake) } { run_template_batch(tmpl, rows, dir, 2u64, false) }
+        let .Ok(report) = ran else { assert false; return }
+        assert report.ok && report.succeeded == 2u64
+        for r in report.results {
+            let dumped = std.sys.Fs.read_text(r.output_path)?
+            assert dumped.contains("HB_BATCH_ENV_MARK=scrubbed-env-applied")
+            assert !dumped.contains(BATCH_LEAK_CANARY)
+            assert !dumped.contains("OPENAI_API_KEY")
+        }
+    }
+}
+
+priv fn write_batch_fake_ffmpeg(dir: str, script: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let fake = std.path.join(dir, "ffmpeg")
+    std.sys.Fs.write_atomic(fake, std.bytes.of_str(script).view_of())?
+    let chmod = bloodkit.proc.ProcPolicy { allowed_bins: ["/bin/chmod"], timeout_ms: 10_000u64 }
+    let args: Vec<str> = ["755", fake.clone()]
+    assert bloodkit.proc.run_sandboxed(chmod, "/bin/chmod", args.view_of()).ok
+    fake
+}
+
+test "P11 batch rejects empty rows and reports partial plate failure in order" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-batch-partial-")?
+        defer { let _ = try td.close() }
+        let empty: Vec<MergeRow> = []
+        assert run_template_batch("{\"output\":\"{{slug}}.mp4\"}", empty, td.path(), 2u64, true).is_err()
+
+        let script = "#!/bin/sh\nfor a in \"$$@\"; do last=\"$$a\"; done\ncase \"$$last\" in */fail.mp4) echo plate-boom >&2; exit 3;; esac\nprintf 'ok-%s' \"$$HB_BATCH_ENV_MARK\" > \"$$last\"\n"
+        let fake = write_batch_fake_ffmpeg(td.path(), script)?
+        let dir = std.path.join(td.path(), "out")
+        let .Ok(rows) = parse_csv_rows("slug,title\nfirst,First\nfail,Fail\nsecond,Second\nthird,Third") else { assert false; return }
+        let tmpl = "{\"kind\":\"plate\",\"output\":\"{{slug}}.mp4\",\"plate\":{\"template\":\"title_card\",\"title\":\"{{title}}\",\"width\":320,\"height\":180},\"fps\":2,\"duration_ms\":500}"
+        let ran = provide { BatchLeakEnv(fake) } { run_template_batch(tmpl, rows, dir, 2u64, false) }
+        let .Ok(report) = ran else { assert false; return }
+        assert !report.ok && report.rows == 4u64 && report.succeeded == 3u64 && report.failed == 1u64
+        assert report.results[0u64].ok && report.results[0u64].row == 0u64
+        assert !report.results[1u64].ok && report.results[1u64].row == 1u64
+        assert report.results[1u64].error.contains("exit 3") && report.results[1u64].error.contains("plate-boom")
+        assert report.results[2u64].ok && report.results[2u64].row == 2u64
+        assert report.results[3u64].ok && report.results[3u64].row == 3u64
+        assert std.sys.Fs.read_text(report.results[0u64].output_path)? == "ok-scrubbed-env-applied"
+        assert !file_exists_ok(report.results[1u64].output_path)
+    }
+}
+
+test "P11 batch plate enforces concurrency cap and bench rolling + dry-run speed" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-batch-bench-")?
+        defer { let _ = try td.close() }
+        // Track peak concurrent fake ffmpeg workers using atomic mkdir lock + active dir.
+        let active_dir = std.path.join(td.path(), "active")
+        std.sys.Fs.make_dir_all(active_dir)?
+        let peak_file = std.path.join(td.path(), "peak.txt")
+        let lock_dir = std.path.join(td.path(), "lock")
+        let script = "#!/bin/sh\nfor a in \"$$@\"; do last=\"$$a\"; done\nme=\"${active_dir}/p_$$$$\"\n: > \"$$me\"\nwhile ! mkdir \"${lock_dir}\" 2>/dev/null; do :; done\nn=$$(ls -1 \"${active_dir}\" | wc -l)\np=0\nif [ -f \"${peak_file}\" ]; then p=$$(cat \"${peak_file}\"); fi\nif [ \"$$n\" -gt \"$$p\" ]; then echo \"$$n\" > \"${peak_file}\"; fi\nrmdir \"${lock_dir}\"\ncase \"$$last\" in */r0.mp4) sleep 0.24;; *) sleep 0.04;; esac\nrm -f \"$$me\"\necho ok > \"$$last\"\n"
+        let fake = write_batch_fake_ffmpeg(td.path(), script)?
+        let .Ok(rows) = parse_csv_rows("slug,title\nr0,Row0\nr1,Row1\nr2,Row2\nr3,Row3\nr4,Row4\nr5,Row5\nr6,Row6\nr7,Row7") else { assert false; return }
+        let tmpl = "{\"kind\":\"plate\",\"output\":\"{{slug}}.mp4\",\"plate\":{\"template\":\"title_card\",\"title\":\"{{title}}\",\"width\":320,\"height\":180},\"fps\":2,\"duration_ms\":500}"
+
+        let walls: Vec<u64> = []
+        let run_i: u64 = 0u64
+        while run_i < 3u64 {
+            let dir = std.path.join(td.path(), "run-${run_i}")
+            let _ = try std.sys.Fs.remove(peak_file)
+            let ran = provide { BatchLeakEnv(fake) } { run_template_batch(tmpl, rows.clone(), dir, 2u64, false) }
+            let .Ok(report) = ran else { assert false; return }
+            assert report.ok && report.succeeded == 8u64 && report.jobs == 2u64
+            let peak_txt = std.sys.Fs.read_text(peak_file)?
+            let peak_opt: Option<u64> = try std.num.parse_u64(peak_txt.trim())
+            let .Some(peak) = peak_opt else { assert false; return }
+            assert peak >= 1u64 && peak <= 2u64
+            walls.push(report.elapsed_ms)
+            run_i += 1u64
+        }
+
+        // Dry-run wrapper/prep overhead across 80 plate rows
+        let dry_rows: Vec<MergeRow> = Vec.with_capacity(80u64)
+        let di: u64 = 0u64
+        while di < 80u64 {
+            dry_rows.push(MergeRow { keys: ["slug", "title"], values: ["item-${di}", "Title Number ${di}"] })
+            di += 1u64
+        }
+        let dry_dir = std.path.join(td.path(), "dry-out")
+        let t_dry = std.sys.Clock.now()
+        let dry_iter: u64 = 0u64
+        while dry_iter < 5u64 {
+            let .Ok(dr) = run_template_batch(tmpl, dry_rows.clone(), dry_dir, 4u64, true) else { assert false; return }
+            assert dr.ok && dr.succeeded == 80u64
+            dry_iter += 1u64
+        }
+        let dry_us_per_run = (std.sys.Clock.now() - t_dry) / (5u64 * 1_000u64)
+        std.sys.Stdio.eprintln("BENCH P11_batch asymmetric8 w2 wall_ms=${walls[0u64]},${walls[1u64]},${walls[2u64]} | dry80_us=${dry_us_per_run}")
+    }
+}

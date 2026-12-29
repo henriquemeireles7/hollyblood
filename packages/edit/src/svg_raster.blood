@@ -1,0 +1,195 @@
+/// Batch SVG-to-PNG rasterization via a single sandboxed FFmpeg (`librsvg`) invocation,
+/// chunked at `MAX_SVG_RASTER_CHUNK` (32) files per process to amortize FFmpeg startup.
+namespace hollyblood.edit
+
+pub const MAX_SVG_RASTER_CHUNK: u64 = 32u64
+
+@inline
+priv fn map_video_label(rel: u64) -> str {
+    match rel {
+        0u64 => "0:v"
+        1u64 => "1:v"
+        2u64 => "2:v"
+        3u64 => "3:v"
+        4u64 => "4:v"
+        5u64 => "5:v"
+        6u64 => "6:v"
+        7u64 => "7:v"
+        8u64 => "8:v"
+        9u64 => "9:v"
+        10u64 => "10:v"
+        11u64 => "11:v"
+        12u64 => "12:v"
+        13u64 => "13:v"
+        14u64 => "14:v"
+        15u64 => "15:v"
+        16u64 => "16:v"
+        17u64 => "17:v"
+        18u64 => "18:v"
+        19u64 => "19:v"
+        20u64 => "20:v"
+        21u64 => "21:v"
+        22u64 => "22:v"
+        23u64 => "23:v"
+        24u64 => "24:v"
+        25u64 => "25:v"
+        26u64 => "26:v"
+        27u64 => "27:v"
+        28u64 => "28:v"
+        29u64 => "29:v"
+        30u64 => "30:v"
+        31u64 => "31:v"
+        _ => "${rel}:v"
+    }
+}
+
+/// Zero-allocation trimmed byte-slice comparison for path equality guards.
+priv fn eq_trimmed_str(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let al: u64 = 0u64
+    let ar = ab.len
+    while al < ar && ab[al] <= 32u8 { al += 1u64 }
+    while ar > al && ab[ar - 1u64] <= 32u8 { ar -= 1u64 }
+    let bl: u64 = 0u64
+    let br = bb.len
+    while bl < br && bb[bl] <= 32u8 { bl += 1u64 }
+    while br > bl && bb[br - 1u64] <= 32u8 { br -= 1u64 }
+    if ar - al != br - bl { return false }
+    std.bytes.eq(ab[al..ar], bb[bl..br])
+}
+
+/// Builds FFmpeg argv to rasterize `svg_paths[start..end]` to `png_paths[start..end]`
+/// in one FFmpeg process (`librsvg` decoder). Out-of-range bounds clamp safely to `[]`.
+pub fn build_svg_raster_chunk_args(
+    svg_paths: [str],
+    png_paths: [str],
+    start: u64,
+    end: u64,
+) -> Vec<str> {
+    let limit = std.num.min<u64>(svg_paths.len, png_paths.len)
+    let safe_end = std.num.min<u64>(end, limit)
+    if start >= safe_end { return [] }
+    let count = safe_end - start
+    let args: Vec<str> = Vec.with_capacity(3u64 + count * 7u64)
+    args.push("-y")
+    args.push("-loglevel")
+    args.push("error")
+    for svg in svg_paths[start..safe_end] {
+        args.push("-i")
+        args.push(svg.clone())
+    }
+    let rel: u64 = 0u64
+    for png in png_paths[start..safe_end] {
+        args.push("-map")
+        args.push(map_video_label(rel))
+        args.push("-frames:v")
+        args.push("1")
+        args.push(png.clone())
+        rel += 1u64
+    }
+    args
+}
+
+priv fn stat_regular_input(path: str) -> Result<std.sys.Stat, str> needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.stat(path)) else {
+        return .Err("svg file not found: ${path}")
+    }
+    if st.kind == .File { return .Ok(st) }
+    if st.kind == .Symlink {
+        let .Ok(target) = (try std.sys.Fs.resolve(path)) else {
+            return .Err("svg file not found: ${path}")
+        }
+        let .Ok(tst) = (try std.sys.Fs.stat(target)) else {
+            return .Err("svg file not found: ${path}")
+        }
+        if tst.kind == .File { return .Ok(tst) }
+    }
+    .Err("svg input must be a regular file: ${path}")
+}
+
+priv fn stats_distinct_file(src: std.sys.Stat, dst: std.sys.Stat, src_path: str, dst_path: str) -> bool needs { std.sys.Fs } {
+    if src.inode != 0u64 && dst.inode != 0u64 {
+        return src.dev != dst.dev || src.inode != dst.inode || src.inode_hi != dst.inode_hi
+    }
+    let .Ok(a) = (try std.sys.Fs.resolve(src_path)) else { return false }
+    let .Ok(b) = (try std.sys.Fs.resolve(dst_path)) else { return false }
+    a != b
+}
+
+priv fn validate_svg_raster_pair(svg: str, png: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !is_safe_media_path(svg) { return .Err("unsafe svg path: ${svg}") }
+    if !is_safe_media_path(png) { return .Err("unsafe png path: ${png}") }
+    if eq_trimmed_str(svg, png) { return .Err("svg and png path must differ: ${svg}") }
+    let src_stat = stat_regular_input(svg)?
+    match try std.sys.Fs.stat(png) {
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind is .NotFound { return .Ok(()) }
+            return .Err("unsafe png output: ${png}")
+        }
+        .Ok(dst_stat) => {
+            if dst_stat.kind != .File || !stats_distinct_file(src_stat, dst_stat, svg, png) {
+                return .Err("svg and png path must differ: ${svg}")
+            }
+            .Ok(())
+        }
+    }
+}
+
+priv fn rasterize_svg_chunk_with_policy(
+    policy: bloodkit.proc.ProcPolicy,
+    bin: str,
+    svg_paths: [str],
+    png_paths: [str],
+    start: u64,
+    end: u64,
+) -> Result<MediaCmdResult, str> needs { std.sys.Env, std.sys.Process } {
+    let args = build_svg_raster_chunk_args(svg_paths, png_paths, start, end)
+    let res = from_proc_result(bloodkit.proc.run_sandboxed(policy, bin, args.view_of()))
+    if !res.ok {
+        return .Err("ffmpeg svg rasterize failed: ${res.stderr.trim()} ${res.blocked_reason}".trim())
+    }
+    .Ok(res)
+}
+
+/// Rasterizes a batch of SVG files to PNG files using chunked single-process FFmpeg invocations
+/// (`MAX_SVG_RASTER_CHUNK` = 32 files per process).
+pub fn rasterize_svg_batch_to_png(
+    svg_paths: [str],
+    png_paths: [str],
+) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let n = svg_paths.len
+    if n != png_paths.len {
+        return .Err("svg_paths and png_paths length mismatch: ${n} vs ${png_paths.len}")
+    }
+    if n == 0u64 {
+        return .Err("svg_paths must not be empty")
+    }
+    let idx: u64 = 0u64
+    while idx < n {
+        validate_svg_raster_pair(svg_paths[idx], png_paths[idx])?
+        idx += 1u64
+    }
+    let bin = resolve_binary("ffmpeg", "/usr/bin/ffmpeg")
+    if bin.is_empty() { return .Err("ffmpeg svg rasterize failed: ffmpeg binary not found") }
+    if !is_existing_binary_file(bin) {
+        return .Err("ffmpeg svg rasterize failed: unsafe or missing ffmpeg binary: ${bin}")
+    }
+    let policy = make_media_proc_policy(bin, DEFAULT_FFMPEG_TIMEOUT_MS)
+    let pos: u64 = 0u64
+    let last_res = make_error_cmd("svg batch did not execute")
+    while pos < n {
+        let next = if pos + MAX_SVG_RASTER_CHUNK > n { n } else { pos + MAX_SVG_RASTER_CHUNK }
+        last_res = rasterize_svg_chunk_with_policy(policy, bin, svg_paths, png_paths, pos, next)?
+        pos = next
+    }
+    .Ok(last_res)
+}
+
+/// Convenience wrapper to rasterize one SVG file to a PNG file via sandboxed FFmpeg (`librsvg`).
+pub fn rasterize_svg_to_png(
+    svg_path: str,
+    png_path: str,
+) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    rasterize_svg_batch_to_png([svg_path.clone()], [png_path.clone()])
+}

@@ -1,0 +1,169 @@
+/// Hand-written JSON Schemas (draft 2020-12) for the edit spec kinds `timeline`, `timeline-v2`
+/// and `ad-kit`, plus decode-and-validate checks that mirror `edit export|export-v2|ad-kit --spec`
+/// without rendering. Parity tests in `spec_schema_tests.blood` prove schema and decoder agree.
+namespace hollyblood.edit
+
+pub const WORD_TOKEN_SCHEMA_DEF: str = r##""WordToken": {"type": "object", "required": ["text", "start_ms", "end_ms", "confidence", "is_filler"], "properties": {
+      "text": {"type": "string"},
+      "start_ms": {"$ref": "#/$defs/u64"},
+      "end_ms": {"$ref": "#/$defs/u64"},
+      "confidence": {"type": "number"},
+      "is_filler": {"type": "boolean"}
+    }}"##
+
+pub const AUDIO_LAYER_SCHEMA_DEF: str = r##""AudioLayer": {"type": "object", "required": ["source_path"], "properties": {
+      "id": {"type": "string"},
+      "source_path": {"type": "string"},
+      "offset_ms": {"$ref": "#/$defs/u64"},
+      "gain_db": {"type": "number"},
+      "duck_under_speech": {"type": "boolean"}
+    }}"##
+
+pub const CAPTION_TRACK_SCHEMA_DEF: str = r##""CaptionTrackSpec": {"type": "object", "properties": {
+      "enabled": {"type": "boolean"},
+      "preset": {"type": "string"},
+      "ass_path": {"type": "string"},
+      "words": {"type": "array", "items": {"$ref": "#/$defs/WordToken"}}
+    }}"##
+
+pub const EXPORT_SPEC_SCHEMA_DEF: str = r##""ExportSpec": {"type": "object", "required": ["output_path"], "properties": {
+      "output_path": {"type": "string"},
+      "aspect_ratio": {"type": "string"},
+      "fps": {"$ref": "#/$defs/u32"},
+      "crf": {"$ref": "#/$defs/u32"},
+      "preset": {"type": "string"},
+      "normalize_loudness": {"type": "boolean"},
+      "target_lufs": {"type": "number"},
+      "true_peak_dbtp": {"type": "number"},
+      "lra": {"type": "number"},
+      "enforce_upscale_cap": {"type": "boolean"},
+      "otel_log_path": {"type": "string"}
+    }}"##
+
+pub const TRANSITION_SPEC_SCHEMA_DEF: str = r##""TransitionSpec": {"type": "object", "properties": {
+      "kind": {"type": "string"},
+      "duration_ms": {"$ref": "#/$defs/u64"},
+      "audio_crossfade": {"type": "boolean"}
+    }}"##
+
+priv const TIMELINE_CLIP_SCHEMA_DEF: str = r##""TimelineClip": {"type": "object", "required": ["source_path"], "properties": {
+      "id": {"type": "string"},
+      "source_path": {"type": "string"},
+      "start_ms": {"$ref": "#/$defs/u64"},
+      "end_ms": {"$ref": "#/$defs/u64"},
+      "speed": {"type": "number"},
+      "mute": {"type": "boolean"}
+    }}"##
+
+priv const TIMELINE_SPEC_SCHEMA_DEF: str = r##""TimelineSpec": {"type": "object", "required": ["export"], "properties": {
+      "schema_version": {"type": "string"},
+      "id": {"type": "string"},
+      "title": {"type": "string"},
+      "clips": {"type": "array", "items": {"$ref": "#/$defs/TimelineClip"}},
+      "audio_layers": {"type": "array", "items": {"$ref": "#/$defs/AudioLayer"}},
+      "captions": {"$ref": "#/$defs/CaptionTrackSpec"},
+      "export": {"$ref": "#/$defs/ExportSpec"}
+    }}"##
+
+priv const MATTE_SPEC_SCHEMA_DEF: str = r##""MatteSpec": {"type": "object", "properties": {
+      "mode": {"type": "string"},
+      "source_path": {"type": "string"},
+      "start_ms": {"$ref": "#/$defs/u64"},
+      "end_ms": {"$ref": "#/$defs/u64"},
+      "invert": {"type": "boolean"}
+    }}"##
+
+priv const TRACK_CLIP_SCHEMA_DEF: str = r##""TrackClip": {"type": "object", "required": ["source_path"], "properties": {
+      "id": {"type": "string"},
+      "source_path": {"type": "string"},
+      "kind": {"type": "string"},
+      "timeline_start_ms": {"$ref": "#/$defs/u64"},
+      "source_start_ms": {"$ref": "#/$defs/u64"},
+      "source_end_ms": {"$ref": "#/$defs/u64"},
+      "duration_ms": {"$ref": "#/$defs/u64"},
+      "x": {"$ref": "#/$defs/i32"},
+      "y": {"$ref": "#/$defs/i32"},
+      "width": {"$ref": "#/$defs/u32"},
+      "height": {"$ref": "#/$defs/u32"},
+      "opacity": {"type": "number"},
+      "fit_mode": {"type": "string"},
+      "speed": {"type": "number"},
+      "mute": {"type": "boolean"},
+      "transition_in": {"$ref": "#/$defs/TransitionSpec"},
+      "matte": {"$ref": "#/$defs/MatteSpec"}
+    }}"##
+
+priv const VIDEO_TRACK_SCHEMA_DEF: str = r##""VideoTrack": {"type": "object", "properties": {
+      "id": {"type": "string"},
+      "z_index": {"$ref": "#/$defs/i32"},
+      "clips": {"type": "array", "items": {"$ref": "#/$defs/TrackClip"}}
+    }}"##
+
+priv const TIMELINE_V2_SPEC_SCHEMA_DEF: str = r##""TimelineV2Spec": {"type": "object", "required": ["export"], "properties": {
+      "schema_version": {"type": "string"},
+      "id": {"type": "string"},
+      "title": {"type": "string"},
+      "width": {"$ref": "#/$defs/u32"},
+      "height": {"$ref": "#/$defs/u32"},
+      "fps": {"$ref": "#/$defs/u32"},
+      "tracks": {"type": "array", "items": {"$ref": "#/$defs/VideoTrack"}},
+      "audio_layers": {"type": "array", "items": {"$ref": "#/$defs/AudioLayer"}},
+      "captions": {"$ref": "#/$defs/CaptionTrackSpec"},
+      "export": {"$ref": "#/$defs/ExportSpec"},
+      "emit_progress_ndjson": {"type": "boolean"}
+    }}"##
+
+priv const AD_KIT_SPEC_SCHEMA_DEF: str = r##""AdKitSpec": {"type": "object", "required": ["input_path", "output_dir"], "properties": {
+      "input_path": {"type": "string"},
+      "output_dir": {"type": "string"},
+      "base_name": {"type": "string"},
+      "ratios": {"type": "array", "items": {"type": "string"}},
+      "words": {"type": "array", "items": {"$ref": "#/$defs/WordToken"}},
+      "caption_preset": {"type": "string"},
+      "normalize_loudness": {"type": "boolean"},
+      "target_lufs": {"type": "number"},
+      "fps": {"$ref": "#/$defs/u32"},
+      "crf": {"$ref": "#/$defs/u32"},
+      "preset": {"type": "string"},
+      "draw_safe_zone_guide": {"type": "boolean"},
+      "beat_music_path": {"type": "string"},
+      "duck_music": {"type": "boolean"}
+    }}"##
+
+/// JSON Schema for `hollyblood.timeline.v1` (`edit export --spec`).
+pub fn timeline_json_schema() -> str {
+    let defs = [TIMELINE_SPEC_SCHEMA_DEF, TIMELINE_CLIP_SCHEMA_DEF, AUDIO_LAYER_SCHEMA_DEF, CAPTION_TRACK_SCHEMA_DEF, WORD_TOKEN_SCHEMA_DEF, EXPORT_SPEC_SCHEMA_DEF]
+    hollyblood.core.spec_schema_doc("timeline", "hollyblood.timeline.v1 (edit export --spec)", "TimelineSpec", defs)
+}
+
+/// JSON Schema for `hollyblood.timeline.v2` (`edit export-v2 --spec`).
+pub fn timeline_v2_json_schema() -> str {
+    let defs = [
+        TIMELINE_V2_SPEC_SCHEMA_DEF, VIDEO_TRACK_SCHEMA_DEF, TRACK_CLIP_SCHEMA_DEF, TRANSITION_SPEC_SCHEMA_DEF, MATTE_SPEC_SCHEMA_DEF,
+        AUDIO_LAYER_SCHEMA_DEF, CAPTION_TRACK_SCHEMA_DEF, WORD_TOKEN_SCHEMA_DEF, EXPORT_SPEC_SCHEMA_DEF,
+    ]
+    hollyblood.core.spec_schema_doc("timeline-v2", "hollyblood.timeline.v2 (edit export-v2 --spec)", "TimelineV2Spec", defs)
+}
+
+/// JSON Schema for the ad-kit job (`edit ad-kit --spec`).
+pub fn ad_kit_json_schema() -> str {
+    hollyblood.core.spec_schema_doc("ad-kit", "ad kit job (edit ad-kit --spec)", "AdKitSpec", [AD_KIT_SPEC_SCHEMA_DEF, WORD_TOKEN_SCHEMA_DEF])
+}
+
+/// Decodes and validates a v1 timeline exactly as `edit export --spec` does, without rendering.
+pub fn check_timeline_spec(raw: str) -> Result<bool, str> {
+    let spec = hollyblood.core.decode_spec<TimelineSpec>(raw)?
+    validate_timeline(spec)
+}
+
+/// Decodes and validates a v2 timeline exactly as `edit export-v2 --spec` does, without rendering.
+pub fn check_timeline_v2_spec(raw: str) -> Result<bool, str> {
+    let spec = hollyblood.core.decode_spec<TimelineV2Spec>(raw)?
+    validate_timeline_v2(spec)
+}
+
+/// Decodes and validates an ad-kit job exactly as `edit ad-kit --spec` does, without rendering.
+pub fn check_ad_kit_spec(raw: str) -> Result<bool, str> {
+    let spec = hollyblood.core.decode_spec<AdKitSpec>(raw)?
+    validate_ad_kit_spec(spec)
+}

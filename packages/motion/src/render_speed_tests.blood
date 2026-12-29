@@ -1,0 +1,322 @@
+namespace hollyblood.motion
+
+priv const PIPE_LEAK_CANARY: str = "sk-hbpipeleakcanary0123456789"
+
+/// Host env with `HOLLYBLOOD_FFMPEG` pointing at a fake and a provider key that must not leak.
+priv layer PipeFakeFfmpegEnv(ffmpeg: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> std.Option<str> {
+        if name == "HOLLYBLOOD_FFMPEG" { return .Some(ffmpeg.clone()) }
+        if name == "OPENAI_API_KEY" { return .Some(PIPE_LEAK_CANARY) }
+        std.sys.Env.var(name)
+    }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
+        let picked = if name == "HOLLYBLOOD_FFMPEG" { ffmpeg.clone() } else if name == "OPENAI_API_KEY" { PIPE_LEAK_CANARY } else { return std.sys.Env.var_bytes(name) }
+        let b = std.bytes.of_str(picked)
+        .Some(std.bytes.Bytes.from_vec(move b))
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let out = std.sys.Env.vars_bytes()
+        let kb = std.bytes.of_str("OPENAI_API_KEY")
+        let vb = std.bytes.of_str(PIPE_LEAK_CANARY)
+        out.push(std.sys.EnvEntryBytes { key: std.bytes.Bytes.from_vec(move kb), value: std.bytes.Bytes.from_vec(move vb) })
+        out
+    }
+    fn arg(i: u64) -> std.Option<str> { std.sys.Env.arg(i) }
+    fn arg_bytes(i: u64) -> std.Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+priv fn write_fake_ffmpeg(dir: str, body: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let fake = std.path.join(dir, "ffmpeg")
+    std.sys.Fs.write_atomic(fake, std.bytes.of_str("#!/bin/sh\n${body}").view_of())?
+    let chmod = bloodkit.proc.ProcPolicy { allowed_bins: ["/bin/chmod"], timeout_ms: 10_000u64 }
+    let args: Vec<str> = ["755", fake.clone()]
+    assert bloodkit.proc.run_sandboxed(chmod, "/bin/chmod", args.view_of()).ok
+    fake
+}
+
+priv fn pipe_test_spec() -> MotionSceneSpec {
+    MotionSceneSpec {
+        template: "trailer", title: "PIPE", width: 320u32, height: 180u32, fps: 10u32, duration_ms: 1000u64,
+    }
+}
+
+test "motion render streams frames to ffmpeg stdin byte-identical to the temp-file encode" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-motion-pipe-")?
+        defer { let _ = try td.close() }
+        let spec = pipe_test_spec()
+        let piped = std.path.join(td.path(), "piped.mp4")
+        let .Ok(res) = render_motion_mp4(spec, piped) else { assert false; return }
+        assert res.frame_count == 10u64 && res.width == 320u32 && res.height == 180u32 && res.fps == 10u32
+
+        let .Ok(tmpl) = parse_motion_template(spec.template) else { assert false; return }
+        let raw = std.path.join(td.path(), "frames.rgb24")
+        let filed = std.path.join(td.path(), "filed.mp4")
+        let .Ok(ffmpeg_bin) = resolve_ffmpeg_bin() else { assert false; return }
+        assert stream_rgb24_frames_to_file(spec, tmpl, 10u64, raw).is_ok()
+        assert encode_raw_rgb24_with_ffmpeg(ffmpeg_bin, raw, filed, spec, hollyblood.core.RenderQuality.Final).is_ok()
+        assert std.sys.Fs.read(piped)? == std.sys.Fs.read(filed)?
+    }
+}
+
+test "motion render pipe: encoder gets a scrubbed env and a dying encoder fails fast with its stderr" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-motion-pipe-fake-")?
+        defer { let _ = try td.close() }
+        let dumper = write_fake_ffmpeg(td.path(), "for a in \"$$@\"; do last=\"$$a\"; done\ncat >/dev/null\nenv > \"$$last\"\n")?
+        let out = std.path.join(td.path(), "env.mp4")
+        let ran = provide { PipeFakeFfmpegEnv(dumper) } { render_motion_mp4(pipe_test_spec(), out) }
+        assert ran.is_ok()
+        let dumped = std.sys.Fs.read_text(out)?
+        assert dumped.contains("PATH=")
+        assert !dumped.contains(PIPE_LEAK_CANARY)
+
+        let sub = std.path.join(td.path(), "dying")
+        std.sys.Fs.make_dir_all(sub)?
+        let dying = write_fake_ffmpeg(sub, "echo encoder-exploded >&2\nexit 3\n")?
+        let failed = provide { PipeFakeFfmpegEnv(dying) } { render_motion_mp4(pipe_test_spec(), std.path.join(td.path(), "dead.mp4")) }
+        let .Err(msg) = failed else { assert false; return }
+        assert msg.contains("encoder-exploded")
+    }
+}
+
+/// The original per-pixel push gradient, kept as the parity oracle for the row-copy version.
+priv fn reference_gradient_v(width: u32, height: u32, top_lin: Rgb, bot_lin: Rgb) -> Vec<u8> {
+    let rgba = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)
+    let denom = if height <= 1u32 { 1.0f32 } else { (height - 1u32).to_f32() }
+    let y: u64 = 0u64
+    while y < height.to_u64() {
+        let col = rgba_from_linear(lerp_linear_rgb(top_lin, bot_lin, y.to_f32() / denom), 1.0f32)
+        let x: u64 = 0u64
+        while x < width.to_u64() {
+            rgba.push(col.r)
+            rgba.push(col.g)
+            rgba.push(col.b)
+            rgba.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    rgba
+}
+
+test "row-copy vertical gradient is byte-identical to the per-pixel gradient" {
+    let pal = palette_from_spec(MotionSceneSpec { bg_hex: "#0B0F1A", accent_hex: "#FF3B5C" })
+    let dims: [(u32, u32); 4] = [(1u32, 1u32), (3u32, 2u32), (64u32, 64u32), (108u32, 1920u32)]
+    for d in dims {
+        let (w, h) = d
+        let fb = FrameBuffer.new_gradient_v(w, h, pal.bg_top, pal.accent)
+        assert fb.width == w && fb.height == h
+        assert fb.rgba == reference_gradient_v(w, h, pal.bg_top, pal.accent)
+    }
+}
+
+priv fn ref_inside_rounded_rect(px: i32, py: i32, x: i32, y: i32, w: i32, h: i32, r: i32) -> bool {
+    let lx = px - x
+    let ly = py - y
+    let dx = if lx < r { r - lx } else if lx >= w - r { lx - (w - r - 1i32) } else { 0i32 }
+    let dy = if ly < r { r - ly } else if ly >= h - r { ly - (h - r - 1i32) } else { 0i32 }
+    if dx == 0i32 || dy == 0i32 { return true }
+    dx * dx + dy * dy <= r * r
+}
+
+priv fn ref_fill_rounded_rect(mut fb: FrameBuffer, x: i32, y: i32, w: i32, h: i32, radius: i32, c: Rgba8) {
+    if w <= 0i32 || h <= 0i32 || c.a == 0u8 { return }
+    let max_r = if w < h { w / 2i32 } else { h / 2i32 }
+    let r = if radius < 0i32 { 0i32 } else if radius > max_r { max_r } else { radius }
+    let py = y
+    while py < y + h {
+        let px = x
+        while px < x + w {
+            if r == 0i32 || ref_inside_rounded_rect(px, py, x, y, w, h, r) {
+                blend_pixel(mut fb, px, py, c)
+            }
+            px += 1i32
+        }
+        py += 1i32
+    }
+}
+
+priv fn ref_fill_gradient_h(mut fb: FrameBuffer, x: i32, y: i32, w: i32, h: i32, left_lin: Rgb, right_lin: Rgb) {
+    if w <= 0i32 || h <= 0i32 { return }
+    let denom = if w <= 1i32 { 1.0f32 } else { (w - 1i32).to_f32() }
+    let px = x
+    while px < x + w {
+        let col = rgba_from_linear(lerp_linear_rgb(left_lin, right_lin, (px - x).to_f32() / denom), 1.0f32)
+        let py = y
+        while py < y + h {
+            blend_pixel(mut fb, px, py, col)
+            py += 1i32
+        }
+        px += 1i32
+    }
+}
+
+test "scanline FrameBuffer.new, fill_rect, fill_rounded_rect, and fill_gradient_h match per-pixel oracles bit-for-bit" {
+    let left = Rgb.new(0.05f32, 0.12f32, 0.35f32)
+    let right = Rgb.new(0.92f32, 0.24f32, 0.41f32)
+    let bg = Rgba8.new(13u8, 27u8, 41u8, 128u8)
+    let fb_fast = FrameBuffer.new(63u32, 47u32, bg)
+    let fb_ref = FrameBuffer.new(63u32, 47u32, bg)
+    assert fb_fast.rgba[0u64] == 13u8 && fb_fast.rgba[3u64] == 128u8
+
+    // Horizontal gradient: clipped negative coords + single-row edge
+    fill_gradient_h(mut fb_fast, -4i32, -2i32, 70i32, 50i32, left, right)
+    ref_fill_gradient_h(mut fb_ref, -4i32, -2i32, 70i32, 50i32, left, right)
+    assert fb_fast.rgba == fb_ref.rgba
+
+    fill_gradient_h(mut fb_fast, 5i32, 10i32, 40i32, 1i32, right, left)
+    ref_fill_gradient_h(mut fb_ref, 5i32, 10i32, 40i32, 1i32, right, left)
+    assert fb_fast.rgba == fb_ref.rgba
+
+    // Rounded rects across odd/even sizes, tiny/max radii, clipped coords, opaque & translucent alpha
+    let radii: [i32; 6] = [0i32, 1i32, 2i32, 5i32, 12i32, 99i32]
+    for rad in radii {
+        fill_rounded_rect(mut fb_fast, -5i32, -3i32, 21i32, 18i32, rad, Rgba8.new(240u8, 60u8, 90u8, 255u8))
+        ref_fill_rounded_rect(mut fb_ref, -5i32, -3i32, 21i32, 18i32, rad, Rgba8.new(240u8, 60u8, 90u8, 255u8))
+        assert fb_fast.rgba == fb_ref.rgba
+
+        fill_rounded_rect(mut fb_fast, 12i32, 8i32, 22i32, 17i32, rad, Rgba8.new(40u8, 120u8, 250u8, 180u8))
+        ref_fill_rounded_rect(mut fb_ref, 12i32, 8i32, 22i32, 17i32, rad, Rgba8.new(40u8, 120u8, 250u8, 180u8))
+        assert fb_fast.rgba == fb_ref.rgba
+
+        fill_rounded_rect(mut fb_fast, 50i32, 35i32, 20i32, 20i32, rad, Rgba8.new(10u8, 230u8, 100u8, 255u8))
+        ref_fill_rounded_rect(mut fb_ref, 50i32, 35i32, 20i32, 20i32, rad, Rgba8.new(10u8, 230u8, 100u8, 255u8))
+        assert fb_fast.rgba == fb_ref.rgba
+    }
+
+    // Offscreen clipped no-ops must not panic or mutate
+    let snap = fb_fast.rgba.clone()
+    fill_rect(mut fb_fast, -50i32, -50i32, 10i32, 10i32, Rgba8.new(1u8, 2u8, 3u8, 255u8))
+    fill_rounded_rect(mut fb_fast, 200i32, 200i32, 10i32, 10i32, 4i32, Rgba8.new(1u8, 2u8, 3u8, 255u8))
+    fill_gradient_h(mut fb_fast, -20i32, 0i32, 10i32, 10i32, left, right)
+    assert fb_fast.rgba == snap
+}
+
+/// Original per-pixel `fill_circle` oracle for bit-exact RGBA8 parity tests.
+priv fn ref_fill_circle(mut fb: FrameBuffer, cx: i32, cy: i32, r: i32, c: Rgba8) {
+    if r <= 0i32 || c.a == 0u8 { return }
+    let (x0, y0, x1, y1) = clamp_rect_bounds(fb.width, fb.height, cx - r, cy - r, r * 2i32 + 1i32, r * 2i32 + 1i32)
+    let r2 = r * r
+    let py = y0
+    while py < y1 {
+        let dy = py - cy
+        let rem = r2 - dy * dy
+        if rem >= 0i32 {
+            let span = std.f64.sqrt(rem.to_f64()).to_i32()
+            let sx0 = if cx - span > x0 { cx - span } else { x0 }
+            let sx1 = if cx + span + 1i32 < x1 { cx + span + 1i32 } else { x1 }
+            let px = sx0
+            while px < sx1 {
+                blend_pixel(mut fb, px, py, c)
+                px += 1i32
+            }
+        }
+        py += 1i32
+    }
+}
+
+/// Original per-step circle-stamping `draw_line` oracle for bit-exact RGBA8 parity tests.
+priv fn ref_draw_line(mut fb: FrameBuffer, x0: i32, y0: i32, x1: i32, y1: i32, thickness: i32, c: Rgba8) {
+    if c.a == 0u8 { return }
+    let rad = if thickness <= 1i32 { 0i32 } else { thickness / 2i32 }
+    let dx = (x1 - x0).abs()
+    let dy = (y1 - y0).abs()
+    let steps = if dx >= dy { dx } else { dy }
+    if steps == 0i32 {
+        if rad == 0i32 { blend_pixel(mut fb, x0, y0, c) } else { ref_fill_circle(mut fb, x0, y0, rad, c) }
+        return
+    }
+    let i: i32 = 0i32
+    while i <= steps {
+        let px = x0 + ((x1 - x0) * i) / steps
+        let py = y0 + ((y1 - y0) * i) / steps
+        if rad == 0i32 { blend_pixel(mut fb, px, py, c) } else { ref_fill_circle(mut fb, px, py, rad, c) }
+        i += 1i32
+    }
+}
+
+priv fn parity_xorshift64(s: u64) -> u64 {
+    let x = s ^ (s << 13u64)
+    let y = x ^ (x >> 7u64)
+    y ^ (y << 17u64)
+}
+
+test "scanline fill_circle matches per-pixel oracle bit-for-bit across radii, alpha, and clipping" {
+    let pal = palette_from_spec(MotionSceneSpec { bg_hex: "#0B0F1A", accent_hex: "#FF3B5C" })
+    let fb_fast = FrameBuffer.new_gradient_v(128u32, 96u32, pal.bg_top, pal.bg_bot)
+    let fb_ref = FrameBuffer.new_gradient_v(128u32, 96u32, pal.bg_top, pal.bg_bot)
+
+    // Tiny circles r = 0..7 (zero-alloc direct path) plus threshold r = 8, 9, 15, 36
+    let radii: [i32; 12] = [0i32, 1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32, 9i32, 15i32, 36i32]
+    let alphas: [u8; 4] = [0u8, 28u8, 128u8, 255u8]
+    for rad in radii {
+        for a in alphas {
+            let col = Rgba8.new(235u8, 72u8, 114u8, a)
+            // Centered, clipped top-left, clipped single-row bottom edge, and fully offscreen
+            fill_circle(mut fb_fast, 64i32, 48i32, rad, col)
+            ref_fill_circle(mut fb_ref, 64i32, 48i32, rad, col)
+            fill_circle(mut fb_fast, -2i32, -3i32, rad, col)
+            ref_fill_circle(mut fb_ref, -2i32, -3i32, rad, col)
+            fill_circle(mut fb_fast, 40i32, 95i32 + rad, rad, col)
+            ref_fill_circle(mut fb_ref, 40i32, 95i32 + rad, rad, col)
+            fill_circle(mut fb_fast, 127i32 + rad, 20i32, rad, col)
+            ref_fill_circle(mut fb_ref, 127i32 + rad, 20i32, rad, col)
+            fill_circle(mut fb_fast, -80i32, 40i32, rad, col)
+            ref_fill_circle(mut fb_ref, -80i32, 40i32, rad, col)
+        }
+    }
+    assert fb_fast.rgba == fb_ref.rgba
+    assert hollyblood.core.sha256_bytes_hex(fb_fast.rgba.view_of()) == hollyblood.core.sha256_bytes_hex(fb_ref.rgba.view_of())
+}
+
+test "single-pass opaque draw_line and translucent draw_line match stamping oracle bit-for-bit" {
+    let pal = palette_from_spec(MotionSceneSpec { bg_hex: "#101828", accent_hex: "#F43F5E" })
+    let fb_fast = FrameBuffer.new_gradient_v(160u32, 120u32, pal.bg_top, pal.bg_bot)
+    let fb_ref = FrameBuffer.new_gradient_v(160u32, 120u32, pal.bg_top, pal.bg_bot)
+
+    // Deterministic edge cases: zero-length, horizontal, vertical, steep/shallow, clipped, offscreen
+    let fixed: [(i32, i32, i32, i32, i32, u8); 10] = [
+        (40i32, 40i32, 40i32, 40i32, 12i32, 255u8),
+        (10i32, 20i32, 150i32, 20i32, 18i32, 255u8),
+        (80i32, -15i32, 80i32, 135i32, 24i32, 255u8),
+        (-25i32, -10i32, 185i32, 130i32, 30i32, 255u8),
+        (170i32, -5i32, -10i32, 125i32, 50i32, 255u8),
+        (5i32, 5i32, 8i32, 115i32, 20i32, 255u8),
+        (5i32, 110i32, 155i32, 108i32, 2i32, 255u8),
+        (-100i32, -100i32, -60i32, -60i32, 16i32, 255u8),
+        (20i32, 30i32, 140i32, 90i32, 14i32, 77u8),
+        (120i32, 15i32, 30i32, 105i32, 1i32, 180u8),
+    ]
+    for seg in fixed {
+        let (x0, y0, x1, y1, thick, a) = seg
+        let c = Rgba8.new(250u8, 80u8, 120u8, a)
+        draw_line(mut fb_fast, x0, y0, x1, y1, thick, c)
+        ref_draw_line(mut fb_ref, x0, y0, x1, y1, thick, c)
+        assert fb_fast.rgba == fb_ref.rgba
+    }
+
+    // Randomized edge-case fuzz across arbitrary angles, clipped endpoints, and rad = 1..50
+    let state: u64 = 0xD1B54A32D192ED03u64
+    let k: i32 = 0i32
+    while k < 96i32 {
+        state = parity_xorshift64(state)
+        let x0 = (state % 240u64).to_i32() - 40i32
+        state = parity_xorshift64(state)
+        let y0 = (state % 200u64).to_i32() - 40i32
+        state = parity_xorshift64(state)
+        let x1 = (state % 240u64).to_i32() - 40i32
+        state = parity_xorshift64(state)
+        let y1 = (state % 200u64).to_i32() - 40i32
+        let rad = 1i32 + (k * 50i32) / 96i32
+        let thick = rad * 2i32 + (k % 2i32)
+        let alpha = if k % 5i32 == 0i32 { 64u8 } else { 255u8 }
+        let col = Rgba8.new(((k * 41i32) % 256i32).to_u8(), ((k * 83i32) % 256i32).to_u8(), ((k * 29i32) % 256i32).to_u8(), alpha)
+        draw_line(mut fb_fast, x0, y0, x1, y1, thick, col)
+        ref_draw_line(mut fb_ref, x0, y0, x1, y1, thick, col)
+        assert fb_fast.rgba == fb_ref.rgba
+        k += 1i32
+    }
+    assert hollyblood.core.sha256_bytes_hex(fb_fast.rgba.view_of()) == hollyblood.core.sha256_bytes_hex(fb_ref.rgba.view_of())
+}

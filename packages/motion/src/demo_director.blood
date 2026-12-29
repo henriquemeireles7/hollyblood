@@ -1,0 +1,135 @@
+/// Pointer coordinates are fractions of the uncropped recording. Times refer to source PTS.
+namespace hollyblood.motion
+
+@derive(std.Json, Eq, Show)
+pub struct PointerEvent {
+    pub at_ms: u64
+    pub x: f64 = 0.5
+    pub y: f64 = 0.5
+    pub kind: str = "move"
+    pub key: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DemoDirectorSpec {
+    pub events: Vec<PointerEvent> = []
+    pub aspect_ratio: str = "16:9"
+    pub zoom_scale: f64 = 1.8
+    pub dwell_ms: u64 = 800u64
+    pub motion_blur_shutter: u32 = 120u32
+    pub window_radius_px: u32 = 24u32
+    pub wallpaper_preset: str = "obsidian"
+    pub fps: u32 = 30u32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ZoomWindow {
+    pub start_ms: u64
+    pub release_ms: u64
+    pub x: f64
+    pub y: f64
+}
+
+priv fn check_demo_event(e: PointerEvent, last: u64, duration: u64) -> Result<bool, str> {
+    if e.at_ms < last || e.at_ms >= duration { return .Err("events must be ordered within recording") }
+    if !(e.x >= 0.0 && e.x <= 1.0 && e.y >= 0.0 && e.y <= 1.0) { return .Err("expected normalized pointer coordinates") }
+    match e.kind {
+        "move" | "click" => .Ok(true)
+        "key" => if e.key.is_empty() || e.key.len() > 32u64 { .Err("expected a short shortcut label") } else { .Ok(true) }
+        _ => .Err("unknown pointer event")
+    }
+}
+
+priv fn check_demo_spec(s: DemoDirectorSpec, duration: u64) -> Result<bool, str> {
+    if s.events.is_empty() || s.events.len() > 20000u64 { return .Err("expected 1..20000 pointer events") }
+    if duration == 0u64 || duration > 600000u64 { return .Err("expected a recording up to ten minutes") }
+    if s.aspect_ratio != "16:9" && s.aspect_ratio != "9:16" { return .Err("unsupported aspect ratio") }
+    if !(s.zoom_scale >= 1.6 && s.zoom_scale <= 2.4) { return .Err("zoom outside 1.6..2.4") }
+    check_demo_camera(s)
+}
+
+priv fn check_demo_camera(s: DemoDirectorSpec) -> Result<bool, str> {
+    if s.fps < 12u32 || s.fps > 60u32 { return .Err("fps outside 12..60") }
+    if s.dwell_ms < 200u64 || s.dwell_ms > 5000u64 { return .Err("dwell outside 200..5000 ms") }
+    if s.motion_blur_shutter > 360u32 || s.window_radius_px > 96u32 { return .Err("invalid shutter angle or radius") }
+    let _ = resolve_plate_theme(s.wallpaper_preset, "dark")?
+    .Ok(true)
+}
+
+/// Consecutive clicks within one target extend the dwell. Moving focus interrupts the previous zoom.
+pub fn demo_windows(s: DemoDirectorSpec, duration: u64) -> Result<Vec<ZoomWindow>, str> {
+    let _ = check_demo_spec(s, duration)?
+    let windows: Vec<ZoomWindow> = []
+    let last = 0u64
+    for e in s.events {
+        let _ = check_demo_event(e, last, duration)?
+        last = e.at_ms
+        if e.kind != "click" { continue }
+        let start = if e.at_ms > 320u64 { e.at_ms - 320u64 } else { 0u64 }
+        let end = e.at_ms + s.dwell_ms
+        if extend_demo_window(mut windows, e, start, end) { continue }
+        if windows.len() >= 64u64 { return .Err("split recordings with more than 64 zoom regions") }
+        windows.push(ZoomWindow { start_ms: start, release_ms: end, x: e.x, y: e.y })
+    }
+    .Ok(windows)
+}
+
+priv fn extend_demo_window(mut windows: Vec<ZoomWindow>, e: PointerEvent, start: u64, end: u64) -> bool {
+    if !windows.is_empty() {
+        let i = windows.len() - 1u64
+        let w = windows[i]
+        if start > w.release_ms { return false }
+        if (w.x - e.x).abs() < 0.06 && (w.y - e.y).abs() < 0.06 {
+            windows[i].release_ms = end
+            return true
+        }
+        windows[i].release_ms = start
+    }
+    false
+}
+
+/// Critically damped unit step, 18 rad/s. FFmpeg evaluates this directly at output PTS.
+priv fn camera_step(t: str, ms: u64) -> str {
+    let d = "max(0,(${t}-${ms}/1000)*18)"
+    "(1-(1+${d})*exp(-${d}))"
+}
+
+pub fn camera_curve(windows: [ZoomWindow], t: str, axis: str, scale: f64) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str(if axis == "z" { "1" } else { "0.5" })
+    for w in windows {
+        let delta = match axis {
+            "x" => w.x - 0.5
+            "y" => w.y - 0.5
+            _ => scale - 1.0
+        }
+        if delta == 0.0 { continue }
+        let a = camera_step(t, w.start_ms)
+        let b = camera_step(t, w.release_ms)
+        out.push_str("+(${delta})*(${a}-${b})")
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "1" }
+}
+
+pub fn demo_size(s: DemoDirectorSpec) -> (u32, u32) {
+    if s.aspect_ratio == "9:16" { (1080u32, 1920u32) } else { (1920u32, 1080u32) }
+}
+
+/// The SVG covers only the outer frame. A rounded, even-odd cutout reveals the recording.
+pub fn demo_bezel(s: DemoDirectorSpec) -> Result<str, str> {
+    let (_, p, _) = resolve_plate_theme(s.wallpaper_preset, "dark")?
+    let (w, h) = demo_size(s)
+    let r = s.window_radius_px
+    let x = w - 60u32
+    let y = h - 60u32
+    if r > 96u32 { return .Err("invalid bezel radius") }
+    let hole = "M${60u32+r} 60 H${x-r} Q${x} 60 ${x} ${60u32+r} V${y-r} Q${x} ${y} ${x-r} ${y} H${60u32+r} Q60 ${y} 60 ${y-r} V${60u32+r} Q60 60 ${60u32+r} 60Z"
+    let svg = std.bytes.Bytes.with_capacity(2048u64)
+    svg.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w}\" height=\"${h}\"><defs><linearGradient id=\"g\" x2=\"1\" y2=\"1\"><stop stop-color=\"${p.accent}\"/><stop offset=\"1\" stop-color=\"${p.bg}\"/></linearGradient><clipPath id=\"edge\"><path clip-rule=\"evenodd\" d=\"M0 0H${w}V${h}H0Z ${hole}\"/></clipPath></defs>")
+    svg.push_str("<g clip-path=\"url(#edge)\"><rect width=\"100%\" height=\"100%\" fill=\"url(#g)\"/>")
+    for i in 1u64..11u64 {
+        svg.push_str("<path d=\"${hole}\" transform=\"translate(0 9)\" fill=\"black\" stroke=\"black\" stroke-width=\"${i*6u64}\" opacity=\".055\"/>")
+    }
+    svg.push_str("</g><path d=\"${hole}\" fill=\"none\" stroke=\"${p.border}\" stroke-width=\"3\"/></svg>")
+    .Ok(try { std.bytes.Bytes.into_str(move svg)? } catch { _ => "" })
+}

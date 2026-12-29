@@ -1,0 +1,400 @@
+/// Phase 8 tests: kinetic pill/karaoke/pop captions (custom TTF name table, spring pop, speaker
+/// colors, brand binding, safe-zone pixels on a real libass burn), piecewise speed ramps with
+/// verified A/V lock, and onset/BPM beat-cut montages rendered through timeline v2.
+namespace hollyblood.edit
+
+priv fn p8_word(text: str, s: u64, e: u64) -> WordToken {
+    WordToken { text: text.clone(), start_ms: s, end_ms: e, confidence: 1.0, is_filler: false }
+}
+
+priv fn p8_abs_diff(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+priv fn p8_push_u16(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte(((v / 256u64) % 256u64).to_u8())
+    b.push_byte((v % 256u64).to_u8())
+}
+
+priv fn p8_push_u32(mut b: std.bytes.Bytes, v: u64) {
+    p8_push_u16(mut b, v / 65536u64)
+    p8_push_u16(mut b, v % 65536u64)
+}
+
+/// Minimal sfnt with one `name` table holding a Mac Roman and a Windows UTF-16BE family record.
+priv fn p8_fake_font(mac: str, win: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    let win_len = win.len() * 2u64
+    let name_len = 30u64 + mac.len() + win_len
+    p8_push_u32(mut b, 0x00010000u64)
+    p8_push_u16(mut b, 1u64)
+    p8_push_u16(mut b, 16u64)
+    p8_push_u16(mut b, 0u64)
+    p8_push_u16(mut b, 0u64)
+    p8_push_u32(mut b, 0x6E616D65u64)
+    p8_push_u32(mut b, 0u64)
+    p8_push_u32(mut b, 28u64)
+    p8_push_u32(mut b, name_len)
+    p8_push_u16(mut b, 0u64)
+    p8_push_u16(mut b, 2u64)
+    p8_push_u16(mut b, 30u64)
+    for v in [1u64, 0u64, 0u64, 1u64, mac.len(), 0u64] { p8_push_u16(mut b, v) }
+    for v in [3u64, 1u64, 0x409u64, 1u64, win_len, mac.len()] { p8_push_u16(mut b, v) }
+    b.push_str(mac)
+    let i: u64 = 0u64
+    while i < win.len() {
+        b.push_byte(0u8)
+        b.push_byte(win.byte(i))
+        i += 1u64
+    }
+    b
+}
+
+priv fn p8_push_s16(mut b: std.bytes.Bytes, x: f64) {
+    let v = std.f64.round(std.num.clamp<f64>(x, -1.0, 1.0) * 32767.0)
+    let u = if v < 0.0 { (v + 65536.0).to_u64() } else { v.to_u64() }
+    b.push_byte((u % 256u64).to_u8())
+    b.push_byte((u / 256u64).to_u8())
+}
+
+/// Click track: 12 ms 1 kHz bursts every `period_ms` from `first_ms`, over low LCG noise.
+priv fn p8_click_pcm(sr: u64, seconds: u64, first_ms: f64, period_ms: f64) -> std.bytes.Bytes {
+    let n = sr * seconds
+    let b = std.bytes.Bytes.with_capacity(n * 2u64)
+    let seed: u64 = 12345u64
+    let i: u64 = 0u64
+    while i < n {
+        seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+        let noise = (seed.to_f64() / 2147483648.0 - 0.5) * 0.02
+        let t_ms = i.to_f64() * 1000.0 / sr.to_f64()
+        let rel = t_ms - first_ms
+        let x = if rel >= 0.0 {
+            let ph = rel - std.f64.floor(rel / period_ms) * period_ms
+            if ph < 12.0 { 0.8 * std.f64.sin(6.283185307 * ph) } else { 0.0 }
+        } else { 0.0 }
+        p8_push_s16(mut b, x + noise)
+        i += 1u64
+    }
+    b
+}
+
+priv fn p8_beats_aligned(beats: [u64], first_ms: f64, period_ms: f64, count: u64, tol_ms: f64) -> bool {
+    let k: u64 = 0u64
+    while k < count {
+        let c = first_ms + k.to_f64() * period_ms
+        let best = 1e9
+        for bt in beats {
+            let d = std.f64.abs(bt.to_f64() - c)
+            if d < best { best = d }
+        }
+        if best > tol_ms { return false }
+        k += 1u64
+    }
+    true
+}
+
+test "hex colors map to ASS &HAABBGGRR and style validation rejects bad modes, colors and families" {
+    assert hex_to_ass_color("#FFE500") == .Ok("&H0000E5FF")
+    assert hex_to_ass_color("#FF000080") == .Ok("&H7F0000FF")
+    assert hex_to_ass_color("yellow").is_err()
+    assert parse_kinetic_mode(" Karaoke ") == .Ok("karaoke")
+    assert parse_kinetic_mode("wiggle").is_err()
+    assert validate_caption_style(CaptionStyleSpec {}).is_ok()
+    assert validate_caption_style(CaptionStyleSpec { mode: "wiggle" }).is_err()
+    assert validate_caption_style(CaptionStyleSpec { pill_hex: "#GG0000" }).is_err()
+    assert validate_caption_style(CaptionStyleSpec { font_family: "Bad,Font" }).is_err()
+    assert validate_caption_style(CaptionStyleSpec { pop_scale_pct: 300u32 }).is_err()
+    assert validate_caption_style(CaptionStyleSpec { speaker_colors: ["#FF0000", "nope"] }).is_err()
+    assert validate_caption_style(CaptionStyleSpec { max_words_per_group: 0u32 }).is_err()
+}
+
+test "font name table reader prefers Windows UTF-16 family and strips ASS-unsafe bytes" {
+    let font = p8_fake_font("MacF", "Kinetic{Sans}")
+    assert is_sfnt_font_header(font.view_of())
+    assert read_font_family_name(font.view_of()) == .Ok("KineticSans")
+    let junk = std.bytes.Bytes.with_capacity(32u64)
+    junk.push_str("PK this is not a font at all")
+    assert read_font_family_name(junk.view_of()).is_err()
+    assert font_dir_of("/a/b/c.ttf") == "/a/b"
+    assert font_dir_of("/c.ttf") == "/"
+    assert font_dir_of("c.ttf") == "."
+    let f = build_kinetic_ass_filter("/tmp/k.ass", CaptionStyleSpec { font_file: "/opt/fonts/Brand.ttf" })
+    assert f == .Ok("ass=filename=/tmp/k.ass:fontsdir=/opt/fonts")
+    assert build_kinetic_ass_filter("/tmp/k.ass", CaptionStyleSpec {}) == .Ok("ass=/tmp/k.ass")
+}
+
+test "real TTF on disk binds its family into the kinetic style when present" {
+    provide { std.sys.Host } {
+        let ttf = "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf"
+        if !fs_path_exists(ttf) { return }
+        assert read_font_file_family("/tmp/not-a-font.txt").is_err()
+        assert read_font_file_family(ttf) == .Ok("Liberation Serif")
+        let words: Vec<WordToken> = [p8_word("hello", 0u64, 400u64)]
+        let none: Vec<SpeakerSegment> = []
+        let .Ok(sc) = build_kinetic_captions(words.view_of(), none.view_of(), CaptionStyleSpec { font_file: ttf.clone() }, 1080u32, 1920u32) else { assert false; return }
+        assert sc.layout.font_family == "Liberation Serif"
+        assert sc.ass.contains("Style: Kinetic,Liberation Serif,84,")
+        assert build_kinetic_captions(words.view_of(), none.view_of(), CaptionStyleSpec { font_file: ttf.clone(), font_family: "Comic Neue" }, 1080u32, 1920u32).is_err()
+    }
+}
+
+test "spring pop overshoots then settles, and pop tags spring back to 100 percent" {
+    assert spring_progress(0.0, 380.0, 18.0) == 0.0
+    assert spring_progress(0.18, 380.0, 18.0) > 1.1
+    assert std.f64.abs(spring_progress(0.6, 380.0, 18.0) - 1.0) < 0.01
+    let crit = 2.0 * std.f64.sqrt(380.0)
+    assert spring_progress(0.18, 380.0, crit) < 1.0
+    let tags = spring_pop_tags(CaptionStyleSpec {})
+    assert tags.starts_with("\\fscx118\\fscy118\\t(0,36,")
+    assert tags.ends_with("\\t(183,220,\\fscx100\\fscy100)")
+    assert spring_pop_tags(CaptionStyleSpec { pop_ms: 0u32 }) == ""
+}
+
+test "pill mode emits one dialogue per active word with a padded pill and pop on the live word" {
+    provide { std.sys.Host } {
+        let words: Vec<WordToken> = [p8_word("make", 0u64, 400u64), p8_word("it", 400u64, 800u64), p8_word("pop!", 800u64, 1200u64), p8_word("now", 1300u64, 1700u64)]
+        let none: Vec<SpeakerSegment> = []
+        let .Ok(sc) = build_kinetic_captions(words.view_of(), none.view_of(), CaptionStyleSpec {}, 1080u32, 1920u32) else { assert false; return }
+        assert sc.layout.events == 4u64
+        assert sc.layout.font_size == 84u32
+        assert sc.layout.margin_v == 422u32
+        assert sc.layout.safe_bottom_y == 1517u32
+        assert sc.layout.margin_l == 108u32
+        assert sc.ass.contains("PlayResX: 1080\nPlayResY: 1920")
+        assert sc.ass.contains("Style: Kinetic,DejaVu Sans,84,&H00FFFFFF,&H00111111,&H00000000,&H80000000,-1,")
+        assert sc.ass.contains("Dialogue: 0,0:00:00.00,0:00:00.40,Kinetic,,0,0,0,,{\\bord14\\3c&H0000E5FF\\c&H00111111\\shad0\\fscx118\\fscy118")
+        assert sc.ass.contains("}MAKE{\\r} IT POP!\n")
+        assert sc.ass.contains("MAKE IT {\\bord14")
+        // "pop!" ends the sentence, so "now" opens a new group.
+        assert sc.ass.contains("Dialogue: 0,0:00:01.30,0:00:01.70,Kinetic,,0,0,0,,{\\bord14")
+        assert !sc.ass.contains("POP! NOW")
+    }
+}
+
+test "karaoke fills each word with kf timing and pop mode recolors without a pill" {
+    provide { std.sys.Host } {
+        let words: Vec<WordToken> = [p8_word("one", 0u64, 400u64), p8_word("two", 450u64, 800u64), p8_word("three", 800u64, 1300u64)]
+        let none: Vec<SpeakerSegment> = []
+        let .Ok(k) = build_kinetic_captions(words.view_of(), none.view_of(), CaptionStyleSpec { mode: "karaoke", uppercase: false }, 720u32, 1280u32) else { assert false; return }
+        assert k.layout.events == 1u64
+        assert k.ass.contains("Style: Kinetic,DejaVu Sans,64,&H00111111,&H00FFFFFF,")
+        assert k.ass.contains("Dialogue: 0,0:00:00.00,0:00:01.30,Kinetic,,0,0,0,,{\\kf40}one{\\k5} {\\kf35}two {\\kf50}three\n")
+        let .Ok(p) = build_kinetic_captions(words.view_of(), none.view_of(), CaptionStyleSpec { mode: "pop" }, 720u32, 1280u32) else { assert false; return }
+        assert p.layout.events == 3u64
+        assert p.ass.contains("{\\c&H00111111\\fscx118")
+        assert !p.ass.contains("\\bord14")
+    }
+}
+
+test "speaker colors split groups at speaker changes and tint each speaker's words" {
+    provide { std.sys.Host } {
+        let words: Vec<WordToken> = [p8_word("a", 0u64, 300u64), p8_word("b", 300u64, 600u64), p8_word("c", 600u64, 900u64), p8_word("d", 900u64, 1200u64)]
+        let spk: Vec<SpeakerSegment> = [
+            SpeakerSegment { speaker: "S1", start_ms: 0u64, end_ms: 600u64, first_word: 0u64, last_word: 1u64 },
+            SpeakerSegment { speaker: "S2", start_ms: 600u64, end_ms: 1200u64, first_word: 2u64, last_word: 3u64 },
+        ]
+        let st = CaptionStyleSpec { mode: "pop", speaker_colors: ["#FF0000", "#00FF00"], pop_ms: 0u32 }
+        let .Ok(sc) = build_kinetic_captions(words.view_of(), spk.view_of(), st, 1080u32, 1920u32) else { assert false; return }
+        assert sc.layout.events == 4u64
+        assert sc.ass.contains(",,{\\c&H000000FF}{\\c&H00111111}A{\\r\\c&H000000FF} B\n")
+        assert sc.ass.contains(",,{\\c&H0000FF00}C {\\c&H00111111}D{\\r\\c&H0000FF00}\n")
+        assert !sc.ass.contains("B C")
+    }
+}
+
+test "brand kit binds pill, text, active colors and display font onto the caption style" {
+    let kit = hollyblood.core.BrandKitSpec { primary_hex: "#FF3B5C", fg_hex: "#F5F7FF", bg_hex: "#0B0F1A", font_display: "Inter Display" }
+    let s = caption_style_from_brand_kit(kit, CaptionStyleSpec {})
+    assert s.pill_hex == "#FF3B5C" && s.text_hex == "#F5F7FF" && s.active_hex == "#0B0F1A"
+    assert s.font_family == "Inter Display"
+    let bad = hollyblood.core.BrandKitSpec { primary_hex: "red", font_display: "x{y}" }
+    let kept = caption_style_from_brand_kit(bad, CaptionStyleSpec {})
+    assert kept.pill_hex == "#FFE500" && kept.font_family == ""
+    let pinned = caption_style_from_brand_kit(kit, CaptionStyleSpec { font_file: "/opt/f/Brand.ttf" })
+    assert pinned.font_family == ""
+}
+
+test "real libass burn keeps every caption pixel above the safe bottom edge" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p8-cap-")?
+        defer { let _ = try td.close() }
+        let src = std.path.join(td.path(), "black.mp4")
+        let out = std.path.join(td.path(), "kinetic.mp4")
+        let raw = std.path.join(td.path(), "frame.gray")
+        assert run_ffmpeg_args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=270x480:r=25:d=3", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", src.clone()], 60_000u64).ok
+        let words: Vec<WordToken> = [p8_word("make", 0u64, 600u64), p8_word("it", 600u64, 1000u64), p8_word("pop", 1000u64, 1600u64), p8_word("today", 1700u64, 2600u64)]
+        let none: Vec<SpeakerSegment> = []
+        let .Ok(lay) = burn_kinetic_captions(src, words.view_of(), none.view_of(), CaptionStyleSpec {}, out) else { assert false; return }
+        assert lay.safe_bottom_y == 394u32
+        let .Ok(info) = probe_media_info(out) else { assert false; return }
+        assert info.width == 270u32 && info.height == 480u32
+        assert run_ffmpeg_args(["-y", "-loglevel", "error", "-ss", "0.45", "-i", out.clone(), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", raw.clone()], 60_000u64).ok
+        let px = std.sys.Fs.read(raw)?
+        assert px.len() == 270u64 * 480u64
+        let pv = px.view_of()
+        let bright_above: u64 = 0u64
+        let max_below: u64 = 0u64
+        let y: u64 = 0u64
+        while y < 480u64 {
+            let x: u64 = 0u64
+            while x < 270u64 {
+                let v = pv[y * 270u64 + x].to_u64()
+                if y < lay.safe_bottom_y.to_u64() && v > 180u64 { bright_above += 1u64 }
+                if y >= lay.safe_bottom_y.to_u64() + 2u64 && v > max_below { max_below = v }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        assert bright_above > 200u64
+        assert max_below < 40u64
+    }
+}
+
+test "speed ramp compiles eased segments, an exact time map and matching audio graph" {
+    let spec = SpeedRampSpec { points: [SpeedRampPoint { at_ms: 0u64, speed: 1.0 }, SpeedRampPoint { at_ms: 1000u64, speed: 3.0 }], curve: "linear" }
+    let .Ok(segs) = compile_speed_ramp(spec) else { assert false; return }
+    assert segs.len() == 5u64
+    assert segs[0u64] == RampSegment { src_start_ms: 0u64, src_end_ms: 250u64, speed_milli: 1250u64 }
+    assert segs[3u64].speed_milli == 2750u64
+    assert segs[4u64] == RampSegment { src_start_ms: 1000u64, src_end_ms: 0u64, speed_milli: 3000u64 }
+    assert ramp_output_duration_ms(segs.view_of(), 2000u64) == 878u64
+    let expr = build_ramp_setpts_expr(segs.view_of())
+    assert expr.starts_with("setpts='(clip(T-0.000,0,0.250)/1.250+clip(T-0.250,0,0.250)/1.750+")
+    assert expr.ends_with("+max(T-1.000,0)/3.000)/TB'")
+    let g = build_speed_ramp_filtergraph(segs.view_of(), 25u32, true)
+    assert g.contains(",fps=25[vout];[0:a]asplit=5[ra0][ra1][ra2][ra3][ra4];")
+    assert g.contains("[ra4]atrim=start=1.000,asetpts=PTS-STARTPTS,atempo=2.0,atempo=1.5[rb4]")
+    assert g.ends_with("[rb0][rb1][rb2][rb3][rb4]concat=n=5:v=0:a=1[aout]")
+    assert !build_speed_ramp_filtergraph(segs.view_of(), 25u32, false).contains("[0:a]")
+
+    let flat = SpeedRampSpec { points: [SpeedRampPoint { at_ms: 500u64, speed: 1.0 }, SpeedRampPoint { at_ms: 1500u64, speed: 1.0 }] }
+    let .Ok(fs) = compile_speed_ramp(flat) else { assert false; return }
+    assert fs.len() == 2u64 && fs[0u64].src_end_ms == 1500u64
+    assert build_speed_ramp_filtergraph(fs.view_of(), 30u32, true).contains("asetpts=PTS-STARTPTS,anull[rb0]")
+
+    let empty: Vec<SpeedRampPoint> = []
+    assert compile_speed_ramp(SpeedRampSpec { points: empty }).is_err()
+    assert compile_speed_ramp(SpeedRampSpec { points: [SpeedRampPoint { at_ms: 0u64, speed: 5.0 }] }).is_err()
+    assert compile_speed_ramp(SpeedRampSpec { points: [SpeedRampPoint { at_ms: 900u64, speed: 1.0 }, SpeedRampPoint { at_ms: 900u64, speed: 2.0 }] }).is_err()
+    assert compile_speed_ramp(SpeedRampSpec { points: [SpeedRampPoint { at_ms: 0u64, speed: 1.0 }], step_ms: 10u64 }).is_err()
+    assert compile_speed_ramp(SpeedRampSpec { points: [SpeedRampPoint { at_ms: 0u64, speed: 1.0 }], curve: "bouncy" }).is_err()
+}
+
+test "real FFmpeg 1x to 2.5x to 0.5x ramp keeps audio and video within one frame" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p8-ramp-")?
+        defer { let _ = try td.close() }
+        let src = std.path.join(td.path(), "src.mp4")
+        let out = std.path.join(td.path(), "ramp.mp4")
+        assert run_ffmpeg_args([
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=180x320:rate=25:duration=6",
+            "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=6",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-shortest", src.clone(),
+        ], 60_000u64).ok
+        let spec = SpeedRampSpec { points: [
+            SpeedRampPoint { at_ms: 0u64, speed: 1.0 },
+            SpeedRampPoint { at_ms: 2000u64, speed: 2.5 },
+            SpeedRampPoint { at_ms: 4000u64, speed: 0.5 },
+        ] }
+        let .Ok(r) = apply_speed_ramp(src, spec, out, 30u32) else { assert false; return }
+        assert r.fps == 25u32
+        assert r.segments >= 10u64
+        // 6 s source: faster middle, slow tail -> roughly 2 + ~1.3 + ~4 s.
+        assert r.expected_ms > 5000u64 && r.expected_ms < 9000u64
+        assert p8_abs_diff(r.video_ms, r.expected_ms) <= 80u64
+        assert p8_abs_diff(r.audio_ms, r.expected_ms) <= 80u64
+        assert r.av_drift_ms <= 40u64
+        assert apply_speed_ramp(src, spec, src, 30u32).is_err()
+    }
+}
+
+test "pure onset detector recovers a 128 BPM click grid within 1 BPM and 15 ms" {
+    let period = 60_000.0 / 128.0
+    let pcm = p8_click_pcm(11025u64, 8u64, 250.0, period)
+    let .Ok(g) = analyze_pcm_onsets(pcm.view_of(), 11025u32) else { assert false; return }
+    assert g.duration_ms == 8000u64
+    assert g.onsets_ms.len() >= 15u64 && g.onsets_ms.len() <= 17u64
+    assert std.f64.abs(g.bpm - 128.0) <= 1.0
+    assert g.grid_fit_onsets >= 15u64
+    assert p8_beats_aligned(g.beats_ms.view_of(), 250.0, period, 16u64, 15.0)
+    assert g.beats_ms[0u64] <= 260u64
+
+    let silence = std.bytes.Bytes.with_capacity(22050u64)
+    let i: u64 = 0u64
+    while i < 11025u64 { silence.push_byte(0u8); silence.push_byte(0u8); i += 1u64 }
+    let .Ok(q) = analyze_pcm_onsets(silence.view_of(), 11025u32) else { assert false; return }
+    assert q.onsets_ms.len() == 0u64 && q.bpm == 0.0
+    assert analyze_pcm_onsets(silence.view_of(), 100u32).is_err()
+}
+
+test "beat-cut planner snaps cuts to frames and cycles clips on the beat grid" {
+    assert snap_ms_to_frame(1013u64, 25u32) == 1000u64
+    assert snap_ms_to_frame(1021u64, 25u32) == 1040u64
+    let beats: Vec<u64> = [0u64, 500u64, 1000u64, 1500u64, 2000u64, 2500u64, 3000u64, 3500u64, 4000u64, 4500u64, 5000u64]
+    let grid = AudioOnsetGrid { sample_rate: 11025u32, hop: 64u64, duration_ms: 5200u64, onsets_ms: [], bpm: 120.0, beat_period_ms: 500.0, beats_ms: beats, grid_fit_onsets: 11u64 }
+    let spec = BeatCutSpec { clips: ["/tmp/a.mp4", "/tmp/b.mp4"], music_path: "/tmp/m.wav", output_path: "/tmp/o.mp4", beats_per_cut: 2u32, skip_beats: 1u32, max_cuts: 3u32, fps: 20u32 }
+    let .Ok(plan) = plan_beat_cuts(grid, spec) else { assert false; return }
+    assert plan.audio_start_ms == 500u64
+    assert plan.slots.len() == 3u64
+    assert plan.slots[1u64] == BeatCutSlot { clip_path: "/tmp/b.mp4", timeline_start_ms: 1000u64, duration_ms: 1000u64 }
+    assert plan.slots[2u64].clip_path == "/tmp/a.mp4"
+    assert plan.total_ms == 3000u64
+    let tl = beat_cut_to_timeline_v2(plan, spec, "/tmp/m_trim.m4a")
+    assert tl.tracks.len() == 1u64 && tl.tracks[0u64].clips.len() == 3u64
+    assert tl.tracks[0u64].clips[2u64].duration_ms == 1000u64 && tl.tracks[0u64].clips[2u64].mute
+    assert tl.audio_layers[0u64].source_path == "/tmp/m_trim.m4a"
+    assert tl.export.aspect_ratio == "9:16"
+    assert validate_timeline_v2(tl).is_ok()
+    let none: Vec<str> = []
+    assert plan_beat_cuts(grid, BeatCutSpec { clips: none, music_path: "/tmp/m.wav", output_path: "/tmp/o.mp4" }).is_err()
+    assert plan_beat_cuts(grid, BeatCutSpec { clips: ["/tmp/a.mp4"], music_path: "/tmp/m.wav", output_path: "/tmp/o.mp4", skip_beats: 10u32 }).is_err()
+}
+
+priv fn p8_center_rgb(video: str, at_s: str, raw: str) -> (u64, u64, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let ok = run_ffmpeg_args(["-y", "-loglevel", "error", "-ss", at_s.clone(), "-i", video.clone(), "-frames:v", "1", "-vf", "scale=1:1", "-f", "rawvideo", "-pix_fmt", "rgb24", raw.clone()], 60_000u64).ok
+    if !ok { return (0u64, 0u64, 0u64) }
+    let b = try { std.sys.Fs.read(raw)? } catch { std.sys.IoError { .. } => return (0u64, 0u64, 0u64) }
+    if b.len() < 3u64 { return (0u64, 0u64, 0u64) }
+    let v = b.view_of()
+    (v[0u64].to_u64(), v[1u64].to_u64(), v[2u64].to_u64())
+}
+
+test "real FFmpeg click track: detected BPM, beat-aligned cuts and a rendered 4-clip montage" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p8-beat-")?
+        defer { let _ = try td.close() }
+        let music = std.path.join(td.path(), "clicks.wav")
+        let graph = "aevalsrc=exprs='gte(t,0.25)*lt(mod(t-0.25,0.46875),0.012)*0.8*sin(6283.185*t)':s=44100:d=8[a]"
+        assert run_ffmpeg_with_script(["-y", "-loglevel", "error"], "-/filter_complex", graph, ["-map", "[a]", music.clone()], 60_000u64).ok
+        let .Ok(g) = detect_audio_beats(music) else { assert false; return }
+        assert std.f64.abs(g.bpm - 128.0) <= 1.0
+        assert p8_beats_aligned(g.beats_ms.view_of(), 250.0, 468.75, 16u64, 15.0)
+
+        let colors: Vec<str> = ["red", "lime", "blue", "yellow"]
+        let clips: Vec<str> = []
+        for c in colors {
+            let p = std.path.join(td.path(), "${c}.mp4")
+            assert run_ffmpeg_args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=${c}:s=180x320:r=25:d=2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", p.clone()], 60_000u64).ok
+            clips.push(p)
+        }
+        let out = std.path.join(td.path(), "montage.mp4")
+        let spec = BeatCutSpec { clips: clips, music_path: music, output_path: out.clone(), beats_per_cut: 2u32, max_cuts: 4u32, width: 180u32, height: 320u32, fps: 25u32, preset: "ultrafast" }
+        let .Ok((plan, res)) = render_beat_cut(spec) else { assert false; return }
+        assert plan.slots.len() == 4u64
+        for s in plan.slots {
+            assert s.duration_ms % 40u64 == 0u64
+            assert p8_abs_diff(s.duration_ms, 938u64) <= 40u64
+        }
+        assert p8_abs_diff(res.duration_ms, plan.total_ms) <= 120u64
+        let .Ok(info) = probe_media_info(out) else { assert false; return }
+        assert info.has_video && info.has_audio && info.width == 180u32
+        let raw = std.path.join(td.path(), "px.rgb")
+        let cut1 = plan.slots[1u64].timeline_start_ms
+        let (r0, g0, b0) = p8_center_rgb(out, format_ms_seconds(cut1 - 120u64), raw)
+        assert r0 > 180u64 && g0 < 80u64 && b0 < 80u64
+        let (r1, g1, b1) = p8_center_rgb(out, format_ms_seconds(cut1 + 120u64), raw)
+        assert g1 > 180u64 && r1 < 80u64 && b1 < 80u64
+        let (r2, g2, b2) = p8_center_rgb(out, format_ms_seconds(plan.slots[2u64].timeline_start_ms + 300u64), raw)
+        assert b2 > 180u64 && r2 < 80u64 && g2 < 80u64
+    }
+}

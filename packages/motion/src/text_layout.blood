@@ -1,0 +1,485 @@
+/// Measured text-box layout: greedy word wrap (with character breaks for over-long words),
+/// binary-search shrink-to-fit, and measured ellipsis truncation. Widths come from real sfnt
+/// advances (`ttf_metrics`) or, without a font file, the deterministic typography heuristic.
+/// Guarantee: every returned line measures <= `max_width_px` with the measurer that laid it out.
+namespace hollyblood.motion
+
+priv const ELLIPSIS: str = "…"
+priv const SHRINK_STEPS: u32 = 14u32
+
+@derive(Copy, Eq, Show)
+pub enum TextFitMode {
+    Shrink
+    Wrap
+    Ellipsis
+}
+
+pub fn parse_text_fit_mode(raw: str) -> Result<TextFitMode, str> {
+    match hollyblood.core.ascii_lower_trim(raw) {
+        "" | "shrink" | "auto" => .Ok(.Shrink)
+        "wrap" => .Ok(.Wrap)
+        "ellipsis" | "truncate" => .Ok(.Ellipsis)
+        _ => .Err("unsupported text fit mode: ${raw}")
+    }
+}
+
+@derive(Eq, Show)
+pub struct TextBoxLayout {
+    pub max_width_px: f32 = 1000.0f32
+    pub max_height_px: f32 = 0.0f32
+    pub max_lines: u32 = 0u32
+    pub fit_mode: TextFitMode = TextFitMode.Shrink
+    pub font_size_px: f32 = 84.0f32
+    pub min_font_size_px: f32 = 18.0f32
+    pub line_height_mult: f32 = 1.08f32
+    pub letter_spacing_px: f32 = 0.0f32
+}
+
+pub enum TextMeasurer {
+    Ttf { m: TtfMetrics }
+    Heuristic { role: FontRole }
+}
+
+@derive(Show)
+pub struct MeasuredLines {
+    pub lines: Vec<str>
+    pub widths: Vec<f32>
+    pub font_size_px: f32
+    pub line_height_px: f32
+    pub ascent_px: f32
+    pub measured_width: f32
+    pub measured_height: f32
+    pub truncated: bool
+}
+
+/// Width of one line at `size_px`.
+pub fn measure_text_width(meas: TextMeasurer, text: str, size_px: f32, letter_spacing_px: f32) -> f32 {
+    match meas {
+        .Ttf { m } => ttf_text_width_px(m, text, size_px, letter_spacing_px)
+        .Heuristic { role } => {
+            let st = TextStyle { role: role, font_size_px: size_px, letter_spacing_px, kerning: false }
+            measure_line_width_f32(text, st)
+        }
+    }
+}
+
+/// Ascent/descent in pixels at `size_px`.
+pub fn measure_vertical(meas: TextMeasurer, size_px: f32) -> (f32, f32) {
+    match meas {
+        .Ttf { m } => ttf_vertical_px(m, size_px)
+        .Heuristic { .. } => (size_px * 0.84f32, size_px * 0.22f32)
+    }
+}
+
+@derive(Copy)
+priv struct LineWidthAcc {
+    is_ttf: bool = false
+    scale: f32 = 0.0f32
+    ls: f32 = 0.0f32
+    units: u64 = 0u64
+    scalars: u64 = 0u64
+    aspect_x: f32 = 0.0f32
+    eff_size: f32 = 4.0f32
+    is_mono: bool = false
+    heur_w: f32 = 0.0f32
+    has_bytes: bool = false
+}
+
+priv fn width_acc_new(meas: TextMeasurer, size: f32, ls: f32) -> LineWidthAcc {
+    match meas {
+        .Ttf { m } => LineWidthAcc { is_ttf: true, scale: size / m.units_per_em.to_f32(), ls }
+        .Heuristic { role } => {
+            let eff_size = if size < 4.0f32 { 4.0f32 } else { size }
+            let (aspect_x, _, _, _, is_mono) = role_geometry(role)
+            LineWidthAcc { is_ttf: false, ls, aspect_x, eff_size, is_mono }
+        }
+    }
+}
+
+priv fn width_acc_reset(mut acc: LineWidthAcc) {
+    acc.units = 0u64
+    acc.scalars = 0u64
+    acc.heur_w = 0.0f32
+    acc.has_bytes = false
+}
+
+@inline
+priv fn width_acc_px(acc: LineWidthAcc) -> f32 {
+    if acc.is_ttf {
+        let w = acc.units.to_f32() * acc.scale
+        if acc.ls > 0.0f32 { w + acc.ls * acc.scalars.to_f32() } else { w }
+    } else {
+        acc.heur_w
+    }
+}
+
+@inline
+priv fn width_acc_push_byte_heur(mut acc: LineWidthAcc, b: u8) {
+    let adv_em = if acc.is_mono { 0.62f32 } else { vector_glyph_advance_em(b) }
+    if acc.has_bytes { acc.heur_w += acc.ls }
+    acc.heur_w += adv_em * acc.aspect_x * acc.eff_size
+    acc.has_bytes = true
+}
+
+priv fn width_acc_push_str(mut acc: LineWidthAcc, meas: TextMeasurer, s: str) {
+    match meas {
+        .Ttf { m } => {
+            for c in std.text.chars(s) {
+                acc.units += ttf_advance_units(m, c).to_u64()
+                acc.scalars += 1u64
+            }
+        }
+        .Heuristic { .. } => {
+            let bs: [u8] = s
+            for b in bs { width_acc_push_byte_heur(mut acc, b) }
+        }
+    }
+}
+
+priv fn width_acc_push_scalar_bytes(mut acc: LineWidthAcc, meas: TextMeasurer, cp: u32, bs: [u8], pos: u64, end: u64) {
+    match meas {
+        .Ttf { m } => {
+            acc.units += ttf_advance_units(m, cp).to_u64()
+            acc.scalars += 1u64
+        }
+        .Heuristic { .. } => {
+            let i = pos
+            while i < end {
+                width_acc_push_byte_heur(mut acc, bs[i])
+                i += 1u64
+            }
+        }
+    }
+}
+
+@inline
+priv fn utf8_scalar_len(cp: u32) -> u64 {
+    if cp < 0x80u32 { 1u64 } else if cp < 0x800u32 { 2u64 } else if cp < 0x10000u32 { 3u64 } else { 4u64 }
+}
+
+/// Splits one over-wide word into the longest measured prefixes that fit `max_w`.
+priv fn break_long_word(meas: TextMeasurer, word: str, size: f32, ls: f32, max_w: f32, mut out: Vec<str>) -> (str, LineWidthAcc) {
+    let acc = width_acc_new(meas, size, ls)
+    let bs: [u8] = word
+    let seg_start: u64 = 0u64
+    let pos: u64 = 0u64
+    for c in std.text.chars(word) {
+        let next_pos = pos + utf8_scalar_len(c)
+        let probe = acc
+        width_acc_push_scalar_bytes(mut probe, meas, c, bs, pos, next_pos)
+        if width_acc_px(probe) > max_w && pos > seg_start {
+            out.push(word[seg_start..pos].clone())
+            seg_start = pos
+            width_acc_reset(mut acc)
+            width_acc_push_scalar_bytes(mut acc, meas, c, bs, pos, next_pos)
+        } else {
+            acc = probe
+        }
+        pos = next_pos
+    }
+    (word[seg_start..pos].clone(), acc)
+}
+
+/// Greedy wrap of whitespace-separated words into lines that each fit `max_w`.
+pub fn wrap_measured(meas: TextMeasurer, text: str, size: f32, ls: f32, max_w: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur_buf = std.bytes.Bytes.new()
+    let cur_acc = width_acc_new(meas, size, ls)
+    for word in std.text.split_whitespace(text) {
+        let cand_acc = cur_acc
+        let was_empty = cur_buf.is_empty()
+        if !was_empty { width_acc_push_str(mut cand_acc, meas, " ") }
+        width_acc_push_str(mut cand_acc, meas, word)
+        if width_acc_px(cand_acc) <= max_w {
+            if !was_empty { cur_buf.push_byte(' ') }
+            cur_buf.push_str(word)
+            cur_acc = cand_acc
+            continue
+        }
+        if !was_empty {
+            let taken = std.mem.replace(mut cur_buf, std.bytes.Bytes.new())
+            out.push(std.bytes.Bytes.into_str_lossy(move taken))
+            width_acc_reset(mut cur_acc)
+            let word_acc = width_acc_new(meas, size, ls)
+            width_acc_push_str(mut word_acc, meas, word)
+            if width_acc_px(word_acc) <= max_w {
+                cur_buf.push_str(word)
+                cur_acc = word_acc
+                continue
+            }
+        }
+        let (tail, tail_acc) = break_long_word(meas, word, size, ls, max_w, mut out)
+        cur_buf.push_str(tail)
+        cur_acc = tail_acc
+    }
+    if !cur_buf.is_empty() { out.push(std.bytes.Bytes.into_str_lossy(move cur_buf)) }
+    out
+}
+
+priv fn break_long_word_fits(
+    meas: TextMeasurer, word: str, size: f32, ls: f32, max_w: f32, allowed: u64, mut lines: u64,
+) -> Option<LineWidthAcc> {
+    let acc = width_acc_new(meas, size, ls)
+    let bs: [u8] = word
+    let seg_start: u64 = 0u64
+    let pos: u64 = 0u64
+    for c in std.text.chars(word) {
+        let next_pos = pos + utf8_scalar_len(c)
+        let probe = acc
+        width_acc_push_scalar_bytes(mut probe, meas, c, bs, pos, next_pos)
+        if width_acc_px(probe) > max_w && pos > seg_start {
+            lines += 1u64
+            if lines >= allowed { return .None }
+            seg_start = pos
+            width_acc_reset(mut acc)
+            width_acc_push_scalar_bytes(mut acc, meas, c, bs, pos, next_pos)
+        } else {
+            acc = probe
+        }
+        pos = next_pos
+    }
+    .Some(acc)
+}
+
+/// Zero-allocation line-count check matching `wrap_measured(...).len() <= allowed`.
+priv fn wrap_fits_within(meas: TextMeasurer, text: str, size: f32, ls: f32, max_w: f32, allowed: u64) -> bool {
+    let lines: u64 = 0u64
+    let cur_nonempty = false
+    let cur_acc = width_acc_new(meas, size, ls)
+    for word in std.text.split_whitespace(text) {
+        let cand_acc = cur_acc
+        if cur_nonempty { width_acc_push_str(mut cand_acc, meas, " ") }
+        width_acc_push_str(mut cand_acc, meas, word)
+        if width_acc_px(cand_acc) <= max_w {
+            cur_nonempty = true
+            cur_acc = cand_acc
+            continue
+        }
+        if cur_nonempty {
+            lines += 1u64
+            if lines >= allowed { return false }
+            let word_acc = width_acc_new(meas, size, ls)
+            width_acc_push_str(mut word_acc, meas, word)
+            if width_acc_px(word_acc) <= max_w {
+                cur_acc = word_acc
+                continue
+            }
+        }
+        let .Some(tail_acc) = break_long_word_fits(meas, word, size, ls, max_w, allowed, mut lines) else {
+            return false
+        }
+        cur_nonempty = !word.is_empty()
+        cur_acc = tail_acc
+    }
+    if cur_nonempty { lines += 1u64 }
+    lines <= allowed
+}
+
+/// Drops trailing scalars until `line + "…"` fits `max_w`.
+pub fn ellipsize_measured(meas: TextMeasurer, line: str, size: f32, ls: f32, max_w: f32) -> str {
+    let ell = match meas {
+        .Ttf { m } => if ttf_glyph_id(m, 0x2026u32) == 0u32 { "..." } else { ELLIPSIS }
+        .Heuristic { .. } => "..."
+    }
+    let ell_units: u64 = 0u64
+    let ell_scalars: u64 = 0u64
+    if meas is .Ttf { m } {
+        for ec in std.text.chars(ell) {
+            ell_units += ttf_advance_units(m, ec).to_u64()
+            ell_scalars += 1u64
+        }
+    }
+    let base = line.trim()
+    let acc = width_acc_new(meas, size, ls)
+    let empty_probe = acc
+    width_acc_push_str(mut empty_probe, meas, ell)
+    let found = width_acc_px(empty_probe) <= max_w
+    let best_end: u64 = 0u64
+    let bs: [u8] = base
+    let pos: u64 = 0u64
+    for c in std.text.chars(base) {
+        let next_pos = pos + utf8_scalar_len(c)
+        width_acc_push_scalar_bytes(mut acc, meas, c, bs, pos, next_pos)
+        if !base[pos..next_pos].trim().is_empty() {
+            let probe = acc
+            if probe.is_ttf {
+                probe.units += ell_units
+                probe.scalars += ell_scalars
+            } else {
+                width_acc_push_str(mut probe, meas, ell)
+            }
+            if width_acc_px(probe) <= max_w {
+                best_end = next_pos
+                found = true
+            } else if ls >= 0.0f32 {
+                break
+            }
+        }
+        pos = next_pos
+    }
+    if !found { return "" }
+    if best_end == 0u64 { return ell.clone() }
+    let out = std.bytes.Bytes.with_capacity(best_end + ell.len())
+    out.push_str_range(base, 0u64, best_end)
+    out.push_str(ell)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn lines_allowed(meas: TextMeasurer, b: TextBoxLayout, size: f32) -> u64 {
+    let cap_lines: u64 = if b.max_lines == 0u32 { 1_000_000u64 } else { b.max_lines.to_u64() }
+    if b.max_height_px <= 0.0f32 { return cap_lines }
+    let (asc, desc) = measure_vertical(meas, size)
+    let first = asc + desc
+    if first > b.max_height_px { return 0u64 }
+    let lh = size * b.line_height_mult
+    let extra = if lh > 0.0f32 { std.f32.floor((b.max_height_px - first) / lh).to_u64() } else { 0u64 }
+    std.num.min<u64>(cap_lines, extra + 1u64)
+}
+
+priv fn finish_lines(meas: TextMeasurer, b: TextBoxLayout, size: f32, move lines: Vec<str>, truncated: bool) -> MeasuredLines {
+    let widths: Vec<f32> = []
+    let mw: f32 = 0.0f32
+    for l in lines {
+        let w = measure_text_width(meas, l, size, b.letter_spacing_px)
+        widths.push(w)
+        if w > mw { mw = w }
+    }
+    let (asc, desc) = measure_vertical(meas, size)
+    let lh = size * b.line_height_mult
+    let n = lines.len()
+    let h = if n == 0u64 { 0.0f32 } else { asc + desc + (n - 1u64).to_f32() * lh }
+    MeasuredLines {
+        lines: move lines, widths: move widths, font_size_px: size, line_height_px: lh, ascent_px: asc,
+        measured_width: mw, measured_height: h, truncated,
+    }
+}
+
+/// Wraps at `size`, keeping at most `allowed` lines and ellipsizing the last kept one if cut.
+priv fn wrap_and_clip(meas: TextMeasurer, text: str, b: TextBoxLayout, size: f32, allowed: u64) -> (Vec<str>, bool) {
+    let ls = b.letter_spacing_px
+    let lines = wrap_measured(meas, text, size, ls, b.max_width_px)
+    if lines.len() <= allowed { return (move lines, false) }
+    let kept: Vec<str> = []
+    let i: u64 = 0u64
+    while i + 1u64 < allowed {
+        kept.push(lines[i].clone())
+        i += 1u64
+    }
+    if allowed > 0u64 {
+        // Join the cut remainder into the last line so the ellipsis follows real content.
+        let rest_parts: Vec<str> = []
+        let k = i
+        while k < lines.len() {
+            rest_parts.push(lines[k].clone())
+            k += 1u64
+        }
+        let rest = std.text.join(rest_parts, " ")
+        let last = ellipsize_measured(meas, rest, size, ls, b.max_width_px)
+        if !last.is_empty() { kept.push(last) }
+    }
+    (move kept, true)
+}
+
+/// Cache advances in font units once for the shrink search. Keep the scalar
+/// fallback for oversized words, letter spacing, and uninstalled fonts.
+priv fn fit_units(meas: TextMeasurer, text: str, ls: f32) -> Vec<u64> {
+    let advances: Vec<u64> = []
+    if ls != 0.0f32 { return advances }
+    match meas {
+        .Ttf { m } => {
+            for word in std.text.split_whitespace(text) {
+                let units = 0u64
+                for c in std.text.chars(word) { units += ttf_advance_units(m, c).to_u64() }
+                advances.push(units)
+            }
+        }
+        _ => {}
+    }
+    advances
+}
+
+priv fn fits_at(meas: TextMeasurer, text: str, b: TextBoxLayout, size: f32, units: [u64]) -> bool {
+    let allowed = lines_allowed(meas, b, size)
+    if allowed == 0u64 { return false }
+    if units.len == 0u64 { return wrap_fits_within(meas, text, size, b.letter_spacing_px, b.max_width_px, allowed) }
+    let .Ttf { m } = meas else { return false }
+    let scale = size / m.units_per_em.to_f32()
+    let space = ttf_advance_units(m, 32u32).to_u64()
+    let used = 0u64
+    let count = 1u64
+    for advance in units {
+        if advance.to_f32() * scale > b.max_width_px {
+            return wrap_fits_within(meas, text, size, 0.0f32, b.max_width_px, allowed)
+        }
+        let span = if used == 0u64 { advance } else { used + space + advance }
+        if span.to_f32() * scale > b.max_width_px {
+            count += 1u64
+            if count > allowed { return false }
+            used = advance
+        } else { used = span }
+    }
+    true
+}
+
+priv fn try_layout_text_box(text: str, meas: TextMeasurer, b: TextBoxLayout) -> Result<MeasuredLines, str> {
+    if !std.f32.is_finite(b.max_width_px) || b.max_width_px < 4.0f32 { return .Err("text box max_width_px must be >= 4") }
+    if !std.f32.is_finite(b.font_size_px) || b.font_size_px < 4.0f32 || b.font_size_px > 1024.0f32 {
+        return .Err("text box font_size_px must be within [4, 1024]")
+    }
+    let min_size = std.num.clamp<f32>(b.min_font_size_px, 4.0f32, b.font_size_px)
+    let ls = b.letter_spacing_px
+    match b.fit_mode {
+        .Ellipsis => {
+            let one = std.text.join(std.text.split_whitespace(text), " ")
+            let size = b.font_size_px
+            if measure_text_width(meas, one, size, ls) <= b.max_width_px {
+                return .Ok(finish_lines(meas, b, size, [one], false))
+            }
+            let cut = ellipsize_measured(meas, one, size, ls, b.max_width_px)
+            let lines: Vec<str> = if cut.is_empty() { [] } else { [cut] }
+            .Ok(finish_lines(meas, b, size, move lines, true))
+        }
+        .Wrap => {
+            let size = b.font_size_px
+            let allowed = std.num.max<u64>(lines_allowed(meas, b, size), 1u64)
+            let (lines, cut) = wrap_and_clip(meas, text, b, size, allowed)
+            .Ok(finish_lines(meas, b, size, move lines, cut))
+        }
+        .Shrink => {
+            let units = fit_units(meas, text, ls)
+            if fits_at(meas, text, b, b.font_size_px, units.view_of()) {
+                return .Ok(finish_lines(meas, b, b.font_size_px, wrap_measured(meas, text, b.font_size_px, ls, b.max_width_px), false))
+            }
+            if !fits_at(meas, text, b, min_size, units.view_of()) {
+                let allowed = std.num.max<u64>(lines_allowed(meas, b, min_size), 1u64)
+                let (lines, cut) = wrap_and_clip(meas, text, b, min_size, allowed)
+                return .Ok(finish_lines(meas, b, min_size, move lines, cut))
+            }
+            let lo = min_size
+            let hi = b.font_size_px
+            let step: u32 = 0u32
+            while step < SHRINK_STEPS && hi - lo > 0.25f32 {
+                let mid = (lo + hi) * 0.5f32
+                if fits_at(meas, text, b, mid, units.view_of()) { lo = mid } else { hi = mid }
+                step += 1u32
+            }
+            let size = std.f32.floor(lo * 4.0f32) / 4.0f32
+            let final_size = if size < min_size { min_size } else { size }
+            .Ok(finish_lines(meas, b, final_size, wrap_measured(meas, text, final_size, ls, b.max_width_px), false))
+        }
+    }
+}
+
+pub fn layout_text_box(text: str, meas: TextMeasurer, b: TextBoxLayout) -> Result<MeasuredLines, str> {
+    if text.len() > 4096u64 { return .Err("text box exceeds 4096 bytes") }
+    if !std.f32.is_finite(b.max_height_px) || b.max_height_px < 0.0f32 { return .Err("invalid box height") }
+    if !std.f32.is_finite(b.letter_spacing_px) || b.letter_spacing_px < 0.0f32 { return .Err("invalid letter spacing") }
+    if !std.f32.is_finite(b.min_font_size_px) || !std.f32.is_finite(b.line_height_mult) || b.line_height_mult <= 0.0f32 {
+        return .Err("invalid text box font metrics")
+    }
+    let lines = try_layout_text_box(text, meas, b)?
+    if lines.measured_width > b.max_width_px || (b.max_height_px > 0.0f32 && lines.measured_height > b.max_height_px) {
+        return .Err("text box too small for one glyph at minimum size")
+    }
+    .Ok(lines)
+}

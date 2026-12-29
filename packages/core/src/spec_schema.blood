@@ -1,0 +1,426 @@
+/// Spec checking against hand-written JSON Schemas (draft 2020-12 subset: `$ref` into `$defs`,
+/// `type`, `properties`, `required`, `items`, `anyOf`, integer `minimum`/`maximum`). Every
+/// structural error comes back with an RFC 6901 JSON pointer, so an agent can fix a spec in one pass.
+namespace hollyblood.core
+
+pub const JSON_SCHEMA_DIALECT: str = "https://json-schema.org/draft/2020-12/schema"
+pub const MAX_SPEC_ISSUES: u64 = 100u64
+
+/// Integer widths the std.json decoder enforces; every spec schema embeds them as `$defs`.
+pub const SPEC_SCHEMA_INT_DEFS: str = r#""u32": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+    "u64": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+    "i32": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
+    "i64": {"type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807}"#
+
+@derive(std.Json, Eq, Show)
+pub struct SpecIssue {
+    pub pointer: str = ""
+    pub message: str = ""
+    pub stage: str = "schema"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SpecCheck {
+    pub errors: Vec<SpecIssue> = []
+    pub warnings: Vec<SpecIssue> = []
+    pub truncated: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv struct IntVal {
+    neg: bool
+    mag: u64
+}
+
+/// Walk state: the report plus the ordinal path (array index or field position) to the current node.
+@derive(Eq, Show)
+priv struct SpecWalk {
+    out: SpecCheck = SpecCheck {}
+    path: Vec<u64> = []
+}
+
+/// Builds a draft 2020-12 schema document whose root is `#/$defs/<root_def>`.
+/// `defs` are `"Name": {...}` fragments; the integer width defs are always appended.
+pub fn spec_schema_doc(kind: str, title: str, root_def: str, defs: [str]) -> str {
+    let body = std.text.join(defs.to_vec(), ",")
+    let head = "{\"$$schema\": \"${JSON_SCHEMA_DIALECT}\", \"$$id\": \"urn:hollyblood:spec:${kind}\", "
+    minify_json("${head}\"title\": ${std.json.encode(title)}, \"$$ref\": \"#/$$defs/${root_def}\", \"$$defs\": {${body}, ${SPEC_SCHEMA_INT_DEFS}}}")
+}
+
+/// Drops insignificant whitespace outside JSON strings so a document prints on one line.
+pub fn minify_json(src: str) -> str {
+    let bs: [u8] = src
+    let out: Vec<u8> = Vec.with_capacity(bs.len)
+    let in_str = false
+    let esc = false
+    for b in bs {
+        if in_str {
+            out.push(b)
+            if esc { esc = false } else if b == '\\' { esc = true } else if b == '"' { in_str = false }
+        } else if b == '"' {
+            in_str = true
+            out.push(b)
+        } else if b != ' ' && b != '\n' && b != '\t' && b != '\r' {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Escapes one JSON pointer reference token (`~` -> `~0`, `/` -> `~1`).
+pub fn json_pointer_token(key: str) -> str {
+    if !key.contains("~") && !key.contains("/") { return key.clone() }
+    key.replace("~", "~0").replace("/", "~1")
+}
+
+priv fn add_issue(mut out: SpecCheck, pointer: str, message: str) {
+    if out.errors.len() >= MAX_SPEC_ISSUES {
+        out.truncated = true
+        return
+    }
+    out.errors.push(SpecIssue { pointer: pointer.clone(), message: message.clone(), stage: "schema" })
+}
+
+priv fn add_warning(mut out: SpecCheck, pointer: str, message: str) {
+    if out.warnings.len() < MAX_SPEC_ISSUES {
+        out.warnings.push(SpecIssue { pointer: pointer.clone(), message: message.clone(), stage: "schema" })
+    }
+}
+
+priv fn line_col(src: str, at: u64) -> str {
+    let bs: [u8] = src
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let i: u64 = 0u64
+    while i < at && i < bs.len {
+        if bs[i] == '\n' {
+            line += 1u64
+            col = 1u64
+        } else {
+            col += 1u64
+        }
+        i += 1u64
+    }
+    "line ${line} column ${col}"
+}
+
+/// Checks `spec_json` against `schema_json` and returns every structural error (capped at
+/// `MAX_SPEC_ISSUES`) plus warnings for fields the decoder would silently ignore.
+/// The walk tracks its position as child ordinals and only spells out a JSON pointer when it
+/// reports an issue, so a clean 500-clip spec costs no per-node string building.
+pub fn check_spec_json(schema_json: str, spec_json: str) -> SpecCheck {
+    let w = SpecWalk {}
+    let schema = match try std.json.Doc.parse(schema_json) {
+        .Ok(d) => d
+        .Err(e) => {
+            add_issue(mut w.out, "", "internal schema is not JSON: ${e.format()}")
+            return w.out
+        }
+    }
+    let doc = match try std.json.Doc.parse(spec_json) {
+        .Ok(d) => d
+        .Err(e) => {
+            add_issue(mut w.out, "", "invalid JSON at ${line_col(spec_json, e.offset())}: ${e.format()}")
+            w.out.errors[0u64].stage = "syntax"
+            return w.out
+        }
+    }
+    let root = schema.root()
+    let top = doc.root()
+    walk_node(top, root, root, top, mut w)
+    w.out
+}
+
+/// The `$ref` target name (`#/$defs/Name` -> `Name`), or empty when the schema is not a local ref.
+pub fn schema_ref_name(schema: std.json.DocNode) -> str {
+    let .Some(r) = schema.get("$$ref") else { return "" }
+    let target = r.as_str() ?? ""
+    if !target.starts_with("#/$$defs/") { return "" }
+    target[8u64..target.len()].clone()
+}
+
+/// The JSON type name of a document node, with `integer` for numbers without fraction or exponent.
+pub fn json_kind_name(n: std.json.DocNode) -> str {
+    if n.is_null() { return "null" }
+    if n.is_bool() { return "boolean" }
+    if n.is_str() { return "string" }
+    if n.is_array() { return "array" }
+    if n.is_object() { return "object" }
+    if is_integer_text(n.raw_bytes()) { "integer" } else { "number" }
+}
+
+priv fn is_integer_text(raw: [u8]) -> bool {
+    for b in raw {
+        if b == '.' || b == 'e' || b == 'E' { return false }
+    }
+    true
+}
+
+priv fn type_matches(want: str, got: str) -> bool {
+    want == got || (want == "number" && got == "integer")
+}
+
+/// Spells out the RFC 6901 pointer for an ordinal path (array index or field position per level).
+priv fn pointer_of(top: std.json.DocNode, path: [u64]) -> str {
+    let out = ""
+    push_pointer(top, path, 0u64, mut out)
+    out
+}
+
+priv fn push_pointer(n: std.json.DocNode, path: [u64], depth: u64, mut out: str) {
+    if depth >= path.len { return }
+    let ord = path[depth]
+    if n.is_array() {
+        out.push("/")
+        std.text.push_u64(mut out, ord)
+        if n.at(ord) is .Some(c) { push_pointer(c, path, depth + 1u64, mut out) }
+        return
+    }
+    let j: u64 = 0u64
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        if j == ord {
+            out.push("/")
+            out.push(json_pointer_token(f.key_str()))
+            push_pointer(f.value, path, depth + 1u64, mut out)
+            return
+        }
+        j += 1u64
+    }
+}
+
+priv fn report(mut w: SpecWalk, top: std.json.DocNode, message: str) {
+    if w.out.errors.len() >= MAX_SPEC_ISSUES {
+        w.out.truncated = true
+        return
+    }
+    add_issue(mut w.out, pointer_of(top, w.path.view_of()), message)
+}
+
+priv fn walk_node(node: std.json.DocNode, schema: std.json.DocNode, root: std.json.DocNode, top: std.json.DocNode, mut w: SpecWalk) {
+    if w.out.truncated { return }
+    if schema.get("$$ref") is .Some(r) {
+        let target = r.as_str() ?? ""
+        if !target.starts_with("#/$$defs/") { return }
+        if fits_int_width(node, target[8u64..target.len()]) { return }
+        let .Some(defs) = root.get("$$defs") else { return }
+        match defs.get(target[8u64..target.len()]) {
+            .Some(def) => walk_node(node, def, root, top, mut w)
+            .None => report(mut w, top, "internal schema has no def `${target}`")
+        }
+        return
+    }
+    if schema.get("anyOf") is .Some(alts) {
+        walk_any_of(node, alts, root, top, mut w)
+        return
+    }
+    let .Some(ty) = schema.get("type") else { return }
+    let want = ty.as_str() ?? ""
+    let got = json_kind_name(node)
+    if !type_matches(want, got) {
+        report(mut w, top, "expected ${want}, found ${got}")
+        return
+    }
+    if want == "integer" {
+        check_int_range(node, schema, root, top, mut w)
+    } else if want == "object" {
+        walk_object(node, schema, root, top, mut w)
+    } else if want == "array" {
+        walk_array(node, schema, root, top, mut w)
+    }
+}
+
+priv fn walk_any_of(node: std.json.DocNode, alts: std.json.DocNode, root: std.json.DocNode, top: std.json.DocNode, mut w: SpecWalk) {
+    let first_err = SpecCheck {}
+    let i: u64 = 0u64
+    while i < alts.len() {
+        let .Some(alt) = alts.at(i) else { return }
+        let trial = SpecWalk { path: w.path.clone() }
+        walk_node(node, alt, root, top, mut trial)
+        if trial.out.errors.is_empty() {
+            for warn in trial.out.warnings { add_warning(mut w.out, warn.pointer, warn.message) }
+            return
+        }
+        if i == 0u64 { first_err = trial.out }
+        i += 1u64
+    }
+    for e in first_err.errors { add_issue(mut w.out, e.pointer, e.message) }
+}
+
+priv fn int_val(n: std.json.DocNode) -> Option<IntVal> {
+    if n.as_u64() is .Some(u) { return .Some(IntVal { neg: false, mag: u }) }
+    if n.as_i64() is .Some(i) {
+        let mag = (0i64 - (i + 1i64)).to_u64() + 1u64
+        return .Some(IntVal { neg: true, mag: mag })
+    }
+    .None
+}
+
+priv fn int_lt(a: IntVal, b: IntVal) -> bool {
+    if a.neg != b.neg { return a.neg }
+    if a.neg { a.mag > b.mag } else { a.mag < b.mag }
+}
+
+priv fn bound_text(s: std.json.DocNode, key: str) -> str {
+    let .Some(b) = s.get(key) else { return "" }
+    std.text.from_utf8_slice(b.raw_bytes()) ?? ""
+}
+
+/// Fast path for the shared `u32`/`u64`/`i32`/`i64` defs: an in-range integer needs no def
+/// lookup or bound parsing. Anything else falls through to the generic walk, which reports it.
+priv fn fits_int_width(node: std.json.DocNode, name: str) -> bool {
+    let signed = name == "i32" || name == "i64"
+    if !signed && name != "u32" && name != "u64" { return false }
+    if json_kind_name(node) != "integer" { return false }
+    let .Some(v) = int_val(node) else { return false }
+    if v.neg && !signed { return false }
+    match name {
+        "u32" => v.mag <= 4294967295u64
+        "i32" => if v.neg { v.mag <= 2147483648u64 } else { v.mag <= 2147483647u64 }
+        "i64" => if v.neg { v.mag <= 9223372036854775808u64 } else { v.mag <= 9223372036854775807u64 }
+        _ => true
+    }
+}
+
+priv fn check_int_range(node: std.json.DocNode, s: std.json.DocNode, root: std.json.DocNode, top: std.json.DocNode, mut w: SpecWalk) {
+    let in_range = if int_val(node) is .Some(v) {
+        let too_low = s.get("minimum") is .Some(lo) && int_val(lo) is .Some(lv) && int_lt(v, lv)
+        let too_high = s.get("maximum") is .Some(hi) && int_val(hi) is .Some(hv) && int_lt(hv, v)
+        !too_low && !too_high
+    } else {
+        false
+    }
+    if !in_range {
+        report(mut w, top, "integer out of range [${bound_text(s, "minimum")}, ${bound_text(s, "maximum")}]")
+    }
+}
+
+priv fn walk_array(node: std.json.DocNode, s: std.json.DocNode, root: std.json.DocNode, top: std.json.DocNode, mut w: SpecWalk) {
+    let .Some(items) = s.get("items") else { return }
+    let i: u64 = 0u64
+    let it = node.elems()
+    while it.next(node) is .Some(el) {
+        w.path.push(i)
+        walk_node(el, items, root, top, mut w)
+        let _ = try w.path.pop()
+        if w.out.truncated { return }
+        i += 1u64
+    }
+}
+
+/// True when an earlier field of `node` (before ordinal `ord`) already used `key`.
+priv fn repeats_earlier_key(node: std.json.DocNode, key: str, ord: u64) -> bool {
+    let j: u64 = 0u64
+    let it = node.fields()
+    while j < ord && it.next(node) is .Some(f) {
+        if f.key_str() == key { return true }
+        j += 1u64
+    }
+    false
+}
+
+/// Objects up to this many fields find duplicates by rescanning earlier keys (no allocation);
+/// wider ones use a set, so a hostile 150K-field object stays linear instead of O(fields^2).
+priv const DUP_RESCAN_MAX_FIELDS: u64 = 32u64
+
+/// True when `key` (field `ord` of `node`) repeats an earlier field.
+priv fn is_duplicate_key(node: std.json.DocNode, key: str, ord: u64, wide: bool, mut seen: Set<str>) -> bool {
+    if wide { return !seen.insert(key.clone()) }
+    ord > 0u64 && repeats_earlier_key(node, key, ord)
+}
+
+/// Warns about a field the decoder ignores; the pointer and hint are built only under the cap.
+priv fn warn_unknown_field(mut w: SpecWalk, top: std.json.DocNode, key: str, props: Option<std.json.DocNode>) {
+    if w.out.warnings.len() >= MAX_SPEC_ISSUES { return }
+    add_warning(mut w.out, pointer_of(top, w.path.view_of()), unknown_field_message(key, props))
+}
+
+priv fn walk_object(node: std.json.DocNode, s: std.json.DocNode, root: std.json.DocNode, top: std.json.DocNode, mut w: SpecWalk) {
+    let props = s.get("properties")
+    let wide = node.len() > DUP_RESCAN_MAX_FIELDS
+    let seen: Set<str> = if wide { Set.with_capacity(node.len()) } else { Set.new() }
+    let ord: u64 = 0u64
+    let it = node.fields()
+    while it.next(node) is .Some(f) {
+        let key = f.key_str()
+        w.path.push(ord)
+        if is_duplicate_key(node, key, ord, wide, mut seen) {
+            report(mut w, top, "duplicate field")
+        } else {
+            let prop: Option<std.json.DocNode> = if props is .Some(p) { p.get(key) } else { Option.None }
+            match prop {
+                .Some(ps) => walk_node(f.value, ps, root, top, mut w)
+                .None => warn_unknown_field(mut w, top, key, props)
+            }
+        }
+        let _ = try w.path.pop()
+        ord += 1u64
+    }
+    let .Some(req) = s.get("required") else { return }
+    let ri = req.elems()
+    while ri.next(req) is .Some(r) {
+        let name = r.as_str() ?? ""
+        if node.get(name) is .None {
+            if w.out.errors.len() >= MAX_SPEC_ISSUES {
+                w.out.truncated = true
+                return
+            }
+            add_issue(mut w.out, "${pointer_of(top, w.path.view_of())}/${json_pointer_token(name)}", "missing required field")
+        }
+    }
+}
+
+priv fn unknown_field_message(key: str, props: Option<std.json.DocNode>) -> str {
+    let base = "unknown field, ignored by the decoder"
+    let .Some(p) = props else { return base }
+    let best = ""
+    let best_d: u64 = 3u64
+    let it = p.fields()
+    while it.next(p) is .Some(f) {
+        let name = f.key_str()
+        let d = edit_distance_within(key, name, 2u64)
+        if d < best_d {
+            best_d = d
+            best = name
+        }
+    }
+    if best.is_empty() { base } else { "${base}; did you mean `${best}`?" }
+}
+
+/// Levenshtein distance over bytes, used for did-you-mean hints on unknown spec fields.
+pub fn edit_distance(a: str, b: str) -> u64 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let prev: Vec<u64> = []
+    for j in 0u64..=bb.len { prev.push(j) }
+    let i: u64 = 1u64
+    while i <= ab.len {
+        let cur: Vec<u64> = [i]
+        let j: u64 = 1u64
+        while j <= bb.len {
+            let cost = if ab[i - 1u64] == bb[j - 1u64] { 0u64 } else { 1u64 }
+            let best = std.num.min(prev[j] + 1u64, cur[j - 1u64] + 1u64)
+            cur.push(std.num.min(best, prev[j - 1u64] + cost))
+            j += 1u64
+        }
+        prev = cur
+        i += 1u64
+    }
+    prev[bb.len]
+}
+
+/// `edit_distance(a, b)` when it can be at most `max`, else `max + 1`. The distance is never below
+/// the length gap, so a hostile megabyte-long name costs O(1) instead of O(len * len) per candidate.
+pub fn edit_distance_within(a: str, b: str, max: u64) -> u64 {
+    let gap = if a.len() > b.len() { a.len() - b.len() } else { b.len() - a.len() }
+    if gap > max { return max + 1u64 }
+    std.num.min(edit_distance(a, b), max + 1u64)
+}
+
+/// Decodes a spec with the real std.json decoder; failures name the field, line and column.
+pub fn decode_spec<T: std.Json>(raw: str) -> Result<T, str> {
+    match try std.json.decode<T>(raw) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err("${e.format()} (${line_col(raw, e.offset())})")
+    }
+}

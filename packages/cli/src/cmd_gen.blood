@@ -1,0 +1,105 @@
+/// Headless JSON CLI subcommands for `hollyblood gen` (mandatory dry-run default, $0 spend).
+namespace hollyblood.cli
+
+@derive(std.Json, Eq, Show)
+pub struct GenCatalogPayload {
+    pub ok: bool = true
+    pub count: u64 = 0u64
+    pub adapters: Vec<hollyblood.gen.ProviderAdapterSpec> = []
+}
+
+priv fn build_gen_request_from_flags(args: [str]) -> Result<hollyblood.gen.GenRequest, str> {
+    let mod_raw = flag_str(args, "--modality", "image")
+    let modality = hollyblood.gen.parse_modality(mod_raw)?
+    let prompt = flag_str(args, "--prompt", "")
+    let width = flag_i64(args, "--width", 1024i64)?
+    let height = flag_i64(args, "--height", 1024i64)?
+    let count = flag_i64(args, "--count", 1i64)?
+    let duration_sec = flag_f64(args, "--duration-sec", 5.0)?
+    let seed = flag_i64(args, "--seed", 0i64)?
+    let max_cost_cents = flag_i64(args, "--max-cost-cents", hollyblood.gen.DEFAULT_MAX_COST_CENTS)?
+    let no_dry_run = flag_bool(args, "--no-dry-run")
+    if no_dry_run && flag_bool(args, "--dry-run") { return .Err("conflicting dry-run flags") }
+    let allow_live = flag_bool(args, "--allow-live-spend")
+    .Ok(hollyblood.gen.GenRequest {
+        modality: modality,
+        provider: flag_str(args, "--provider", ""),
+        model: flag_str(args, "--model", ""),
+        prompt: prompt,
+        negative_prompt: flag_str(args, "--negative-prompt", ""),
+        width: width,
+        height: height,
+        duration_sec: duration_sec,
+        count: count,
+        voice_id: flag_str(args, "--voice-id", ""),
+        seed: seed,
+        dry_run: !no_dry_run,
+        allow_live_spend: allow_live,
+        max_cost_cents: max_cost_cents,
+        idempotency_key: flag_str(args, "--idempotency-key", ""),
+        output_path: flag_str(args, "--out", ""),
+        vault_path: flag_str(args, "--vault", ""),
+        otel_log_path: flag_str(args, "--otel", ""),
+    })
+}
+
+priv fn cmd_gen_catalog(args: [str]) -> (u8, str) {
+    let mod_raw = flag_str(args, "--modality", "")
+    let adapters = if mod_raw.trim().is_empty() {
+        hollyblood.gen.list_adapters()
+    } else {
+        match hollyblood.gen.parse_modality(mod_raw) {
+            .Ok(m) => hollyblood.gen.list_adapters_for_modality(m)
+            .Err(e) => return err_json("bad_modality", e)
+        }
+    }
+    let n = adapters.len()
+    (0u8, std.json.encode(GenCatalogPayload { ok: true, count: n, adapters: adapters }))
+}
+
+priv fn cmd_gen_estimate(args: [str]) -> (u8, str) {
+    let req = match build_gen_request_from_flags(args) {
+        .Ok(r) => r
+        .Err(e) => return err_json("bad_gen_request", e)
+    }
+    match hollyblood.gen.estimate_cost(req) {
+        .Ok(est) => (0u8, std.json.encode(est))
+        .Err(e) => err_json("estimate_failed", e)
+    }
+}
+
+priv fn cmd_gen_run(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    let req = match build_gen_request_from_flags(args) {
+        .Ok(r) => r
+        .Err(e) => return err_json("bad_gen_request", e)
+    }
+    let idem_db = flag_str(args, "--idempotency-db", "")
+    let vault_pass = match std.sys.Env.var("HOLLYBLOOD_VAULT_PASSPHRASE") {
+        .Some(v) => v
+        .None => ""
+    }
+    let guard = hollyblood.gen.SpendGuardPolicy.default_safe()
+    let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+    match hollyblood.gen.execute_generation_with_idempotency(req, mut guard, vault_pass, idem_db, now_ms) {
+        .Ok(res) => {
+            let code = if res.ok { 0u8 } else { 1u8 }
+            (code, std.json.encode(res))
+        }
+        .Err(e) => err_json("gen_failed", e)
+    }
+}
+
+pub fn dispatch_gen(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    if args.is_empty() {
+        return err_json("missing_subcommand", "usage: hollyblood gen <catalog|estimate|run|dialogue>")
+    }
+    let sub = hollyblood.core.ascii_lower_trim(args[0u64])
+    let rest = slice_args(args, 1u64)
+    match sub {
+        "catalog" => cmd_gen_catalog(rest.view_of())
+        "estimate" => cmd_gen_estimate(rest.view_of())
+        "run" => cmd_gen_run(rest.view_of())
+        "dialogue" => cmd_gen_dialogue(rest.view_of())
+        _ => err_json("unknown_subcommand", "unknown gen subcommand: ${args[0u64]}")
+    }
+}

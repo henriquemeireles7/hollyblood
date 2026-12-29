@@ -1,0 +1,50 @@
+namespace hollyblood.cli
+
+test "storyboard compares tiers, propagates references and never spends" {
+    let film = hollyblood.gen.StoryboardShotSpec { kind: "film", duration_ms: 750u64, keyframes: hollyblood.gen.StartEndKeyframes { end: "bridge.png" } }
+    let ai = hollyblood.gen.StoryboardShotSpec { kind: "ai", duration_ms: 1000u64, prompt: "turntable", camera: hollyblood.gen.CameraMotionSpec { kind: "orbit", amount: 40.0 } }
+    let spec = hollyblood.gen.StoryboardSpec { shots: [film, ai], references: hollyblood.gen.ReferenceSheet { product: "pack.png", seed: 39i64 } }
+    let .Ok(d) = hollyblood.gen.plan_storyboard(spec) else { assert false; return }
+    assert d.duration_ms == 1750u64 && d.shots.len() == 2u64
+    assert d.shots[1u64].keyframes.start == "bridge.png"
+    assert d.shots[1u64].seed == 39i64
+    assert d.shots[1u64].camera_samples[2u64] == 20.0
+    assert d.shots[1u64].conditioning.contains("promptImage")
+    assert d.shots[1u64].conditioning.contains("pack.png")
+    assert d.selected_cents == d.draft_cents && d.spent_cents == 0i64
+    spec.quality = "final_master"
+    let .Ok(m) = hollyblood.gen.plan_storyboard(spec) else { assert false; return }
+    assert m.shots[1u64].conditioning.contains("lastFrame")
+    assert m.selected_cents == m.final_cents && m.spent_cents == 0i64
+    assert m.cost_delta_cents == m.selected_cents - d.selected_cents && m.cost_delta_cents > 0i64
+}
+
+test "storyboard rejects invalid cameras, unsafe paths and unsupported profiles" {
+    let shot = hollyblood.gen.StoryboardShotSpec { kind: "clip", duration_ms: 1000u64, media: "../leak.mp4" }
+    let s = hollyblood.gen.StoryboardSpec { shots: [shot] }
+    assert hollyblood.gen.plan_storyboard(s).is_err()
+    s.shots[0u64].media = "file.mp4"
+    s.references.style = "https://example.invalid/style"
+    assert hollyblood.gen.plan_storyboard(s).is_err()
+    s.references.style = ""
+    s.quality = "fast"
+    assert hollyblood.gen.plan_storyboard(s).is_err()
+    s.quality = "draft_turbo"
+    s.references.seed = 0i64
+    assert hollyblood.gen.plan_storyboard(s).is_err()
+    s.references.seed = 1i64
+    s.aspect_ratio = "invalid"
+    assert hollyblood.gen.plan_storyboard(s).is_err()
+    assert hollyblood.gen.camera_samples(hollyblood.gen.CameraMotionSpec { kind: "zoom", amount: 5.0 }).is_err()
+}
+
+test "local storyboard refuses absent AI footage and remote QA input" {
+    provide { std.sys.Host } {
+        let ai = hollyblood.gen.StoryboardShotSpec { kind: "ai", duration_ms: 1000u64, prompt: "orbit" }
+        let s = hollyblood.gen.StoryboardSpec { shots: [ai] }
+        assert hollyblood.gen.plan_storyboard(s).is_ok()
+        assert render_storyboard(s, "story.mp4").is_err()
+        let (code, body) = run_cli(["qa","https://example.invalid/clip.mp4"])
+        assert code != 0u8 && body.contains("qa_failed")
+    }
+}

@@ -1,0 +1,58 @@
+namespace hollyblood.motion
+
+/// A position signal is a bounded sum of pixel literals and earlier layer properties.
+/// Forward references and ambiguous IDs are rejected, so cycles need no recursive evaluation.
+priv fn signal_field(comp: CompositionSpec, before: u64, term: str) -> Result<f64, str> {
+    if (try std.num.parse_f64(term)) is .Ok(n) {
+        if !std.f64.is_finite(n) { return .Err("invalid signal number") }
+        return .Ok(n)
+    }
+    let parts = term.split(".")
+    if parts.len() != 2u64 { return .Err("expected layer.property or pixel number") }
+    let found = before
+    let i = 0u64
+    while i < before {
+        if comp.sequences[i].id == parts[0u64] {
+            if found != before { return .Err("ambiguous layer in signal") }
+            found = i
+        }
+        i += 1u64
+    }
+    if found == before { return .Err("signal must reference an earlier layer") }
+    let seq = comp.sequences[found]
+    match parts[1u64] {
+        "x" => .Ok(seq.x_pct * comp.width.to_f64())
+        "y" => .Ok(seq.y_pct * comp.height.to_f64())
+        "width" => .Ok(seq.width_px)
+        "height" => .Ok(seq.height_px)
+        _ => .Err("unsupported signal property")
+    }
+}
+
+priv fn resolve_position(comp: CompositionSpec, before: u64, expr: str) -> Result<f64, str> {
+    if expr.len() > 256u64 || comp.width == 0u32 || comp.height == 0u32 { return .Err("invalid signal or canvas") }
+    let terms = expr.split("+")
+    if terms.len() > 12u64 { return .Err("position signal exceeds 12 terms") }
+    let value = 0.0f64
+    for term in terms {
+        let n = signal_field(comp, before, term.trim())?
+        value += n
+    }
+    .Ok(value)
+}
+
+priv fn animated_svg(comp: CompositionSpec) -> bool {
+    for s in comp.sequences {
+        if s.rms_gain != 0.0 || !s.steps.is_empty() || !s.chart.points.is_empty() || !s.morph_from.is_empty() { return true }
+    }
+    false
+}
+
+priv fn validate_signals(s: SequenceSpec) -> Result<bool, str> {
+    if !std.f64.is_finite(s.rms_gain) || s.rms_gain < 0.0 || s.rms_gain > 4.0 { return .Err("RMS gain must be 0..4") }
+    if !std.f64.is_finite(s.width_px) || s.width_px < 0.0 || !std.f64.is_finite(s.height_px) || s.height_px < 0.0 {
+        return .Err("invalid layer dimensions")
+    }
+    if s.width_px > 32768.0 || s.height_px > 32768.0 { return .Err("layer dimensions exceed 32768px") }
+    validate_code_steps(s)
+}

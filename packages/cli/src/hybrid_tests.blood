@@ -1,0 +1,339 @@
+/// Unit and end-to-end offline tests for `hollyblood hybrid` (`hybrid.blood`, strictly $0 spend).
+namespace hollyblood.cli
+
+priv fn push_u16_le(mut buf: std.bytes.Bytes, v: u16) {
+    buf.push_byte((v & 0xFFu16).to_u8())
+    buf.push_byte(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut buf: std.bytes.Bytes, v: u32) {
+    buf.push_byte((v & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn write_synthetic_wav_fixture(path: str, duration_ms: u64) -> Result<bool, str> needs { std.sys.Fs } {
+    let sample_rate: u32 = 16000u32
+    let num_samples: u32 = ((sample_rate.to_u64() * duration_ms) / 1000u64).to_u32()
+    let data_bytes: u32 = num_samples * 2u32
+    let buf = std.bytes.Bytes.with_capacity(44u64 + data_bytes.to_u64())
+    buf.push_str("RIFF")
+    push_u32_le(mut buf, 36u32 + data_bytes)
+    buf.push_str("WAVE")
+    buf.push_str("fmt ")
+    push_u32_le(mut buf, 16u32)
+    push_u16_le(mut buf, 1u16)
+    push_u16_le(mut buf, 1u16)
+    push_u32_le(mut buf, sample_rate)
+    push_u32_le(mut buf, sample_rate * 2u32)
+    push_u16_le(mut buf, 2u16)
+    push_u16_le(mut buf, 16u16)
+    buf.push_str("data")
+    push_u32_le(mut buf, data_bytes)
+    let i: u32 = 0u32
+    while i < num_samples {
+        let phase = 2.0 * std.f64.PI * 440.0 * (i.to_f64() / sample_rate.to_f64())
+        let sample_i = (std.f64.sin(phase) * 8000.0).to_i32()
+        let raw_u16 = (sample_i & 0xFFFFi32).to_u16()
+        push_u16_le(mut buf, raw_u16)
+        i += 1u32
+    }
+    if (try std.sys.Fs.write_atomic(path, buf.view_of())) is .Err(_) {
+        return .Err("failed writing synthetic WAV fixture: ${path}")
+    }
+    .Ok(true)
+}
+
+priv fn make_base_test_hybrid_spec(out_path: str) -> HybridPipelineSpec {
+    HybridPipelineSpec {
+        id: "hybrid_unit",
+        width: 320u32,
+        height: 180u32,
+        fps: 10u32,
+        duration_ms: 500u64,
+        dry_run: true,
+        allow_live_spend: false,
+        broll: HybridBrollSlot {
+            id: "broll_hero",
+            modality: "video",
+            provider: "google",
+            model: "veo-3",
+            prompt: "Studio ceramic liquid splash macro orbit",
+            duration_sec: 4u32,
+            fixture_media_path: "",
+            fallback_film_template: "liquid_splash",
+        },
+        voice: HybridVoiceSlot {
+            enabled: false,
+            provider: "elevenlabs",
+            model: "",
+            script_text: "",
+            voice_id: "default",
+            fixture_audio_path: "",
+        },
+        overlay: HybridOverlaySpec {
+            template: "lower_third_card",
+            title: "HOLLYBLOOD HYBRID",
+            subtitle: "AI B-Roll + Code Plate",
+            badge: "DRY RUN",
+            theme_preset: "obsidian",
+            theme_mode: "dark",
+            x: 0i32,
+            y: 0i32,
+            start_sec: 0.1,
+            end_sec: 0.5,
+        },
+        output_path: out_path.clone(),
+        receipt_dir: "",
+    }
+}
+
+test "hybrid $0 guard strictly rejects allow_live_spend=true or dry_run=false before any work" {
+    provide { std.sys.Host } {
+        let live_spec = make_base_test_hybrid_spec("/tmp/should_never_write_1.mp4")
+        live_spec.allow_live_spend = true
+        let r1 = validate_hybrid_spec(live_spec.clone())
+        assert r1 is .Err(msg1) && msg1.contains("hybrid pipeline requires dry_run=true and allow_live_spend=false ($0 guard)")
+        let r1_run = run_hybrid_pipeline(live_spec)
+        assert r1_run.is_err()
+
+        let no_dry = make_base_test_hybrid_spec("/tmp/should_never_write_2.mp4")
+        no_dry.dry_run = false
+        let r2 = validate_hybrid_spec(no_dry.clone())
+        assert r2 is .Err(msg2) && msg2.contains("$0 guard")
+        let r2_plan = plan_hybrid_pipeline(no_dry)
+        assert r2_plan.is_err()
+
+        let (c_cli1, out_cli1) = cmd_hybrid([
+            "run",
+            "--prompt", "Forbidden live run",
+            "--out", "/tmp/never_created.mp4",
+            "--allow-live-spend",
+        ])
+        assert c_cli1 == 1u8
+        assert out_cli1.contains("$0 guard")
+
+        let (c_cli2, out_cli2) = cmd_hybrid([
+            "plan",
+            "--prompt", "Forbidden no dry run",
+            "--no-dry-run",
+        ])
+        assert c_cli2 == 1u8
+        assert out_cli2.contains("$0 guard")
+    }
+}
+
+test "hybrid validator rejects path traversal, SSRF protocols, leading-dash paths, and bad dims" {
+    let s1 = make_base_test_hybrid_spec("../escape.mp4")
+    assert validate_hybrid_spec(s1).is_err()
+
+    let s2 = make_base_test_hybrid_spec("http://169.254.169.254/latest/meta-data")
+    assert validate_hybrid_spec(s2).is_err()
+
+    let s3 = make_base_test_hybrid_spec("-y")
+    assert validate_hybrid_spec(s3).is_err()
+
+    let s4 = make_base_test_hybrid_spec("/tmp/ok.mp4")
+    s4.broll.fixture_media_path = "file:///etc/passwd"
+    assert validate_hybrid_spec(s4).is_err()
+
+    let s5 = make_base_test_hybrid_spec("/tmp/ok.mp4")
+    s5.broll.fixture_media_path = "/tmp/../etc/shadow"
+    assert validate_hybrid_spec(s5).is_err()
+
+    let s6 = make_base_test_hybrid_spec("/tmp/ok.mp4")
+    s6.voice.fixture_audio_path = "https://evil.internal/audio.wav"
+    assert validate_hybrid_spec(s6).is_err()
+
+    let s7 = make_base_test_hybrid_spec("/tmp/ok.mp4")
+    s7.receipt_dir = "../bad_receipts"
+    assert validate_hybrid_spec(s7).is_err()
+
+    let s8 = make_base_test_hybrid_spec("/tmp/ok.mp4")
+    s8.width = 321u32
+    assert validate_hybrid_spec(s8).is_err()
+
+    let s9 = make_base_test_hybrid_spec("/tmp/ok.mp4")
+    s9.broll.prompt = "   "
+    assert validate_hybrid_spec(s9).is_err()
+
+    // JSON round-trip preserves spec fields accurately
+    let clean = make_base_test_hybrid_spec("/tmp/hybrid_roundtrip.mp4")
+    assert validate_hybrid_spec(clean.clone()).is_ok()
+    let encoded = std.json.encode(clean.clone())
+    assert parse_hybrid_spec_json(encoded) == .Ok(clean)
+}
+
+test "hybrid end-to-end offline pipeline composites Cinema 3D B-roll + bloodui plate + WAV voiceover at $0 spend" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-hybrid-e2e-")?
+        defer { let _ = try td.close() }
+
+        let wav_path = std.path.join(td.path(), "voiceover.wav")
+        let .Ok(_) = write_synthetic_wav_fixture(wav_path.clone(), 600u64) else {
+            assert false
+            return
+        }
+        let receipt_dir = std.path.join(td.path(), "receipts")
+        let out_mp4 = std.path.join(td.path(), "hybrid_final.mp4")
+
+        let spec = make_base_test_hybrid_spec(out_mp4.clone())
+        spec.receipt_dir = receipt_dir.clone()
+        spec.voice = HybridVoiceSlot {
+            enabled: true,
+            provider: "elevenlabs",
+            model: "",
+            script_text: "Hollyblood hybrid studio blends planned AI B-roll with crisp code overlays.",
+            voice_id: "studio_host",
+            fixture_audio_path: wav_path.clone(),
+        }
+
+        let .Ok(res) = run_hybrid_pipeline(spec) else {
+            assert false
+            return
+        }
+        assert res.ok
+        assert res.mode == "dry_run"
+        assert res.total_spent_cents == 0i64
+        assert res.broll_gen.spent_cents == 0i64
+        assert res.broll_gen.mode == "dry_run"
+        assert res.voice_gen_planned
+        assert res.voice_estimated_cents > 0i64
+        assert res.total_estimated_cents == res.broll_gen.cost.estimated_cents + res.voice_estimated_cents
+        assert res.total_estimated_cents > 0i64
+        assert res.base_broll_source == "cinema3d:liquid_splash"
+        assert !res.plate_backend_used.is_empty()
+        assert res.audio_muxed
+        assert res.width == 320u32
+        assert res.height == 180u32
+        assert res.file_bytes > 1000u64
+
+        // Independently probe final output MP4 with hollyblood.edit.probe_media_info
+        let .Ok(probe) = hollyblood.edit.probe_media_info(out_mp4) else {
+            assert false
+            return
+        }
+        assert probe.has_video
+        assert probe.has_audio
+        assert probe.width == 320u32
+        assert probe.height == 180u32
+        assert probe.file_bytes > 1000u64
+
+        // Receipts were written inside receipt_dir with $0 spend
+        let broll_receipt = std.path.join(receipt_dir.clone(), "hybrid_unit_broll_receipt.json")
+        let voice_receipt = std.path.join(receipt_dir, "hybrid_unit_voice_receipt.json")
+        assert std.sys.Fs.read_text(broll_receipt)?.contains("\"spent_cents\":0")
+        assert std.sys.Fs.read_text(voice_receipt)?.contains("\"spent_cents\":0")
+    }
+}
+
+test "cmd_hybrid JSON CLI contract for plan and run returns verified JSON with $0 spend" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-hybrid-cli-")?
+        defer { let _ = try td.close() }
+
+        // 1. cmd_hybrid plan via flags (strictly $0 spend, fast dry-run plan)
+        let (c_plan, out_plan) = cmd_hybrid([
+            "plan",
+            "--id", "cli_plan_01",
+            "--provider", "google",
+            "--model", "veo-3",
+            "--prompt", "Product monolith studio lighting orbit",
+            "--duration-sec", "4",
+            "--voice-script", "Ship headless video with zero browser bloat.",
+            "--width", "320",
+            "--height", "180",
+            "--fps", "10",
+            "--duration-ms", "400",
+        ])
+        assert c_plan == 0u8
+        assert out_plan.contains("\"ok\":true")
+        assert out_plan.contains("\"mode\":\"plan\"")
+        assert out_plan.contains("\"total_spent_cents\":0")
+        assert out_plan.contains("\"voice_gen_planned\":true")
+        assert out_plan.contains("\"total_estimated_cents\":155")
+
+        // 2. cmd_hybrid run via --spec JSON file producing a real verified MP4
+        let out_mp4 = std.path.join(td.path(), "cli_hybrid.mp4")
+        let spec = make_base_test_hybrid_spec(out_mp4.clone())
+        spec.id = "cli_run_01"
+        spec.duration_ms = 400u64
+        let spec_path = std.path.join(td.path(), "hybrid_spec.json")
+        std.sys.write_text(spec_path.clone(), std.json.encode(spec))?
+
+        let (c_run, out_run) = cmd_hybrid(["run", "--spec", spec_path])
+        assert c_run == 0u8
+        assert out_run.contains("\"ok\":true")
+        assert out_run.contains("\"mode\":\"dry_run\"")
+        assert out_run.contains("\"total_spent_cents\":0")
+        assert out_run.contains("\"width\":320")
+        assert out_run.contains("\"height\":180")
+        assert hollyblood.edit.fs_file_size(out_mp4.clone()) > 1000u64
+
+        // 2b. cmd_hybrid run via --fixture-broll uses existing offline MP4 directly at $0 spend
+        let fix_out = std.path.join(td.path(), "cli_hybrid_fixture.mp4")
+        let (c_fix, out_fix) = cmd_hybrid([
+            "run",
+            "--id", "cli_fixture_01",
+            "--prompt", "Offline fixture plate verification",
+            "--fixture-broll", out_mp4,
+            "--width", "320",
+            "--height", "180",
+            "--fps", "10",
+            "--duration-ms", "400",
+            "--out", fix_out.clone(),
+        ])
+        assert c_fix == 0u8
+        assert out_fix.contains("\"base_broll_source\":\"fixture\"")
+        assert out_fix.contains("\"total_spent_cents\":0")
+        assert hollyblood.edit.fs_file_size(fix_out) > 1000u64
+
+        // 3. Unknown / missing subcommand returns structured JSON error envelope
+        let (c_miss, out_miss) = cmd_hybrid([])
+        assert c_miss == 1u8
+        assert out_miss.contains("\"error_code\":\"missing_subcommand\"")
+        let (c_unk, out_unk) = cmd_hybrid(["bogus"])
+        assert c_unk == 1u8
+        assert out_unk.contains("\"error_code\":\"unknown_subcommand\"")
+    }
+}
+
+test "hybrid LiveApproved dual opt-in routes cleanly through hollyblood.gen spend guard, vault, and idempotency" {
+    provide { std.sys.Host } {
+        // Explicit 3-state classification
+        let base = make_base_test_hybrid_spec("/tmp/hybrid_live_guard_test.mp4")
+        assert classify_hybrid_spend(base.clone()) == .DryRunSafe
+
+        let opt_both = base.clone()
+        opt_both.dry_run = false
+        opt_both.allow_live_spend = true
+        assert classify_hybrid_spend(opt_both.clone()) == .LiveApproved
+        assert validate_hybrid_spec(opt_both.clone()).is_ok()
+
+        // Dual opt-in without BYO credential fails closed inside hollyblood.gen at $0 spend
+        let r_missing = run_hybrid_pipeline(opt_both.clone())
+        assert r_missing is .Err(msg) && msg.contains("missing_byo_credential")
+
+        // Dual opt-in exceeding max_cost_cents fails closed inside hollyblood.gen spend guard at $0 spend
+        let over_cap = opt_both.clone()
+        over_cap.max_cost_cents = 5i64
+        let r_cap = run_hybrid_pipeline(over_cap)
+        assert r_cap is .Err(msg2) && msg2.contains("exceeds request cap")
+
+        // Plan mode with dual opt-in checks prepare_live_request without spending money
+        let r_plan = plan_hybrid_pipeline(opt_both)
+        assert r_plan is .Err(msg3) && msg3.contains("missing BYO credential")
+
+        // CLI with both --no-dry-run and --allow-live-spend passes validator and hits hollyblood.gen vault guard ($0 spend)
+        let (c_cli, out_cli) = cmd_hybrid([
+            "run",
+            "--prompt", "Live dual opt-in guard verification",
+            "--out", "/tmp/never_written_live.mp4",
+            "--no-dry-run",
+            "--allow-live-spend",
+        ])
+        assert c_cli == 1u8
+        assert out_cli.contains("missing_byo_credential")
+    }
+}

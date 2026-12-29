@@ -1,0 +1,612 @@
+namespace hollyblood.edit
+
+pub const TIMELINE_SCHEMA_VERSION: str = "hollyblood.timeline.v1"
+pub const MAX_TIMELINE_CLIPS: u64 = 64u64
+pub const MAX_AUDIO_LAYERS: u64 = 16u64
+pub const MAX_CAPTION_WORDS: u64 = 20_000u64
+
+@derive(std.Json, Eq, Show)
+pub struct WordToken {
+    pub text: str
+    pub start_ms: u64
+    pub end_ms: u64
+    pub confidence: f64
+    pub is_filler: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KeepRange {
+    pub start_ms: u64
+    pub end_ms: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SilenceSpan {
+    pub start_ms: u64
+    pub end_ms: u64
+    pub duration_ms: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TimelineClip {
+    pub id: str = ""
+    pub source_path: str
+    pub start_ms: u64 = 0u64
+    pub end_ms: u64 = 0u64
+    pub speed: f64 = 1.0
+    pub mute: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AudioLayer {
+    pub id: str = ""
+    pub source_path: str
+    pub offset_ms: u64 = 0u64
+    pub gain_db: f64 = 0.0
+    pub duck_under_speech: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CaptionTrackSpec {
+    pub enabled: bool = false
+    pub preset: str = "HormoziBold"
+    pub ass_path: str = ""
+    pub words: Vec<WordToken> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ExportSpec {
+    pub output_path: str
+    pub aspect_ratio: str = "9:16"
+    pub fps: u32 = 30u32
+    pub crf: u32 = 23u32
+    pub preset: str = "fast"
+    pub normalize_loudness: bool = true
+    pub target_lufs: f64 = -14.0
+    pub true_peak_dbtp: f64 = -1.5
+    pub lra: f64 = 11.0
+    pub enforce_upscale_cap: bool = false
+    pub otel_log_path: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TimelineSpec {
+    pub schema_version: str = "hollyblood.timeline.v1"
+    pub id: str = ""
+    pub title: str = ""
+    pub clips: Vec<TimelineClip> = []
+    pub audio_layers: Vec<AudioLayer> = []
+    pub captions: CaptionTrackSpec = CaptionTrackSpec {}
+    pub export: ExportSpec
+}
+
+priv fn is_valid_x264_preset(p: str) -> bool {
+    p == "ultrafast" || p == "superfast" || p == "veryfast" || p == "faster"
+        || p == "fast" || p == "medium" || p == "slow" || p == "slower" || p == "veryslow"
+}
+
+priv fn validate_clips(clips: [TimelineClip]) -> Result<bool, str> {
+    if clips.is_empty() { return .Err("timeline must contain at least one clip") }
+    if clips.len > MAX_TIMELINE_CLIPS {
+        return .Err("timeline clip count (${clips.len}) exceeds max cap (${MAX_TIMELINE_CLIPS})")
+    }
+    for c in clips {
+        if !is_safe_media_path(c.source_path) { return .Err("unsafe clip source_path: ${c.source_path}") }
+        if c.end_ms > 0u64 && c.end_ms <= c.start_ms {
+            return .Err("clip end_ms must exceed start_ms")
+        }
+        if !std.f64.is_finite(c.speed) || c.speed <= 0.0 || c.speed > 8.0 {
+            return .Err("clip speed must be in (0.0, 8.0]")
+        }
+    }
+    .Ok(true)
+}
+
+priv fn validate_audio_layers(layers: [AudioLayer]) -> Result<bool, str> {
+    if layers.len > MAX_AUDIO_LAYERS {
+        return .Err("audio layer count (${layers.len}) exceeds max cap (${MAX_AUDIO_LAYERS})")
+    }
+    for l in layers {
+        if !is_safe_media_path(l.source_path) { return .Err("unsafe audio layer path: ${l.source_path}") }
+        if !std.f64.is_finite(l.gain_db) || l.gain_db < -60.0 || l.gain_db > 24.0 {
+            return .Err("audio layer gain_db must be in [-60.0, 24.0]")
+        }
+    }
+    .Ok(true)
+}
+
+priv fn validate_export_spec(ex: ExportSpec) -> Result<bool, str> {
+    if !is_safe_media_path(ex.output_path) { return .Err("unsafe export output_path") }
+    let _dims = ratio_dimensions(ex.aspect_ratio)?
+    if ex.fps == 0u32 || ex.fps > 120u32 { return .Err("export fps must be in 1..=120") }
+    if ex.crf > 51u32 { return .Err("export crf must be in 0..=51") }
+    if !is_valid_x264_preset(ex.preset) { return .Err("unsupported encoder preset: ${ex.preset}") }
+    if !ex.otel_log_path.is_empty() && !is_safe_media_path(ex.otel_log_path) {
+        return .Err("unsafe otel_log_path")
+    }
+    if !std.f64.is_finite(ex.target_lufs) || ex.target_lufs < -36.0 || ex.target_lufs > -5.0 {
+        return .Err("target_lufs out of range [-36.0, -5.0]")
+    }
+    if !std.f64.is_finite(ex.true_peak_dbtp) || ex.true_peak_dbtp < -9.0 || ex.true_peak_dbtp > 0.0 {
+        return .Err("true_peak_dbtp out of range [-9.0, 0.0]")
+    }
+    if !std.f64.is_finite(ex.lra) || ex.lra < 1.0 || ex.lra > 20.0 {
+        return .Err("lra out of range [1.0, 20.0]")
+    }
+    .Ok(true)
+}
+
+/// Validates a deterministic `TimelineSpec` before serialization or rendering.
+pub fn validate_timeline(spec: TimelineSpec) -> Result<bool, str> {
+    if spec.schema_version != TIMELINE_SCHEMA_VERSION {
+        return .Err("unsupported timeline schema_version: ${spec.schema_version}")
+    }
+    let _ = validate_clips(spec.clips.view_of())?
+    let _ = validate_audio_layers(spec.audio_layers.view_of())?
+    if spec.captions.enabled {
+        let _preset = parse_caption_preset(spec.captions.preset)?
+        if !spec.captions.ass_path.is_empty() && !is_safe_ffmpeg_filter_path(spec.captions.ass_path) {
+            return .Err("unsafe captions ass_path")
+        }
+        if spec.captions.words.len() > MAX_CAPTION_WORDS {
+            return .Err("caption word count exceeds max cap (${MAX_CAPTION_WORDS})")
+        }
+        if spec.captions.ass_path.is_empty() && spec.captions.words.is_empty() {
+            return .Err("enabled captions require either ass_path or non-empty words")
+        }
+    }
+    validate_export_spec(spec.export)
+}
+
+/// Serializes a `TimelineSpec` to deterministic canonical JSON.
+pub fn timeline_to_json(spec: TimelineSpec) -> str {
+    std.json.encode(spec)
+}
+
+/// Parses a `TimelineSpec` from JSON.
+pub fn parse_timeline_json(json: str) -> Result<TimelineSpec, str> {
+    let trimmed = json.trim()
+    if trimmed.is_empty() { return .Err("empty timeline json") }
+    match try std.json.decode<TimelineSpec>(trimmed) {
+        .Ok(spec) => .Ok(spec)
+        .Err(_) => .Err("invalid timeline json")
+    }
+}
+
+/// Returns a deterministic SHA-256 hex digest of the canonical timeline JSON.
+pub fn canonical_timeline_hash(spec: TimelineSpec) -> Result<str, str> {
+    let _ = validate_timeline(spec)?
+    let encoded = timeline_to_json(spec)
+    let bs: [u8] = encoded
+    let digest = std.crypto.sha256(bs)
+    .Ok(bytes_to_hex(digest))
+}
+
+// ---------------------------------------------------------------------------
+// Word Tokens, Filler Detection, Whisper/SRT Parsing & EDL Remapping
+// ---------------------------------------------------------------------------
+
+priv fn is_word_punct(b: u8) -> bool {
+    b <= 32u8 || b == '.' || b == ',' || b == '!' || b == '?' || b == ';' || b == ':'
+        || b == '"' || b == '\'' || b == '(' || b == ')' || b == '[' || b == ']'
+}
+
+priv fn eq_lower_slice(s: str, start: u64, len: u64, target: str) -> bool {
+    if len != target.len() { return false }
+    let i: u64 = 0u64
+    while i < len {
+        if hollyblood.core.lower_ascii(s.byte(start + i)) != target.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn has_non_ws(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) > 32u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_u_filler(word: str, start: u64, len: u64) -> bool {
+    eq_lower_slice(word, start, len, "um")
+        || eq_lower_slice(word, start, len, "uh")
+        || eq_lower_slice(word, start, len, "umm")
+        || eq_lower_slice(word, start, len, "uhh")
+        || eq_lower_slice(word, start, len, "ummm")
+        || eq_lower_slice(word, start, len, "uhhh")
+        || eq_lower_slice(word, start, len, "uh-huh")
+        || eq_lower_slice(word, start, len, "uhhuh")
+}
+
+/// Zero-allocation detector for spoken filler disfluencies (case- and punctuation-insensitive).
+pub fn detect_filler_word(word: str) -> bool {
+    let n = word.len()
+    if n < 2u64 { return false }
+    let start: u64 = 0u64
+    while start < n && is_word_punct(word.byte(start)) { start += 1u64 }
+    if start >= n { return false }
+    let stop = n
+    while stop > start && is_word_punct(word.byte(stop - 1u64)) { stop -= 1u64 }
+    let len = stop - start
+    if len < 2u64 || len > 6u64 { return false }
+    match hollyblood.core.lower_ascii(word.byte(start)) {
+        'u' => is_u_filler(word, start, len)
+        'e' => eq_lower_slice(word, start, len, "er") || eq_lower_slice(word, start, len, "erm")
+        'a' => eq_lower_slice(word, start, len, "ah") || eq_lower_slice(word, start, len, "ahh")
+        'h' => eq_lower_slice(word, start, len, "hm") || eq_lower_slice(word, start, len, "hmm") || eq_lower_slice(word, start, len, "hmmm")
+        'm' => eq_lower_slice(word, start, len, "mm") || eq_lower_slice(word, start, len, "mhm")
+        _ => false
+    }
+}
+
+priv fn secs_to_ms(sec: f64) -> u64 {
+    if !(sec > 0.0) || sec > 864000.0 { return 0u64 }
+    let rounded = std.f64.round(sec * 1000.0)
+    if !(rounded > 0.0) { 0u64 } else { rounded.to_u64() }
+}
+
+priv fn push_interpolated_words(mut out: Vec<WordToken>, text: str, start_ms: u64, end_ms: u64) {
+    let parts = text.split_whitespace()
+    let count = parts.len()
+    if count == 0u64 { return }
+    let span = if end_ms > start_ms { end_ms - start_ms } else { 0u64 }
+    let idx: u64 = 0u64
+    for part in parts {
+        let w_start = start_ms + (span * idx) / count
+        let w_end = start_ms + (span * (idx + 1u64)) / count
+        out.push(WordToken {
+            text: part.clone(),
+            start_ms: w_start,
+            end_ms: if w_end < w_start { w_start } else { w_end },
+            confidence: 1.0,
+            is_filler: detect_filler_word(part),
+        })
+        idx += 1u64
+    }
+}
+
+priv fn parse_word_cursor(wc: std.json.Cursor, mut out: Vec<WordToken>) fails { std.json.Bad } {
+    let raw_word = wc.str_or("word", "")?
+    let fallback_text = if raw_word.is_empty() { wc.str_or("text", "")? } else { raw_word }
+    let clean = fallback_text.trim()
+    if clean.is_empty() { return }
+    let start_ms = secs_to_ms(wc.f64_or("start", 0.0)?)
+    let raw_end = secs_to_ms(wc.f64_or("end", 0.0)?)
+    let end_ms = if raw_end < start_ms { start_ms } else { raw_end }
+    let prob = wc.f64_or("probability", -1.0)?
+    let conf = if prob >= 0.0 { prob } else { wc.f64_or("confidence", 1.0)? }
+    let filler = detect_filler_word(clean)
+    out.push(WordToken {
+        text: clean,
+        start_ms: start_ms,
+        end_ms: end_ms,
+        confidence: conf,
+        is_filler: filler,
+    })
+}
+
+priv fn parse_words_array(words_arr: std.json.Cursor, mut out: Vec<WordToken>) fails { std.json.Bad } {
+    let warr = words_arr
+    while warr.next_elem()? is .Some(wc) {
+        parse_word_cursor(wc, mut out)?
+    }
+}
+
+priv fn parse_whisper_cursor(root: std.json.Cursor) -> Vec<WordToken> fails { std.json.Bad } {
+    let out: Vec<WordToken> = []
+    if root.opt_field("segments")? is .Some(seg_arr) {
+        let arr = seg_arr
+        while arr.next_elem()? is .Some(seg) {
+            if seg.opt_field("words")? is .Some(words_arr) {
+                parse_words_array(words_arr, mut out)?
+            } else {
+                let txt = seg.str_or("text", "")?.trim()
+                let s_ms = secs_to_ms(seg.f64_or("start", 0.0)?)
+                let e_ms = secs_to_ms(seg.f64_or("end", 0.0)?)
+                if !txt.is_empty() { push_interpolated_words(mut out, txt, s_ms, e_ms) }
+            }
+        }
+        return out
+    }
+    if root.opt_field("words")? is .Some(words_arr) {
+        parse_words_array(words_arr, mut out)?
+    }
+    out
+}
+
+/// Parses Whisper JSON output (segmented or flat `words` arrays) into timed `WordToken`s.
+pub fn parse_whisper_json_words(json: str) -> Result<Vec<WordToken>, str> {
+    let trimmed = json.trim()
+    if trimmed.is_empty() { return .Err("empty whisper json") }
+    let raw = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(raw.view_of())
+    try {
+        .Ok(parse_whisper_cursor(cur)?)
+    } catch {
+        std.json.Bad { .. } => .Err("invalid whisper json")
+    }
+}
+
+priv fn parse_u64_or_err(s: str, msg: str) -> Result<u64, str> {
+    try { .Ok(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .Err(msg.clone()) }
+}
+
+priv fn parse_srt_ts_ms(raw: str) -> Result<u64, str> {
+    let clean = raw.trim().replace(",", ".")
+    let hms = clean.split(":")
+    if hms.len() != 3u64 { return .Err("invalid srt timestamp: ${raw}") }
+    let hh = parse_u64_or_err(hms[0u64], "bad hours")?
+    let mm = parse_u64_or_err(hms[1u64], "bad minutes")?
+    let sm = hms[2u64].split(".")
+    let ss = parse_u64_or_err(sm[0u64], "bad seconds")?
+    let ms = if sm.len() > 1u64 { parse_u64_or_err(sm[1u64], "bad ms").ok() ?? 0u64 } else { 0u64 }
+    .Ok(((hh * 3600u64 + mm * 60u64 + ss) * 1000u64) + ms)
+}
+
+priv fn parse_srt_block(lines: [str], start_idx: u64, mut out: Vec<WordToken>) -> u64 {
+    let parts = lines[start_idx].trim().split("-->")
+    let i = start_idx + 1u64
+    let n = lines.len
+    let text_buf = ""
+    while i < n && !lines[i].trim().is_empty() {
+        if !text_buf.is_empty() { text_buf.push(" ") }
+        text_buf.push(lines[i].trim())
+        i += 1u64
+    }
+    if parts.len() == 2u64 {
+        let s_res = parse_srt_ts_ms(parts[0u64])
+        let e_res = parse_srt_ts_ms(parts[1u64])
+        if s_res is .Ok(start_ms) && e_res is .Ok(end_ms) {
+            push_interpolated_words(mut out, text_buf, start_ms, end_ms)
+        }
+    }
+    i
+}
+
+/// Parses SRT subtitle blocks into proportionally timed `WordToken`s.
+pub fn parse_srt_words(srt: str) -> Vec<WordToken> {
+    let out: Vec<WordToken> = []
+    let lines = srt.lines()
+    let i: u64 = 0u64
+    let n = lines.len()
+    while i < n {
+        if lines[i].contains("-->") {
+            i = parse_srt_block(lines.view_of(), i, mut out)
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Builds a clean EDL of kept ranges, cutting silences > `min_silence_ms` and optional fillers.
+pub fn build_clean_edl(words: [WordToken], min_silence_ms: u64, remove_fillers: bool) -> Vec<KeepRange> {
+    let ranges: Vec<KeepRange> = Vec.with_capacity((words.len / 8u64) + 8u64)
+    let has_cur = false
+    let cur_start: u64 = 0u64
+    let cur_end: u64 = 0u64
+    for w in words {
+        if !has_non_ws(w.text) { continue }
+        if remove_fillers && (w.is_filler || detect_filler_word(w.text)) { continue }
+        let ws = w.start_ms
+        let we = if w.end_ms < ws { ws } else { w.end_ms }
+        if !has_cur {
+            cur_start = ws
+            cur_end = we
+            has_cur = true
+        } else if ws <= cur_end || (ws - cur_end) <= min_silence_ms {
+            if ws < cur_start { cur_start = ws }
+            if we > cur_end { cur_end = we }
+        } else {
+            ranges.push(KeepRange { start_ms: cur_start, end_ms: cur_end })
+            cur_start = ws
+            cur_end = we
+        }
+    }
+    if has_cur {
+        ranges.push(KeepRange { start_ms: cur_start, end_ms: cur_end })
+    }
+    ranges
+}
+
+priv fn compute_range_offsets(ranges: [KeepRange]) -> Vec<u64> {
+    let offsets: Vec<u64> = Vec.with_capacity(ranges.len)
+    let acc: u64 = 0u64
+    for r in ranges {
+        offsets.push(acc)
+        if r.end_ms > r.start_ms { acc += r.end_ms - r.start_ms }
+    }
+    offsets
+}
+
+priv fn remap_word_in_range(w: WordToken, r: KeepRange, base: u64) -> WordToken {
+    let rel_s = if w.start_ms > r.start_ms { w.start_ms - r.start_ms } else { 0u64 }
+    let clamped_e = if w.end_ms > r.end_ms { r.end_ms } else { w.end_ms }
+    let rel_e = if clamped_e > r.start_ms { clamped_e - r.start_ms } else { rel_s }
+    WordToken {
+        text: w.text.clone(),
+        start_ms: base + rel_s,
+        end_ms: base + (if rel_e < rel_s { rel_s } else { rel_e }),
+        confidence: w.confidence,
+        is_filler: w.is_filler,
+    }
+}
+
+/// Remaps source-timeline `WordToken`s onto the concatenated edited timeline defined by `KeepRange`s.
+pub fn remap_words_to_edl(words: [WordToken], ranges: [KeepRange]) -> Vec<WordToken> {
+    let out: Vec<WordToken> = Vec.with_capacity(words.len)
+    if ranges.is_empty() || words.is_empty() { return out }
+    let offsets = compute_range_offsets(ranges)
+    let r_idx: u64 = 0u64
+    let r_len = ranges.len
+    for w in words {
+        let mid = if w.end_ms > w.start_ms { w.start_ms + ((w.end_ms - w.start_ms) / 2u64) } else { w.start_ms }
+        while r_idx < r_len && ranges[r_idx].end_ms < mid { r_idx += 1u64 }
+        if r_idx >= r_len { break }
+        let r = ranges[r_idx]
+        if mid >= r.start_ms && mid <= r.end_ms {
+            out.push(remap_word_in_range(w, r, offsets[r_idx]))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// FFmpeg Silencedetect Log Parsing & Silence Cutting
+// ---------------------------------------------------------------------------
+
+priv fn extract_after_key_f64(line: str, key: str) -> Option<f64> {
+    let parts = line.split(key)
+    if parts.len() < 2u64 { return .None }
+    let tail = parts[1u64].trim()
+    let tokens = tail.split_whitespace()
+    if tokens.is_empty() { return .None }
+    let tok = tokens[0u64].trim()
+    try { .Some(std.num.parse_f64(tok)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn parse_silence_end_span(line: str, has_start: bool, open_start_ms: u64) -> Option<SilenceSpan> {
+    let .Some(e_sec) = extract_after_key_f64(line, "silence_end:") else { return .None }
+    let end_ms = secs_to_ms(e_sec)
+    let start_ms = if has_start {
+        open_start_ms
+    } else if extract_after_key_f64(line, "silence_duration:") is .Some(d_sec) {
+        let d_ms = secs_to_ms(d_sec)
+        if end_ms > d_ms { end_ms - d_ms } else { 0u64 }
+    } else {
+        end_ms
+    }
+    if end_ms <= start_ms { return .None }
+    .Some(SilenceSpan { start_ms: start_ms, end_ms: end_ms, duration_ms: end_ms - start_ms })
+}
+
+/// Parses FFmpeg `silencedetect` stderr log lines (`silence_start:` / `silence_end:` / `silence_duration:`).
+pub fn parse_silencedetect_log(stderr: str) -> Vec<SilenceSpan> {
+    let out: Vec<SilenceSpan> = []
+    let has_start = false
+    let open_start_ms: u64 = 0u64
+    for line in stderr.lines() {
+        if line.contains("silence_start:") {
+            if extract_after_key_f64(line, "silence_start:") is .Some(s_sec) {
+                open_start_ms = secs_to_ms(s_sec)
+                has_start = true
+            }
+            continue
+        }
+        if !line.contains("silence_end:") { continue }
+        if parse_silence_end_span(line, has_start, open_start_ms) is .Some(span) {
+            out.push(span)
+        }
+        has_start = false
+    }
+    out
+}
+
+priv fn push_merged_keep(mut out: Vec<KeepRange>, start_ms: u64, end_ms: u64) {
+    if end_ms <= start_ms { return }
+    let n = out.len()
+    if n > 0u64 && start_ms <= out[n - 1u64].end_ms {
+        if end_ms > out[n - 1u64].end_ms {
+            out[n - 1u64] = KeepRange { start_ms: out[n - 1u64].start_ms, end_ms: end_ms }
+        }
+        return
+    }
+    out.push(KeepRange { start_ms: start_ms, end_ms: end_ms })
+}
+
+priv fn add_padded_keep(
+    mut out: Vec<KeepRange>,
+    raw_start: u64,
+    raw_end: u64,
+    total_ms: u64,
+    pad_ms: u64,
+) {
+    if raw_end <= raw_start { return }
+    let s = if raw_start > pad_ms { raw_start - pad_ms } else { 0u64 }
+    let e = if raw_end + pad_ms < total_ms { raw_end + pad_ms } else { total_ms }
+    push_merged_keep(mut out, s, e)
+}
+
+/// Inverts detected silence spans into merged, padded non-silent `KeepRange`s.
+pub fn invert_silences_to_keep_ranges(
+    silences: [SilenceSpan],
+    total_duration_ms: u64,
+    pad_ms: u64,
+    min_keep_ms: u64,
+) -> Vec<KeepRange> {
+    let merged: Vec<KeepRange> = []
+    if total_duration_ms == 0u64 { return merged }
+    let cursor: u64 = 0u64
+    for sp in silences {
+        let s = if sp.start_ms > total_duration_ms { total_duration_ms } else { sp.start_ms }
+        let e = if sp.end_ms > total_duration_ms { total_duration_ms } else { sp.end_ms }
+        if s > cursor {
+            add_padded_keep(mut merged, cursor, s, total_duration_ms, pad_ms)
+        }
+        if e > cursor { cursor = e }
+    }
+    if cursor < total_duration_ms {
+        add_padded_keep(mut merged, cursor, total_duration_ms, total_duration_ms, pad_ms)
+    }
+    let filtered: Vec<KeepRange> = Vec.with_capacity(merged.len())
+    for r in merged {
+        if r.end_ms > r.start_ms && (r.end_ms - r.start_ms) >= min_keep_ms {
+            filtered.push(KeepRange { start_ms: r.start_ms, end_ms: r.end_ms })
+        }
+    }
+    filtered
+}
+
+/// Runs FFmpeg `silencedetect` via `bloodkit.proc` + `-filter_script:a` and returns detected spans.
+pub fn detect_silences_ffmpeg(
+    input_path: str,
+    noise_db: f64,
+    min_silence_sec: f64,
+) -> Result<Vec<SilenceSpan>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !is_safe_media_path(input_path) { return .Err("unsafe input_path") }
+    if !fs_path_exists(input_path) { return .Err("media file not found: ${input_path}") }
+    if !std.f64.is_finite(noise_db) || noise_db < -90.0 || noise_db > 0.0 {
+        return .Err("noise_db must be in [-90.0, 0.0]")
+    }
+    if !std.f64.is_finite(min_silence_sec) || min_silence_sec <= 0.0 || min_silence_sec > 3600.0 {
+        return .Err("min_silence_sec must be in (0.0, 3600.0]")
+    }
+    let filter = "silencedetect=noise=${noise_db}dB:d=${min_silence_sec}"
+    let res = run_ffmpeg_with_script(
+        ["-hide_banner", "-nostats", "-i", input_path.clone(), "-vn"],
+        "-/filter:a",
+        filter,
+        ["-f", "null", "-"],
+        DEFAULT_FFMPEG_TIMEOUT_MS,
+    )
+    if !res.ok {
+        return .Err("ffmpeg silencedetect failed: ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    .Ok(parse_silencedetect_log(res.stderr))
+}
+
+/// Detects silences in `input_path` and renders a silence-cut MP4 to `output_path`.
+pub fn silence_cut_media(
+    input_path: str,
+    output_path: str,
+    noise_db: f64,
+    min_silence_sec: f64,
+    pad_ms: u64,
+) -> Result<Vec<KeepRange>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !is_safe_media_path(input_path) || !is_safe_media_path(output_path) {
+        return .Err("unsafe path in silence_cut_media")
+    }
+    if input_path == output_path { return .Err("output_path must differ from input_path") }
+    let total_ms = probe_duration_ms(input_path)?
+    let silences = detect_silences_ffmpeg(input_path, noise_db, min_silence_sec)?
+    let ranges = invert_silences_to_keep_ranges(silences.view_of(), total_ms, pad_ms, 80u64)
+    if ranges.is_empty() {
+        return .Err("all audio detected as silence; no ranges to keep")
+    }
+    let _cmd = trim_and_concat_media(input_path, ranges.view_of(), output_path)?
+    .Ok(ranges)
+}

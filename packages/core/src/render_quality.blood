@@ -1,0 +1,72 @@
+/// One render quality knob shared by every render path behind `--draft`.
+/// `Final` keeps today's output byte-for-byte; `Draft` trades pixels and encoder effort
+/// for wall time while keeping fps, frame count and duration identical.
+namespace hollyblood.core
+
+/// x264 preset used by every draft encode.
+pub const DRAFT_X264_PRESET: str = "ultrafast"
+/// Lowest x264 CRF a draft encode uses (a caller asking for a higher CRF keeps theirs).
+pub const DRAFT_X264_CRF: u32 = 32u32
+
+@derive(Copy, Eq, Show)
+pub enum RenderQuality {
+    Final
+    Draft
+}
+
+/// Maps the CLI `--draft` switch to a `RenderQuality`.
+pub fn render_quality_from_flag(draft: bool) -> RenderQuality {
+    if draft { .Draft } else { .Final }
+}
+
+/// Returns true for `RenderQuality.Draft`.
+pub fn is_draft(q: RenderQuality) -> bool {
+    q == RenderQuality.Draft
+}
+
+/// FFmpeg swscale flags for resizing sources: `lanczos` for finals, `bilinear` for drafts
+/// (about a quarter less filter CPU on 1080p sources; drafts are previews).
+pub fn scale_flags_for(q: RenderQuality) -> str {
+    if is_draft(q) { "bilinear" } else { "lanczos" }
+}
+
+/// Halves a linear dimension for a draft render, rounded down to even and never below
+/// `min_dim` (itself rounded up to even), so encoders that need even sizes stay valid.
+pub fn draft_dim(full: u32, min_dim: u32) -> u32 {
+    let half = full / 2u32
+    let half_even = half - (half % 2u32)
+    let min_even = min_dim + (min_dim % 2u32)
+    if half_even < min_even { min_even } else { half_even }
+}
+
+/// Draft CRF: at least `DRAFT_X264_CRF`, or the caller's CRF when that is already higher.
+pub fn draft_crf(final_crf: u32) -> u32 {
+    if final_crf > DRAFT_X264_CRF { final_crf } else { DRAFT_X264_CRF }
+}
+
+priv fn last_byte_index(path: str, needle: u8) -> Option<u64> {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+/// Draft output path rule: insert `.draft` before the extension (`out/cut.mp4` ->
+/// `out/cut.draft.mp4`) unless the caller already named it so; a path without an
+/// extension gets a `.draft` suffix. A draft can never overwrite the final it previews.
+pub fn draft_output_path(path: str) -> str {
+    let base_start = match last_byte_index(path, '/') {
+        .Some(s) => s + 1u64
+        .None => 0u64
+    }
+    let dot = match last_byte_index(path, '.') {
+        .Some(d) => if d > base_start { d } else { path.len() }
+        .None => path.len()
+    }
+    let stem = path[0u64..dot].clone()
+    let ext = path[dot..path.len()].clone()
+    if stem.ends_with(".draft") || ext == ".draft" { return path.clone() }
+    "${stem}.draft${ext}"
+}

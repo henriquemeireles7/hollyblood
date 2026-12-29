@@ -1,0 +1,591 @@
+namespace hollyblood.edit
+
+priv const FAKE_ENCODERS: str = "Encoders:\n V..... = Video\n ------\n V....D libx264              libx264 H.264\n V....D libx265              libx265 HEVC\n V....D h264_nvenc           NVENC H.264\n V....D hevc_nvenc           NVENC HEVC\n V....D h264_qsv             QSV H.264\n V....D h264_videotoolbox    VT H.264\n V....D hevc_videotoolbox    VT HEVC\n VFS... prores_ks            ProRes\n A....D aac                  AAC\n"
+
+/// Overrides only the env vars the encoder-caps cache reads; an empty value means unset.
+priv layer CapsCacheEnv(home: str, xdg: str, no_cache: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> std.Option<str> {
+        if name == "HOME" { return caps_env_value(home) }
+        if name == "XDG_CACHE_HOME" { return caps_env_value(xdg) }
+        if name == NO_CAPS_CACHE_ENV { return caps_env_value(no_cache) }
+        std.sys.Env.var(name)
+    }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
+        let picked = if name == "HOME" { home.clone() } else if name == "XDG_CACHE_HOME" { xdg.clone() } else if name == NO_CAPS_CACHE_ENV { no_cache.clone() } else { return std.sys.Env.var_bytes(name) }
+        if picked.is_empty() { return .None }
+        let b = std.bytes.of_str(picked)
+        .Some(std.bytes.Bytes.from_vec(move b))
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> std.Option<str> { std.sys.Env.arg(i) }
+    fn arg_bytes(i: u64) -> std.Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+priv fn caps_env_value(v: str) -> std.Option<str> {
+    if v.is_empty() { .None } else { .Some(v.clone()) }
+}
+
+/// Real host env with the encoder-caps cache bypassed (live tests must not touch `~/.cache`).
+priv layer NoCapsCacheEnv: std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> std.Option<str> {
+        if name == NO_CAPS_CACHE_ENV { return .Some("1") }
+        std.sys.Env.var(name)
+    }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
+        if name == NO_CAPS_CACHE_ENV {
+            let b = std.bytes.of_str("1")
+            return .Some(std.bytes.Bytes.from_vec(move b))
+        }
+        std.sys.Env.var_bytes(name)
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> std.Option<str> { std.sys.Env.arg(i) }
+    fn arg_bytes(i: u64) -> std.Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+priv struct CapsFixture {
+    home: str
+    xdg: str
+    bin: str
+    log: str
+    race: str
+    cache: str
+    dead: str
+}
+
+/// Fake ffmpeg: logs argv, prints FAKE_ENCODERS for `-encoders` and a build line naming `extra`
+/// for `-version`, passes h264_videotoolbox and libx264 encodes and h264_nvenc ones until the
+/// `dead` file appears (a driver loss no cache key can see), and (when the race file exists)
+/// drops it over the cache file while listing to simulate a concurrent writer.
+/// `extra == "break-after-list"` makes it drop its own exec bit after listing so every later
+/// trial fails to spawn.
+priv fn fake_ffmpeg_script(fx: CapsFixture, extra: str) -> str {
+    let breaker = if extra == "break-after-list" { "/bin/chmod 644 '${fx.bin}'; " } else { "" }
+    let racer = "if [ -f '${fx.race}' ]; then /bin/cp '${fx.race}' '${fx.cache}'; fi; "
+    "#!/bin/sh\n# ${extra}\nprintf '%s\\n' \"$$*\" >> '${fx.log}'\ncase \"$$*\" in\n  *-encoders*) ${racer}${breaker}printf '%s' '${FAKE_ENCODERS}'; exit 0 ;;\n  -version) printf 'ffmpeg version fake-${extra}\\n'; exit 0 ;;\nesac\ncase \"$$*\" in\n  *h264_nvenc*) if [ -f '${fx.dead}' ]; then exit 1; fi; exit 0 ;;\n  *h264_videotoolbox*|*libx264*) exit 0 ;;\nesac\nexit 1\n"
+}
+
+/// Writes the fake ffmpeg at `path` (the wrapped "real" binary in wrapper tests).
+priv fn install_fake_at(fx: CapsFixture, path: str, extra: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let wrote = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(fake_ffmpeg_script(fx, extra)).view_of())?; true } catch { std.sys.IoError { .. } => false }
+    wrote && chmod_path("755", path)
+}
+
+/// Replaces `fx.bin` with an exec wrapper script (`body` after the shebang), like the fleet's
+/// `~/.local/bin/ffmpeg` concurrency gate.
+priv fn install_wrapper(fx: CapsFixture, body: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _rm = try std.sys.Fs.remove(fx.bin)
+    let wrote = try { std.sys.Fs.write_atomic(fx.bin, std.bytes.of_str("#!/bin/sh\n# fleet gate\n${body}\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+    wrote && chmod_path("755", fx.bin)
+}
+
+priv fn symlink_path(target: str, link: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let ln_bin = resolve_binary("ln", "/bin/ln")
+    if ln_bin.is_empty() { return false }
+    let args: Vec<str> = ["-sfn", target.clone(), link.clone()]
+    bloodkit.proc.run_sandboxed(make_media_proc_policy(ln_bin, 10_000u64), ln_bin, args.view_of()).ok
+}
+
+priv fn list_count(fx: CapsFixture) -> u64 needs { std.sys.Fs } {
+    read_log(fx).split("-encoders").len()
+}
+
+priv fn chmod_path(mode: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let chmod_bin = resolve_binary("chmod", "/bin/chmod")
+    if chmod_bin.is_empty() { return false }
+    let args: Vec<str> = [mode.clone(), path.clone()]
+    bloodkit.proc.run_sandboxed(make_media_proc_policy(chmod_bin, 10_000u64), chmod_bin, args.view_of()).ok
+}
+
+priv fn install_fake_ffmpeg(fx: CapsFixture, extra: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    install_fake_at(fx, fx.bin, extra)
+}
+
+priv fn make_caps_fixture(root: str) -> Option<CapsFixture> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home = std.path.join(root, "home")
+    let bin_dir = std.path.join(home, ".local/bin")
+    if (try std.sys.Fs.make_dir_all(bin_dir)) is .Err(_) { return .None }
+    let xdg = std.path.join(root, "xdg")
+    let fx = CapsFixture {
+        home: home.clone(),
+        xdg: xdg.clone(),
+        bin: std.path.join(bin_dir, "ffmpeg"),
+        log: std.path.join(root, "ffmpeg.log"),
+        race: std.path.join(root, "race.json"),
+        cache: std.path.join(std.path.join(xdg, "hollyblood"), CAPS_CACHE_FILE),
+        dead: std.path.join(root, "nvenc-dead"),
+    }
+    if !install_fake_ffmpeg(fx, "v1") { return .None }
+    .Some(fx)
+}
+
+priv fn fork_count(fx: CapsFixture) -> u64 needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(fx.log)
+    let .Some(raw) = raw_opt else { return 0u64 }
+    let n = 0u64
+    for line in raw.split("\n") {
+        if !line.trim().is_empty() { n = n + 1u64 }
+    }
+    n
+}
+
+priv fn read_log(fx: CapsFixture) -> str needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(fx.log)
+    match raw_opt {
+        .Some(r) => r
+        .None => ""
+    }
+}
+
+priv fn decode_cache_file(path: str) -> Option<EncoderCapsCache> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else { return .None }
+    let decoded: Option<EncoderCapsCache> = try std.json.decode<EncoderCapsCache>(raw)
+    decoded
+}
+
+priv fn write_cache_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Uncached ground truth for every codec the cache can affect, plus a full-family probe.
+@derive(Eq, Show)
+priv struct CapsTruth {
+    all: EncoderCaps
+    listed_only: EncoderCaps
+    auto: Result<CodecProfile, str>
+    hevc: Result<CodecProfile, str>
+    nvenc: Result<CodecProfile, str>
+    hevc_nvenc: Result<CodecProfile, str>
+    prores: Result<CodecProfile, str>
+}
+
+priv fn caps_truth() -> CapsTruth needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    CapsTruth {
+        all: probe_encoder_caps(true),
+        listed_only: probe_encoder_caps(false),
+        auto: resolve_codec_profile("auto_hw"),
+        hevc: resolve_codec_profile("hevc_auto_hw"),
+        nvenc: resolve_codec_profile("h264_nvenc"),
+        hevc_nvenc: resolve_codec_profile("hevc_nvenc"),
+        prores: resolve_codec_profile("prores_4444"),
+    }
+}
+
+test "caps cache: XDG/HOME path resolution and env bypass parsing" {
+    provide { std.sys.Host } {
+        provide { CapsCacheEnv("/h", "/x", "") } {
+            assert caps_cache_path() == "/x/hollyblood/encoder-caps-v2.json"
+            assert !caps_cache_disabled()
+        }
+        provide { CapsCacheEnv("/h", "relative/xdg", "0") } {
+            assert caps_cache_path() == "/h/.cache/hollyblood/encoder-caps-v2.json"
+            assert !caps_cache_disabled()
+        }
+        provide { CapsCacheEnv("", "", "1") } {
+            assert caps_cache_path().is_empty()
+            assert caps_cache_disabled()
+        }
+    }
+}
+
+test "caps cache: hit equals the uncached probe with zero forks; a listing-only entry upgrades without re-listing" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-caps-hit-")?
+        defer { let _ = try td.close() }
+        let .Some(fx) = make_caps_fixture(td.path()) else { assert false; return }
+        let truth = provide { CapsCacheEnv(fx.home, fx.xdg, "1") } { caps_truth() }
+        assert !fs_path_exists(fx.cache)
+        assert vec_has(truth.all.listed.view_of(), "h264_nvenc")
+        provide { CapsCacheEnv(fx.home, fx.xdg, "") } {
+            let base = fork_count(fx)
+            let base_lists = read_log(fx).split("-encoders").len()
+            // libx264 never needs a probe.
+            assert resolve_codec_profile("libx264") == .Ok(profile_for_encoder("libx264"))
+            assert fork_count(fx) == base
+            // Cold ProRes: one listing fork, no trials, cached as listing-only.
+            assert resolve_codec_profile("prores_4444") == truth.prores
+            assert fork_count(fx) == base + 1u64
+            let .Some(listing) = decode_cache_file(fx.cache) else { assert false; return }
+            assert listing.trialed_families.is_empty()
+            assert probe_encoder_caps(false) == truth.listed_only
+            assert fork_count(fx) == base + 1u64
+            // auto_hw: trials both families from the cached listing (no second `-encoders`).
+            assert resolve_codec_profile("auto_hw") == truth.auto
+            assert fork_count(fx) > base + 1u64
+            assert read_log(fx).split("-encoders").len() == base_lists + 1u64
+            let .Some(full) = decode_cache_file(fx.cache) else { assert false; return }
+            assert full.trialed_families == ["h264", "hevc"]
+            // Fully warm: every answer identical to the uncached probe, no forks at all.
+            let hot = fork_count(fx)
+            assert caps_truth() == truth
+            assert resolve_codec_profile("libx264") == .Ok(profile_for_encoder("libx264"))
+            assert fork_count(fx) == hot
+        }
+    }
+}
+
+test "caps cache: corrupt, truncated, wrong-version, foreign-key, and tampered files re-probe and heal" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-caps-bad-")?
+        defer { let _ = try td.close() }
+        let .Some(fx) = make_caps_fixture(td.path()) else { assert false; return }
+        let truth = provide { CapsCacheEnv(fx.home, fx.xdg, "1") } { caps_truth() }
+        provide { CapsCacheEnv(fx.home, fx.xdg, "") } {
+            assert probe_encoder_caps(true) == truth.all
+            let raw_opt: Option<str> = try std.sys.Fs.read_text(fx.cache)
+            let .Some(good) = raw_opt else { assert false; return }
+            let wrong_version = good.replace("\"version\":2", "\"version\":3")
+            let foreign_key = good.replace("\"host_os\":\"${truth.all.host_os}\"", "\"host_os\":\"beos\"")
+            let tampered = good.replace("\"working\":[", "\"working\":[\"h264_qsv_fake\",")
+            let bad_family = good.replace("\"trialed_families\":[", "\"trialed_families\":[\"av1\",")
+            let .Some(good_entry) = decode_cache_file(fx.cache) else { assert false; return }
+            let empty_listing = std.json.encode(EncoderCapsCache { listed: [], trialed_families: [], working: [], ..good_entry })
+            assert wrong_version != good
+            assert tampered != good
+            assert foreign_key != good
+            assert bad_family != good
+            let bad_files: Vec<str> = [
+                "",
+                "{not json",
+                good[0u64..(good.len() / 2u64)].clone(),
+                "{\"version\":1}",
+                "[]",
+                wrong_version,
+                foreign_key,
+                tampered,
+                bad_family,
+                empty_listing,
+            ]
+            for bad in bad_files {
+                assert write_cache_text(fx.cache, bad)
+                let before = fork_count(fx)
+                assert probe_encoder_caps(true) == truth.all
+                assert fork_count(fx) > before
+                // Healed: the rewritten file is valid and the next call is fork-free.
+                let healed = fork_count(fx)
+                assert resolve_codec_profile("hevc_auto_hw") == truth.hevc
+                assert resolve_codec_profile("auto_hw") == truth.auto
+                assert fork_count(fx) == healed
+            }
+            // A directory squatting on the cache path is a miss, not a failure.
+            let _rm = try std.sys.Fs.remove(fx.cache)
+            assert (try std.sys.Fs.make_dir_all(fx.cache)).is_ok()
+            assert probe_encoder_caps(true) == truth.all
+            assert probe_encoder_caps(true) == truth.all
+        }
+    }
+}
+
+test "caps cache: replacing ffmpeg (size or mtime change) invalidates; bypass env never reads or writes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-caps-inv-")?
+        defer { let _ = try td.close() }
+        let .Some(fx) = make_caps_fixture(td.path()) else { assert false; return }
+        let truth = provide { CapsCacheEnv(fx.home, fx.xdg, "1") } { caps_truth() }
+        assert !fs_path_exists(fx.cache)
+        provide { CapsCacheEnv(fx.home, fx.xdg, "1") } {
+            let before = fork_count(fx)
+            assert resolve_codec_profile("auto_hw") == truth.auto
+            assert resolve_codec_profile("auto_hw") == truth.auto
+            assert fork_count(fx) >= before + 4u64
+            assert !fs_path_exists(fx.cache)
+        }
+        provide { CapsCacheEnv(fx.home, fx.xdg, "") } {
+            assert probe_encoder_caps(true) == truth.all
+            let .Some(k1) = decode_cache_file(fx.cache) else { assert false; return }
+            let warm = fork_count(fx)
+            assert probe_encoder_caps(true) == truth.all
+            assert fork_count(fx) == warm
+
+            // Upgrade with a different size.
+            assert install_fake_ffmpeg(fx, "v2-longer-build-id")
+            assert probe_encoder_caps(true) == truth.all
+            assert fork_count(fx) > warm
+            let .Some(k2) = decode_cache_file(fx.cache) else { assert false; return }
+            assert k2.key.size != k1.key.size
+
+            // Same-size rebuild (only mtime/ctime move) also invalidates.
+            let warm2 = fork_count(fx)
+            assert install_fake_ffmpeg(fx, "v2-longer-build-id")
+            assert probe_encoder_caps(true) == truth.all
+            assert fork_count(fx) > warm2
+            let .Some(k3) = decode_cache_file(fx.cache) else { assert false; return }
+            assert k3.key.size == k2.key.size
+            assert k3.key != k2.key
+        }
+    }
+}
+
+test "caps cache: read-only or unusable cache dir still answers correctly, just uncached" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-caps-ro-")?
+        defer { let _ = try td.close() }
+        let .Some(fx) = make_caps_fixture(td.path()) else { assert false; return }
+        let truth = provide { CapsCacheEnv(fx.home, fx.xdg, "1") } { caps_truth() }
+        let ro_dir = std.path.join(fx.xdg, "hollyblood")
+        assert (try std.sys.Fs.make_dir_all(ro_dir)).is_ok()
+        assert chmod_path("555", ro_dir)
+        defer { let _ = chmod_path("755", ro_dir) }
+        // Root ignores mode bits; only assert "nothing written" when the dir really is read-only.
+        let probe_file = std.path.join(ro_dir, "probe")
+        let writable = write_cache_text(probe_file, "x")
+        provide { CapsCacheEnv(fx.home, fx.xdg, "") } {
+            assert caps_truth() == truth
+            assert caps_truth() == truth
+            if !writable { assert !fs_path_exists(fx.cache) }
+        }
+        // XDG_CACHE_HOME pointing at a regular file: make_dir_all fails, probe still correct.
+        let file_xdg = std.path.join(td.path(), "xdg-is-a-file")
+        assert write_cache_text(file_xdg, "x")
+        provide { CapsCacheEnv(fx.home, file_xdg, "") } {
+            assert caps_truth() == truth
+        }
+    }
+}
+
+test "caps cache: a concurrent writer racing mid-probe is merged or overwritten, never trusted blindly" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-caps-race-")?
+        defer { let _ = try td.close() }
+        let .Some(fx) = make_caps_fixture(td.path()) else { assert false; return }
+        let truth = provide { CapsCacheEnv(fx.home, fx.xdg, "1") } { caps_truth() }
+        provide { CapsCacheEnv(fx.home, fx.xdg, "") } {
+            // Another process stores the full (trialed) answer while we list for a ProRes request.
+            assert probe_encoder_caps(true) == truth.all
+            let raw_opt: Option<str> = try std.sys.Fs.read_text(fx.cache)
+            let .Some(full) = raw_opt else { assert false; return }
+            assert write_cache_text(fx.race, full)
+            let _rm = try std.sys.Fs.remove(fx.cache)
+            assert resolve_codec_profile("prores_4444") == truth.prores
+            let _rm2 = try std.sys.Fs.remove(fx.race)
+            let .Some(merged) = decode_cache_file(fx.cache) else { assert false; return }
+            assert merged.trialed_families == ["h264", "hevc"]
+            let warm = fork_count(fx)
+            assert caps_truth() == truth
+            assert fork_count(fx) == warm
+
+            // The racing writer leaves garbage: our store replaces it with a valid file.
+            assert write_cache_text(fx.race, "{\"version\":1,\"key\":")
+            let _rm3 = try std.sys.Fs.remove(fx.cache)
+            assert resolve_codec_profile("prores_4444") == truth.prores
+            let _rm4 = try std.sys.Fs.remove(fx.race)
+            let .Some(ours) = decode_cache_file(fx.cache) else { assert false; return }
+            assert ours.trialed_families.is_empty()
+            let warm2 = fork_count(fx)
+            assert resolve_codec_profile("prores_4444") == truth.prores
+            assert fork_count(fx) == warm2
+        }
+    }
+}
+
+test "caps cache: hardware trials that cannot run (spawn blocked) are never cached as no-hardware" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-caps-blk-")?
+        defer { let _ = try td.close() }
+        let .Some(fx) = make_caps_fixture(td.path()) else { assert false; return }
+        assert install_fake_ffmpeg(fx, "break-after-list")
+        provide { CapsCacheEnv(fx.home, fx.xdg, "") } {
+            let .Ok(p) = resolve_codec_profile("auto_hw") else { assert false; return }
+            assert !p.hardware
+            assert p.encoder == "libx264"
+            let .Some(stored) = decode_cache_file(fx.cache) else { assert false; return }
+            assert !stored.listed.is_empty()
+            assert stored.trialed_families.is_empty()
+            assert stored.working.is_empty()
+        }
+        assert install_fake_ffmpeg(fx, "v1")
+        let truth = provide { CapsCacheEnv(fx.home, fx.xdg, "1") } { caps_truth() }
+        provide { CapsCacheEnv(fx.home, fx.xdg, "") } {
+            assert resolve_codec_profile("auto_hw") == truth.auto
+            let .Some(healed) = decode_cache_file(fx.cache) else { assert false; return }
+            assert healed.trialed_families == ["h264", "hevc"]
+        }
+    }
+}
+
+priv fn resolved(path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.resolve(path) {
+        .Ok(r) => r
+        .Err(_) => path.clone()
+    }
+}
+
+test "caps cache: upgrading the real ffmpeg behind an exec wrapper script invalidates" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-caps-wrap-")?
+        defer { let _ = try td.close() }
+        let .Some(fx) = make_caps_fixture(td.path()) else { assert false; return }
+        let real_dir = std.path.join(td.path(), "libexec")
+        assert (try std.sys.Fs.make_dir_all(real_dir)).is_ok()
+        let real = std.path.join(real_dir, "ffmpeg-real")
+        assert install_fake_at(fx, real, "v1")
+        assert install_wrapper(fx, "exec '${real}' \"$$@\"")
+        let truth = provide { CapsCacheEnv(fx.home, fx.xdg, "1") } { caps_truth() }
+        assert vec_has(truth.all.working.view_of(), "h264_nvenc")
+        provide { CapsCacheEnv(fx.home, fx.xdg, "") } {
+            assert probe_encoder_caps(true) == truth.all
+            let .Some(k1) = decode_cache_file(fx.cache) else { assert false; return }
+            assert k1.key.wrapper_hash != 0u64
+            assert k1.key.version_hash == 0u64
+            assert k1.key.targets.len() == 1u64
+            assert k1.key.targets[0u64].path == resolved(real)
+            // Warm through the wrapper: identical answers, zero forks.
+            let warm = fork_count(fx)
+            assert caps_truth() == truth
+            assert fork_count(fx) == warm
+
+            // Same-size rebuild of the wrapped binary; the wrapper itself is untouched.
+            let lists = list_count(fx)
+            assert install_fake_at(fx, real, "v1")
+            assert probe_encoder_caps(true) == truth.all
+            assert list_count(fx) == lists + 1u64
+            let .Some(k2) = decode_cache_file(fx.cache) else { assert false; return }
+            assert k2.key.mtime_ns == k1.key.mtime_ns
+            assert k2.key.size == k1.key.size
+            assert k2.key.targets != k1.key.targets
+
+            // A different build behind the wrapper also re-probes, then is warm again.
+            assert install_fake_at(fx, real, "v2-longer-build-id")
+            assert probe_encoder_caps(true) == truth.all
+            assert list_count(fx) == lists + 2u64
+            let warm2 = fork_count(fx)
+            assert caps_truth() == truth
+            assert fork_count(fx) == warm2
+
+            // Editing the wrapper body (same targets) invalidates too.
+            assert install_wrapper(fx, "export X=1\nexec '${real}' \"$$@\"")
+            assert probe_encoder_caps(true) == truth.all
+            assert list_count(fx) == lists + 3u64
+        }
+    }
+}
+
+test "caps cache: retargeting a symlinked ffmpeg invalidates" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-caps-link-")?
+        defer { let _ = try td.close() }
+        let .Some(fx) = make_caps_fixture(td.path()) else { assert false; return }
+        let a = std.path.join(td.path(), "ffmpeg-a")
+        let b = std.path.join(td.path(), "ffmpeg-b")
+        assert install_fake_at(fx, a, "v1")
+        assert install_fake_at(fx, b, "v1")
+        let _rm = try std.sys.Fs.remove(fx.bin)
+        assert symlink_path(a, fx.bin)
+        let truth = provide { CapsCacheEnv(fx.home, fx.xdg, "1") } { caps_truth() }
+        provide { CapsCacheEnv(fx.home, fx.xdg, "") } {
+            assert probe_encoder_caps(true) == truth.all
+            let .Some(k1) = decode_cache_file(fx.cache) else { assert false; return }
+            assert k1.key.ffmpeg_path == resolved(a)
+            let warm = fork_count(fx)
+            assert caps_truth() == truth
+            assert fork_count(fx) == warm
+            let lists = list_count(fx)
+            assert symlink_path(b, fx.bin)
+            assert probe_encoder_caps(true) == truth.all
+            assert list_count(fx) == lists + 1u64
+            let .Some(k2) = decode_cache_file(fx.cache) else { assert false; return }
+            assert k2.key.ffmpeg_path == resolved(b)
+        }
+    }
+}
+
+test "caps cache: a wrapper with no resolvable target falls back to the ffmpeg -version validator" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-caps-ver-")?
+        defer { let _ = try td.close() }
+        let .Some(fx) = make_caps_fixture(td.path()) else { assert false; return }
+        let real_dir = std.path.join(td.path(), "libexec")
+        assert (try std.sys.Fs.make_dir_all(real_dir)).is_ok()
+        let real = std.path.join(real_dir, "ffmpeg-real")
+        assert install_fake_at(fx, real, "v1")
+        // Only relative words: the target hides behind `$0`.
+        assert install_wrapper(fx, "D=$${0%/*}\nexec \"$$D/../../../libexec/ffmpeg-real\" \"$$@\"")
+        let truth = provide { CapsCacheEnv(fx.home, fx.xdg, "1") } { caps_truth() }
+        assert vec_has(truth.all.working.view_of(), "h264_nvenc")
+        provide { CapsCacheEnv(fx.home, fx.xdg, "") } {
+            assert probe_encoder_caps(true) == truth.all
+            let .Some(k1) = decode_cache_file(fx.cache) else { assert false; return }
+            assert k1.key.targets.is_empty()
+            assert k1.key.version_hash != 0u64
+            // Warm: one `-version` fork per call, never a re-list or trial.
+            let warm = fork_count(fx)
+            let lists = list_count(fx)
+            assert caps_truth() == truth
+            assert fork_count(fx) == warm + 7u64
+            assert list_count(fx) == lists
+            // A new build line behind the wrapper re-probes.
+            assert install_fake_at(fx, real, "v2-other-build")
+            assert probe_encoder_caps(true) == truth.all
+            assert list_count(fx) == lists + 1u64
+            let .Some(k2) = decode_cache_file(fx.cache) else { assert false; return }
+            assert k2.key.version_hash != k1.key.version_hash
+        }
+    }
+}
+
+test "caps cache: an encode failing on a cached encoder invalidates, re-probes once, and retries" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-caps-enc-")?
+        defer { let _ = try td.close() }
+        let .Some(fx) = make_caps_fixture(td.path()) else { assert false; return }
+        let input = std.path.join(td.path(), "in.mp4")
+        let output = std.path.join(td.path(), "out.mp4")
+        assert write_cache_text(input, "x")
+        provide { CapsCacheEnv(fx.home, fx.xdg, "") } {
+            let .Ok(warm) = resolve_codec_profile("auto_hw") else { assert false; return }
+            assert warm.encoder == "h264_nvenc"
+            // The driver dies; nothing in the cache key can see it.
+            assert write_cache_text(fx.dead, "x")
+            let lists = list_count(fx)
+            let r = export_graded(GradeExportRequest { input_path: input.clone(), output_path: output.clone(), codec: "auto_hw" })
+            assert r.ok
+            assert r.profile.encoder == "libx264"
+            assert list_count(fx) == lists + 1u64
+            let .Some(healed) = decode_cache_file(fx.cache) else { assert false; return }
+            assert healed.trialed_families == ["h264", "hevc"]
+            assert !vec_has(healed.working.view_of(), "h264_nvenc")
+            // Healed cache: the next export picks libx264 directly, no re-list.
+            let r2 = export_graded(GradeExportRequest { input_path: input.clone(), output_path: output.clone(), codec: "auto_hw" })
+            assert r2.ok
+            assert list_count(fx) == lists + 1u64
+        }
+        // Bypass mode never retries through the cache: the stale pick is not served at all.
+        provide { CapsCacheEnv(fx.home, fx.xdg, "1") } {
+            let r3 = export_graded(GradeExportRequest { input_path: input.clone(), output_path: output.clone(), codec: "auto_hw" })
+            assert r3.ok
+            assert r3.profile.encoder == "libx264"
+        }
+    }
+}
+
+test "caps cache: wrapper path words split on quotes, assignments, and operators" {
+    let words = wrapper_path_words(std.bytes.of_str("REAL=\"/opt/ff/ffmpeg-real\"\nexec '/usr/bin/env' $$X;/bin/sh -c 'x'|/a/b>/dev/null\n# ~/.local/bin rel/path /opt/ff/ffmpeg-real").view_of())
+    assert words == ["/opt/ff/ffmpeg-real", "/usr/bin/env", "/bin/sh", "/a/b", "/dev/null"]
+}
+
+test "caps cache live: real FFmpeg cold and warm cached answers equal the uncached probe" {
+    provide { std.sys.Host } {
+        let .Some(home) = std.sys.Env.var("HOME") else { return }
+        if !media_doctor().ffmpeg_ok { return }
+        let td = std.r#test.TempDir.with_prefix("hb-caps-live-")?
+        defer { let _ = try td.close() }
+        let xdg = std.path.join(td.path(), "xdg")
+        let uncached = provide { CapsCacheEnv(home, xdg, "1") } { probe_encoder_caps(true) }
+        let auto_un = provide { CapsCacheEnv(home, xdg, "1") } { resolve_codec_profile("auto_hw") }
+        let hevc_un = provide { CapsCacheEnv(home, xdg, "1") } { resolve_codec_profile("hevc_auto_hw") }
+        assert vec_has(uncached.listed.view_of(), "libx264")
+        provide { CapsCacheEnv(home, xdg, "") } {
+            assert resolve_codec_profile("auto_hw") == auto_un
+            assert resolve_codec_profile("hevc_auto_hw") == hevc_un
+            assert probe_encoder_caps(true) == uncached
+            let .Some(key) = current_caps_key(resolve_binary("ffmpeg", "/usr/bin/ffmpeg"), detect_host_os()) else { assert false; return }
+            if key.wrapper_hash != 0u64 { assert !key.targets.is_empty() || key.version_hash != 0u64 }
+            assert read_caps_cache(caps_cache_path(), key).is_some()
+            assert probe_encoder_caps(true) == uncached
+            assert resolve_codec_profile("auto_hw") == auto_un
+        }
+    }
+}

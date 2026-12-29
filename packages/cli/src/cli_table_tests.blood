@@ -1,0 +1,263 @@
+/// The command table is the single source of truth for help, strict flags and did-you-mean.
+namespace hollyblood.cli
+
+priv fn all_table_rows() -> Vec<CmdSpec> {
+    let out: Vec<CmdSpec> = []
+    for top in top_level_rows() {
+        for r in table_rows_for(top.path) { out.push(r.clone()) }
+    }
+    out
+}
+
+priv fn table_flag_kind(name: str) -> str {
+    let kind = ""
+    for r in all_table_rows() {
+        for f in r.flags {
+            if f.name == name {
+                let k = if kind_takes_value(f.kind) { "value" } else { "bool" }
+                if kind.is_empty() { kind = k } else if kind != k { return "mixed" }
+            }
+        }
+    }
+    kind
+}
+
+/// How the source reads the `"--x"` literal that follows `before`: "bool", "value" or "" (not a direct call).
+priv fn read_kind(before: str) -> str {
+    let parts = before.split("flag_")
+    if parts.len() < 2u64 { return "" }
+    let call = parts[parts.len() - 1u64]
+    if call.contains("\"") { return "" }
+    if call.starts_with("bool(") { return "bool" }
+    for v in ["str(", "u32(", "u64(", "i64(", "f64(", "all_str("] {
+        if call.starts_with(v) { return "value" }
+    }
+    ""
+}
+
+priv fn is_flag_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    true
+}
+
+priv fn cli_src_dir() -> str needs { std.sys.Fs } {
+    for d in ["packages/cli/src", "src", "../cli/src"] {
+        if std.sys.Fs.exists(std.path.join(d, "cmd_table.blood")) ?? false { return d.clone() }
+    }
+    ""
+}
+
+test "bare hollyblood and help list every top-level command; version aliases still work" {
+    provide { std.sys.Host } {
+        let (c_bare, out_bare) = run_cli([])
+        let (c_help, out_help) = run_cli(["help"])
+        let (c_dash, out_dash) = run_cli(["--help"])
+        assert c_bare == 0u8 && c_help == 0u8 && c_dash == 0u8
+        assert out_bare == out_help && out_help == out_dash
+        for name in ["edit", "motion", "film", "gen", "graph", "series", "qa", "storyboard", "version"] {
+            assert out_bare.contains("\"name\":\"${name}\"")
+        }
+        let (c_v, out_v) = run_cli(["version"])
+        let (c_vv, out_vv) = run_cli(["--version"])
+        let (c_v1, out_v1) = run_cli(["-v"])
+        assert c_v == 0u8 && c_vv == 0u8 && c_v1 == 0u8
+        assert out_v.contains("\"headless\":true") && out_v == out_vv && out_v == out_v1
+    }
+}
+
+test "--help works at group and subcommand level, anywhere in argv, and via help <cmd>" {
+    provide { std.sys.Host } {
+        let (c_g, out_g) = run_cli(["gen", "--help"])
+        assert c_g == 0u8 && out_g.contains("\"command\":\"gen\"") && out_g.contains("\"name\":\"run\"")
+        let (c_e, out_e) = run_cli(["edit", "-h"])
+        assert c_e == 0u8 && out_e.contains("\"name\":\"export-v2\"")
+        let (c_r, out_r) = run_cli(["gen", "run", "--help"])
+        assert c_r == 0u8 && out_r.contains("\"command\":\"gen run\"")
+        assert out_r.contains("\"name\":\"--prompt\"") && out_r.contains("hollyblood gen run")
+        let (c_late, out_late) = run_cli(["gen", "run", "--promt", "x", "--help"])
+        assert c_late == 0u8 && out_late == out_r
+        let (c_h, out_h) = run_cli(["help", "gen", "run"])
+        assert c_h == 0u8 && out_h == out_r
+        let (c_deep, out_deep) = run_cli(["film", "shards", "stitch", "-h"])
+        assert c_deep == 0u8 && out_deep.contains("\"command\":\"film shards stitch\"")
+    }
+}
+
+test "unknown flags fail with did_you_mean and usage instead of being ignored" {
+    provide { std.sys.Host } {
+        let (c, out) = run_cli(["gen", "run", "--promt", "hi"])
+        assert c == 1u8
+        assert out.contains("\"error_code\":\"unknown_flag\"")
+        assert out.contains("unknown flag --promt for gen run")
+        assert out.contains("\"did_you_mean\":\"--prompt\"")
+        assert out.contains("\"usage\":{")
+        let (c_sw, out_sw) = run_cli(["gen", "estimate", "--prompt", "hi", "--dry-run=yes"])
+        assert c_sw == 1u8 && out_sw.contains("--dry-run is a switch for gen estimate") && out_sw.contains("\"did_you_mean\":\"--dry-run\"")
+        let (c_eqt, out_eqt) = run_cli(["gen", "estimate", "--promt=hi"])
+        assert c_eqt == 1u8 && out_eqt.contains("\"did_you_mean\":\"--prompt\"")
+        let (c_far, out_far) = run_cli(["edit", "probe", "x.mp4", "--zzzzzz"])
+        assert c_far == 1u8 && out_far.contains("\"did_you_mean\":\"\"")
+    }
+}
+
+test "--flag=value is accepted for value flags and split into two tokens" {
+    let .Ok(a) = precheck_cli_args(["gen", "estimate", "--modality=image", "--prompt=a=b", "--count=2"]) else { assert false; return }
+    assert a.len() == 8u64 && a[2u64] == "--modality" && a[3u64] == "image" && a[5u64] == "a=b" && a[7u64] == "2"
+    let .Ok(b) = precheck_cli_args(["gen", "estimate", "--prompt", "--model=x"]) else { assert false; return }
+    assert b.len() == 4u64 && b[3u64] == "--model=x"
+    assert precheck_cli_args(["gen", "run", "--prompt=hi"]).is_ok()
+    assert precheck_cli_args(["gen", "run", "--prompt="]).is_err()
+}
+
+test "flag values are never mistaken for flags" {
+    provide { std.sys.Host } {
+        let (c, out) = run_cli(["gen", "estimate", "--modality", "image", "--prompt", "--not-a-flag"])
+        assert c == 0u8
+        assert !out.contains("unknown_flag")
+        let .Ok(argv) = precheck_cli_args(["edit", "probe", "--in", "--weird.mp4"]) else { assert false; return }
+        assert argv.len() == 4u64
+    }
+}
+
+test "unknown commands and subcommands suggest the closest name and list the valid ones" {
+    provide { std.sys.Host } {
+        let (c, out) = run_cli(["edit", "prob"])
+        assert c == 1u8 && out.contains("\"error_code\":\"unknown_subcommand\"")
+        assert out.contains("\"did_you_mean\":\"probe\"") && out.contains("export-v2")
+        let (c_n, out_n) = run_cli(["edit", "nope"])
+        assert c_n == 1u8 && out_n.contains("\"error_code\":\"unknown_subcommand\"") && out_n.contains("\"name\":\"probe\"")
+        let (c_t, out_t) = run_cli(["gem", "run"])
+        assert c_t == 1u8 && out_t.contains("\"error_code\":\"unknown_command\"") && out_t.contains("\"did_you_mean\":\"gen\"")
+        let (c_p, out_p) = run_cli(["film", "shards", "stit"])
+        assert c_p == 1u8 && out_p.contains("\"did_you_mean\":\"stitch\"")
+        let (c_m, out_m) = run_cli(["gen"])
+        assert c_m == 1u8 && out_m.contains("\"error_code\":\"missing_subcommand\"") && out_m.contains("\"name\":\"estimate\"")
+    }
+}
+
+test "missing required flags are named, with usage" {
+    provide { std.sys.Host } {
+        let (c, out) = run_cli(["gen", "run"])
+        assert c == 1u8
+        assert out.contains("\"error_code\":\"missing_flag\"") && out.contains("--prompt is required for gen run")
+        assert out.contains("\"did_you_mean\":\"\"") && !out.contains("\"did_you_mean\":\"--prompt\"") && out.contains("\"usage\":{")
+        let (c_blank, out_blank) = run_cli(["gen", "run", "--prompt", "  "])
+        assert c_blank == 1u8 && out_blank.contains("missing_flag") && out_blank.contains("\"did_you_mean\":\"\"")
+        let (c_s, out_s) = run_cli(["film", "shards", "stitch", "--in", "s"])
+        assert c_s == 1u8 && out_s.contains("--out is required for film shards stitch") && out_s.contains("\"did_you_mean\":\"\"")
+    }
+}
+
+test "subcommand words are matched case- and underscore-insensitively" {
+    let .Ok(a) = precheck_cli_args(["edit", "export_v2", "--spec", "t.json"]) else { assert false; return }
+    assert a[1u64] == "export-v2" && a[3u64] == "t.json"
+    let .Ok(b) = precheck_cli_args(["Film", "Shards", "PLAN", "--out", "o.mp4", "--shard-dir", "s"]) else { assert false; return }
+    assert b[0u64] == "film" && b[1u64] == "shards" && b[2u64] == "plan"
+}
+
+test "edit distance and suggestions" {
+    assert hollyblood.core.edit_distance("", "abc") == 3u64
+    assert hollyblood.core.edit_distance("kitten", "sitting") == 3u64
+    assert hollyblood.core.edit_distance("--promt", "--prompt") == 1u64
+    assert suggest("--promt", ["--out", "--prompt", "--provider"]) == "--prompt"
+    assert suggest("exp", ["export", "export-v2"]) == "export"
+    assert suggest("zz", ["export", "probe"]) == ""
+    assert suggest("ex", ["export"]) == ""
+}
+
+priv fn mcp_passes(tool: str, args: str) -> bool {
+    let .Ok(argv) = mcp_tool_argv(tool, args) else { return false }
+    precheck_cli_args(argv.view_of()).is_ok()
+}
+
+test "every MCP tool argv passes the strict precheck" {
+    assert mcp_passes("hollyblood_doctor", "{}")
+    assert mcp_passes("hollyblood_probe", r#"{"path":"a.mp4"}"#)
+    assert mcp_passes("hollyblood_plan_graph", r#"{"spec":"g.json"}"#)
+    assert mcp_passes("hollyblood_film_qa", r#"{"spec":"f.json","project":"p.json","template":"t","samples":3}"#)
+    assert mcp_passes("hollyblood_qa", r#"{"path":"a.mp4","aspect":"16:9"}"#)
+    assert mcp_passes("hollyblood_qa", r#"{"path":"a.mp4","profile":"q.json"}"#)
+    assert mcp_passes("hollyblood_plan_storyboard", r#"{"spec":"s.json","quality":"draft_turbo"}"#)
+    assert mcp_passes("hollyblood_plan_demo", r#"{"spec":"d.json","duration_ms":3000}"#)
+    assert mcp_passes("hollyblood_gen_estimate", r#"{"modality":"video","prompt":"p","provider":"google","model":"veo-3","width":64,"height":64,"count":1,"duration_sec":4}"#)
+    assert mcp_passes("hollyblood_render_plate", r#"{"out":"p.png","template":"t","theme":"x","mode":"m","title":"a","subtitle":"b","badge":"c","kicker":"d","width":64,"height":64,"transparent":true}"#)
+    assert mcp_passes("hollyblood_render_composition", r#"{"out":"c.png","spec":"c.json","title":"a","subtitle":"b","frame":1}"#)
+    assert mcp_passes("hollyblood_render_motion", r#"{"out":"m.mp4","shard_dir":"s","spec":"m.json","template":"t","title":"a","mode":"local_direct","width":64,"height":64,"fps":10,"duration_ms":300,"shards":2,"workers":2}"#)
+    assert mcp_passes("hollyblood_render_film", r#"{"out":"f.mp4","shard_dir":"s","spec":"f.json","project":"p.json","template":"t","width":64,"height":64,"fps":10,"duration_ms":300,"seed":1,"shards":2,"workers":2}"#)
+    assert mcp_passes("hollyblood_export_ad_kit", r#"{"spec":"k.json"}"#)
+    assert mcp_passes("hollyblood_export_timeline", r#"{"spec":"t.json"}"#)
+    assert mcp_passes("hollyblood_render_series", r#"{"spec":"s.json"}"#)
+    assert mcp_passes("hollyblood_render_series", r#"{"spec":"s.json","plan_only":true}"#)
+    assert mcp_passes("hollyblood_validate_spec", r#"{"kind":"timeline-v2","spec":"t.json"}"#)
+}
+
+test "internal self-exec argv for shard workers passes the strict precheck" {
+    assert precheck_cli_args(["film", "shards", "render-range", "--spec", "f.json", "--start", "0", "--end", "9", "--out", "s/0"]).is_ok()
+    assert precheck_cli_args(["motion", "render-range", "--spec", "m.json", "--start", "0", "--end", "9", "--out", "s/0"]).is_ok()
+    assert precheck_cli_args(["motion", "render-range", "--template", "t", "--width", "64", "--height", "64", "--fps", "10", "--duration-ms", "300", "--start", "0", "--end", "3", "--out", "s/0"]).is_ok()
+    assert precheck_cli_args(["film", "scene", "--spec", "f.json", "--out", "s/0", "--start", "0", "--end", "9"]).is_ok()
+}
+
+test "drift: every flag the CLI sources read is in the table with the same kind, and vice versa" {
+    provide { std.sys.Host } {
+        let dir = cli_src_dir()
+        assert !dir.is_empty()
+        let read: Vec<str> = []
+        let files: u64 = 0u64
+        for e in std.sys.Fs.list(dir)? {
+            if !e.name.ends_with(".blood") || e.name.ends_with("_tests.blood") || e.name.starts_with("cmd_table") { continue }
+            files += 1u64
+            for line in std.sys.Fs.read_text(std.path.join(dir, e.name))?.lines() {
+                let parts = line.split("\"--")
+                for k in 1u64..parts.len() {
+                    let seg = parts[k].clone()
+                    let close = seg.find("\"") ?? 0u64
+                    let bare = seg[0u64..close].clone()
+                    if !is_flag_name(bare) { continue }
+                    let name = "--${bare}"
+                    let kind = table_flag_kind(name)
+                    if kind.is_empty() { std.sys.Stdio.eprintln("flag read in ${e.name} but missing from the command table: ${name}") }
+                    assert !kind.is_empty()
+                    let how = read_kind(parts[k - 1u64])
+                    if !how.is_empty() && how != kind && name != "--fit" { std.sys.Stdio.eprintln("${name} is read as ${how} in ${e.name} but the table says ${kind}") }
+                    assert how.is_empty() || how == kind || name == "--fit"
+                    if !read.contains(name) { read.push(name) }
+                }
+            }
+        }
+        assert files >= 20u64
+        for r in all_table_rows() {
+            for f in r.flags {
+                if !read.contains(f.name) { std.sys.Stdio.eprintln("table flag ${f.name} (${r.path}) is never read") }
+                assert read.contains(f.name)
+            }
+        }
+    }
+}
+
+test "table rows are well formed: summaries, examples that pass the precheck, unique flags" {
+    for r in all_table_rows() {
+        assert !r.summary.is_empty()
+        assert r.examples.len() >= 1u64 && r.examples.len() <= 3u64
+        for e in r.examples { assert e.starts_with(r.path) }
+        let seen: Vec<str> = []
+        for f in r.flags {
+            assert f.name.starts_with("--") && !f.help.is_empty() && !seen.contains(f.name)
+            seen.push(f.name.clone())
+        }
+        if child_rows(table_rows_for(last_top(r.path)).view_of(), r.path).is_empty() {
+            for e in r.examples {
+                let argv = e.split(" ")
+                assert precheck_cli_args(argv.view_of()).is_ok()
+            }
+        }
+    }
+}
+
+priv fn last_top(path: str) -> str {
+    path.split(" ")[0u64].clone()
+}

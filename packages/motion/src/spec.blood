@@ -1,0 +1,233 @@
+/// Specification, validation, JSON serialization, and vendoring provenance for `hollyblood.motion`.
+namespace hollyblood.motion
+
+pub const MIN_MOTION_WIDTH: u32 = 64u32
+pub const MAX_MOTION_WIDTH: u32 = 3840u32
+pub const MIN_MOTION_HEIGHT: u32 = 64u32
+pub const MAX_MOTION_HEIGHT: u32 = 2160u32
+pub const MIN_MOTION_FPS: u32 = 1u32
+pub const MAX_MOTION_FPS: u32 = 60u32
+pub const MIN_MOTION_DURATION_MS: u64 = 100u64
+pub const MAX_MOTION_DURATION_MS: u64 = 120_000u64
+pub const MAX_MOTION_TOTAL_FRAMES: u64 = 3600u64
+pub const MAX_MOTION_TOTAL_PIXELS: u64 = 1_500_000_000u64
+pub const MAX_TITLE_BYTES: u64 = 160u64
+pub const MAX_SUBTITLE_BYTES: u64 = 240u64
+pub const MAX_BADGE_BYTES: u64 = 48u64
+
+@derive(Copy, Eq, Show)
+pub enum MotionTemplate {
+    AnimatedTitle
+    LowerThird
+    ProductReveal3D
+    Trailer
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MotionSceneSpec {
+    pub template: str = "animated_title"
+    pub title: str = "HOLLYBLOOD"
+    pub subtitle: str = "HEADLESS MOTION ENGINE"
+    pub badge: str = "LIVE"
+    pub accent_hex: str = "#FF3B5C"
+    pub bg_hex: str = "#0B0F1A"
+    pub fg_hex: str = "#F5F7FF"
+    pub width: u32 = 1280u32
+    pub height: u32 = 720u32
+    pub fps: u32 = 30u32
+    pub duration_ms: u64 = 2000u64
+    pub seed: u64 = 42u64
+    pub camera_orbit_deg: f64 = 36.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BloodshotVendorInfo {
+    pub upstream_repo: str = ""
+    pub upstream_commit: str = ""
+    pub license: str = ""
+    pub blood_toolchain: str = ""
+    pub vendored_modules: Vec<str> = []
+    pub shims_applied: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RenderFrameResult {
+    pub output_path: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub frame_idx: u64 = 0u64
+    pub total_frames: u64 = 0u64
+    pub bytes_written: u64 = 0u64
+    pub elapsed_ms: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RenderVideoResult {
+    pub output_path: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub fps: u32 = 0u32
+    pub frame_count: u64 = 0u64
+    pub duration_ms: u64 = 0u64
+    pub bytes_written: u64 = 0u64
+    pub elapsed_ms: u64 = 0u64
+    pub draft: bool = false
+}
+
+pub fn package_name() -> str {
+    "hollyblood.motion"
+}
+
+pub fn version() -> str {
+    hollyblood.core.version()
+}
+
+pub fn list_motion_templates() -> Vec<str> {
+    [
+        "animated_title",
+        "lower_third",
+        "product_reveal_3d",
+        "trailer",
+    ]
+}
+
+pub fn motion_template_name(t: MotionTemplate) -> str {
+    match t {
+        MotionTemplate.AnimatedTitle => "animated_title"
+        MotionTemplate.LowerThird => "lower_third"
+        MotionTemplate.ProductReveal3D => "product_reveal_3d"
+        MotionTemplate.Trailer => "trailer"
+    }
+}
+
+pub fn parse_motion_template(name: str) -> Result<MotionTemplate, str> {
+    let trimmed = name.trim()
+    match trimmed {
+        "animated_title" => .Ok(MotionTemplate.AnimatedTitle)
+        "lower_third" => .Ok(MotionTemplate.LowerThird)
+        "product_reveal_3d" => .Ok(MotionTemplate.ProductReveal3D)
+        "trailer" => .Ok(MotionTemplate.Trailer)
+        _ => .Err("unsupported motion template: ${trimmed}")
+    }
+}
+
+/// Computes the deterministic total frame count for a validated scene specification.
+pub fn motion_total_frames(spec: MotionSceneSpec) -> u64 {
+    let raw = (spec.duration_ms * spec.fps.to_u64() + 500u64) / 1000u64
+    if raw == 0u64 { 1u64 } else { raw }
+}
+
+priv fn validate_hex_field(label: str, hex: str) -> Result<bool, str> {
+    let parsed = try {
+        let _ = bloodkit.visual.parse_hex_rgb(hex)?
+        true
+    } catch {
+        bloodkit.visual.VisualError { .. } => false
+    }
+    if !parsed {
+        return .Err("invalid ${label} hex color: ${hex}")
+    }
+    .Ok(true)
+}
+
+priv fn validate_motion_dimensions(spec: MotionSceneSpec) -> Result<bool, str> {
+    if spec.width < MIN_MOTION_WIDTH || spec.width > MAX_MOTION_WIDTH {
+        return .Err("width must be in ${MIN_MOTION_WIDTH}..=${MAX_MOTION_WIDTH}")
+    }
+    if spec.height < MIN_MOTION_HEIGHT || spec.height > MAX_MOTION_HEIGHT {
+        return .Err("height must be in ${MIN_MOTION_HEIGHT}..=${MAX_MOTION_HEIGHT}")
+    }
+    if (spec.width % 2u32) != 0u32 || (spec.height % 2u32) != 0u32 {
+        return .Err("width and height must be even for YUV420 H.264 compatibility")
+    }
+    .Ok(true)
+}
+
+priv fn validate_motion_timing(spec: MotionSceneSpec) -> Result<bool, str> {
+    if spec.fps < MIN_MOTION_FPS || spec.fps > MAX_MOTION_FPS {
+        return .Err("fps must be in ${MIN_MOTION_FPS}..=${MAX_MOTION_FPS}")
+    }
+    if spec.duration_ms < MIN_MOTION_DURATION_MS || spec.duration_ms > MAX_MOTION_DURATION_MS {
+        return .Err("duration_ms must be in ${MIN_MOTION_DURATION_MS}..=${MAX_MOTION_DURATION_MS}")
+    }
+    let frames = motion_total_frames(spec)
+    if frames > MAX_MOTION_TOTAL_FRAMES {
+        return .Err("total frames (${frames}) exceeds max cap (${MAX_MOTION_TOTAL_FRAMES})")
+    }
+    let total_pixels = spec.width.to_u64() * spec.height.to_u64() * frames
+    if total_pixels > MAX_MOTION_TOTAL_PIXELS {
+        return .Err("total pixel budget (${total_pixels}) exceeds DoS cap (${MAX_MOTION_TOTAL_PIXELS})")
+    }
+    .Ok(true)
+}
+
+priv fn validate_motion_text_and_camera(spec: MotionSceneSpec) -> Result<bool, str> {
+    if spec.title.len() > MAX_TITLE_BYTES {
+        return .Err("title exceeds max length of ${MAX_TITLE_BYTES} bytes")
+    }
+    if spec.subtitle.len() > MAX_SUBTITLE_BYTES {
+        return .Err("subtitle exceeds max length of ${MAX_SUBTITLE_BYTES} bytes")
+    }
+    if spec.badge.len() > MAX_BADGE_BYTES {
+        return .Err("badge exceeds max length of ${MAX_BADGE_BYTES} bytes")
+    }
+    if !std.f64.is_finite(spec.camera_orbit_deg) || spec.camera_orbit_deg.abs() > 720.0 {
+        return .Err("camera_orbit_deg must be finite and within -720.0..=720.0")
+    }
+    .Ok(true)
+}
+
+/// Validates a `MotionSceneSpec` against all template, resource cap, color, and bounds checks.
+pub fn validate_motion_spec(spec: MotionSceneSpec) -> Result<bool, str> {
+    let _ = parse_motion_template(spec.template)?
+    let _ = validate_motion_dimensions(spec)?
+    let _ = validate_motion_timing(spec)?
+    let _ = validate_motion_text_and_camera(spec)?
+    let _ = validate_hex_field("accent_hex", spec.accent_hex)?
+    let _ = validate_hex_field("bg_hex", spec.bg_hex)?
+    let _ = validate_hex_field("fg_hex", spec.fg_hex)?
+    .Ok(true)
+}
+
+pub fn motion_spec_to_json(spec: MotionSceneSpec) -> str {
+    std.json.encode(spec)
+}
+
+pub fn parse_motion_spec_json(json_text: str) -> Result<MotionSceneSpec, str> {
+    let res = try std.json.decode<MotionSceneSpec>(json_text)
+    match res {
+        .Ok(spec) => .Ok(spec)
+        .Err(std.json.Bad { at, .. }) => .Err("invalid motion spec JSON at byte ${at}")
+    }
+}
+
+/// Reports exact upstream MIT `anomalyco/bloodshot` provenance and Blood 0.0.23 shims applied.
+pub fn bloodshot_vendor_info() -> BloodshotVendorInfo {
+    BloodshotVendorInfo {
+        upstream_repo: "https://github.com/anomalyco/bloodshot",
+        upstream_commit: "5c486a90083c232ae51ba1ecb8533b0dffa3c697",
+        license: "MIT License (Copyright (c) 2026 Anomaly)",
+        blood_toolchain: "0.0.23",
+        vendored_modules: [
+            "src/core/math/scalar.blood -> packages/motion/src/vendor_bloodshot_scalar.blood",
+            "src/core/time_envelopes.blood -> packages/motion/src/vendor_bloodshot_scalar.blood",
+            "src/core/luma.blood (Rec.709 subset) -> packages/motion/src/vendor_bloodshot_scalar.blood",
+            "src/core/ease.blood -> packages/motion/src/vendor_bloodshot_ease.blood",
+            "src/core/color/rgb.blood -> packages/motion/src/vendor_bloodshot_color.blood",
+            "src/core/color/curve.blood -> packages/motion/src/vendor_bloodshot_color.blood",
+            "src/core/space/transform.blood -> packages/motion/src/vendor_bloodshot_space3d.blood",
+        ],
+        shims_applied: [
+            "Renamed upstream namespaces (bloodshot, bloodshot.color, bloodshot.space3d) to hollyblood.motion.",
+            "Added zero-alloc headless clamp01(x: f32) -> f32 replacing ui.clamp01 so pkg/ui is not required.",
+            "Omitted ui.Color helpers from luma.blood and Timeline test from ease.blood to keep 100% headless zero-UI footprint.",
+            "Split ease_eval in-out branches into priv helpers (ease_inout_pair, ease_expo_inout, ease_circ_inout) to satisfy bandage cognitive complexity <= 25.",
+            "Prefixed private curve helpers (curve_width, curve_secant, curve_endpoint, curve_tangent, curve_extend) to avoid module-local name clashes.",
+            "Zero Blood 0.0.23 compiler/syntax patches were needed; all @budget(max_heap_allocs: 0) and core math compiled cleanly on Blood 0.0.23.",
+        ],
+    }
+}
+
+pub fn motion_cache_backend() -> str {
+    bloodkit.sqlite.package_name()
+}

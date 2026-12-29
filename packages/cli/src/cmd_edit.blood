@@ -1,0 +1,336 @@
+/// Headless JSON CLI subcommands for `hollyblood edit`.
+namespace hollyblood.cli
+
+@derive(std.Json, Eq, Show)
+pub struct CaptionsWritePayload {
+    pub ok: bool = true
+    pub ass_path: str = ""
+    pub preset: str = ""
+    pub bytes_written: u64 = 0u64
+    pub word_count: u64 = 0u64
+}
+
+priv fn cmd_edit_probe(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let target = if args.len > 0u64 && !args[0u64].starts_with("-") {
+        args[0u64].clone()
+    } else {
+        flag_str(args, "--in", "")
+    }
+    if target.is_empty() {
+        return err_json("missing_input", "usage: hollyblood edit probe <media_path>")
+    }
+    match hollyblood.edit.probe_media_info(target) {
+        .Ok(info) => (0u8, std.json.encode(info))
+        .Err(e) => err_json("probe_failed", e)
+    }
+}
+
+priv fn cmd_edit_waveform(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let target = if args.len > 0u64 && !args[0u64].starts_with("-") {
+        args[0u64].clone()
+    } else {
+        flag_str(args, "--in", "")
+    }
+    if target.is_empty() {
+        return err_json("missing_input", "usage: hollyblood edit waveform <media_path> [--buckets N] [--rate HZ]")
+    }
+    let .Ok(buckets) = flag_u64(args, "--buckets", 64u64) else {
+        return err_json("bad_flag", "invalid --buckets value")
+    }
+    let .Ok(rate) = flag_u32(args, "--rate", 8000u32) else {
+        return err_json("bad_flag", "invalid --rate value")
+    }
+    match hollyblood.edit.extract_waveform_peaks(target, buckets, rate) {
+        .Ok(wf) => (0u8, std.json.encode(wf))
+        .Err(e) => err_json("waveform_failed", e)
+    }
+}
+
+priv fn cmd_edit_loudness(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let target = if args.len > 0u64 && !args[0u64].starts_with("-") {
+        args[0u64].clone()
+    } else {
+        flag_str(args, "--in", "")
+    }
+    if target.is_empty() {
+        return err_json("missing_input", "usage: hollyblood edit loudness <media_path>")
+    }
+    match hollyblood.edit.measure_loudness(target) {
+        .Ok(rep) => (0u8, std.json.encode(rep))
+        .Err(e) => err_json("loudness_failed", e)
+    }
+}
+
+priv fn cmd_edit_captions(args: [str]) -> (u8, str) needs { std.sys.Fs } {
+    let words_path = flag_str(args, "--words-json", "")
+    let out_ass = flag_str(args, "--out", "")
+    let preset_raw = flag_str(args, "--preset", "HormoziBold")
+    if words_path.is_empty() || out_ass.is_empty() {
+        return err_json("missing_args", "usage: hollyblood edit captions --words-json <path> --out <ass_path> [--preset HormoziBold] [--width 1080] [--height 1920]")
+    }
+    let .Ok(width) = flag_u32(args, "--width", 1080u32) else {
+        return err_json("bad_flag", "invalid --width value")
+    }
+    let .Ok(height) = flag_u32(args, "--height", 1920u32) else {
+        return err_json("bad_flag", "invalid --height value")
+    }
+    let .Ok(preset) = hollyblood.edit.parse_caption_preset(preset_raw) else {
+        return err_json("bad_preset", "unsupported caption preset: ${preset_raw}")
+    }
+    let raw = match read_safe_text_file(words_path, "words_json") {
+        .Ok(t) => t
+        .Err(e) => return err_json("read_failed", e)
+    }
+    let words = match try std.json.decode<Vec<hollyblood.edit.WordToken>>(raw) {
+        .Ok(w) => w
+        .Err(_) => return err_json("bad_json", "invalid words JSON array")
+    }
+    if hollyblood.edit.validate_caption_words(words.view_of()) is .Err(e) {
+        return err_json("bad_captions", e)
+    }
+    match hollyblood.edit.write_ass_subtitles(words.view_of(), preset, width, height, out_ass) {
+        .Ok(bytes) => (0u8, std.json.encode(CaptionsWritePayload {
+            ok: true,
+            ass_path: out_ass,
+            preset: preset_raw,
+            bytes_written: bytes,
+            word_count: words.len(),
+        }))
+        .Err(e) => err_json("captions_failed", e)
+    }
+}
+
+priv fn cmd_edit_export_spec(spec_path: str) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let raw = match read_safe_text_file(spec_path, "timeline_spec") {
+        .Ok(t) => t
+        .Err(e) => return err_json("read_failed", e)
+    }
+    if hollyblood.edit.is_timeline_v2_json(raw) {
+        let spec_v2 = match hollyblood.edit.parse_timeline_v2_json(raw) {
+            .Ok(s) => s
+            .Err(e) => return err_json("bad_timeline", e)
+        }
+        return match hollyblood.edit.render_timeline_v2(spec_v2) {
+            .Ok(res) => (0u8, std.json.encode(res))
+            .Err(e) => err_json("export_failed", e)
+        }
+    }
+    let spec = match hollyblood.edit.parse_timeline_json(raw) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_timeline", e)
+    }
+    match hollyblood.edit.render_timeline(spec) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("export_failed", e)
+    }
+}
+
+priv fn cmd_edit_export_v2(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let spec_path = flag_str(args, "--spec", "")
+    if spec_path.is_empty() && args.len > 0u64 && !args[0u64].starts_with("-") {
+        spec_path = args[0u64].clone()
+    }
+    if spec_path.is_empty() {
+        return err_json("missing_args", "usage: hollyblood edit export-v2 --spec <timeline_v2.json> [--progress] [--draft]")
+    }
+    let raw = match read_safe_text_file(spec_path, "timeline_v2_spec") {
+        .Ok(t) => t
+        .Err(e) => return err_json("read_failed", e)
+    }
+    let spec = match hollyblood.edit.parse_timeline_v2_or_v1_json(raw) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_timeline_v2", e)
+    }
+    if flag_bool(args, "--progress") {
+        spec.emit_progress_ndjson = true
+    }
+    let quality = hollyblood.core.render_quality_from_flag(flag_bool(args, "--draft"))
+    match hollyblood.edit.render_timeline_v2_quality(spec, quality) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("export_v2_failed", e)
+    }
+}
+
+priv fn parse_fps_crf(args: [str]) -> Result<(u32, u32), str> {
+    let fps = flag_u32(args, "--fps", 30u32)?
+    let crf = flag_u32(args, "--crf", 23u32)?
+    .Ok((fps, crf))
+}
+
+priv fn cmd_edit_export(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let spec_path = flag_str(args, "--spec", "")
+    if !spec_path.is_empty() {
+        return cmd_edit_export_spec(spec_path)
+    }
+    let in_path = flag_str(args, "--in", "")
+    let out_path = flag_str(args, "--out", "")
+    if in_path.is_empty() || out_path.is_empty() {
+        return err_json("missing_args", "usage: hollyblood edit export (--spec <timeline.json> | --in <mp4> --out <mp4> [--ratio 9:16] [--ass <path>] [--no-loudnorm])")
+    }
+    let (fps, crf) = match parse_fps_crf(args) {
+        .Ok(v) => v
+        .Err(e) => return err_json("bad_flag", e)
+    }
+    let req = hollyblood.edit.ShortsExportRequest {
+        input_path: in_path,
+        output_path: out_path,
+        aspect_ratio: flag_str(args, "--ratio", "9:16"),
+        ass_path: flag_str(args, "--ass", ""),
+        normalize_loudness: !flag_bool(args, "--no-loudnorm"),
+        fps: fps,
+        crf: crf,
+        preset: flag_str(args, "--preset", "fast"),
+        enforce_upscale_cap: flag_bool(args, "--enforce-upscale-cap"),
+        otel_log_path: flag_str(args, "--otel", ""),
+    }
+    match hollyblood.edit.export_short(req) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("export_failed", e)
+    }
+}
+
+priv fn cmd_edit_beat_audio(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let out_path = flag_str(args, "--out", "")
+    if out_path.is_empty() {
+        return err_json("missing_out", "usage: hollyblood edit beat-audio --out <wav|m4a> [--bpm 120] [--duration-ms 4000] [--style percussive_promo]")
+    }
+    let .Ok(bpm) = flag_f64(args, "--bpm", 120.0) else { return err_json("bad_flag", "invalid --bpm") }
+    let .Ok(bpb) = flag_u32(args, "--beats-per-bar", 4u32) else { return err_json("bad_flag", "invalid --beats-per-bar") }
+    let .Ok(dur_ms) = flag_u64(args, "--duration-ms", 4000u64) else { return err_json("bad_flag", "invalid --duration-ms") }
+    let .Ok(sr) = flag_u32(args, "--sample-rate", 48000u32) else { return err_json("bad_flag", "invalid --sample-rate") }
+    let .Ok(lufs) = flag_f64(args, "--target-lufs", -14.0) else { return err_json("bad_flag", "invalid --target-lufs") }
+    let spec = hollyblood.edit.BeatAudioSpec {
+        bpm: bpm,
+        beats_per_bar: bpb,
+        duration_ms: dur_ms,
+        sample_rate: sr,
+        style: flag_str(args, "--style", "percussive_promo"),
+        include_foley_clicks: !flag_bool(args, "--no-foley"),
+        target_lufs: lufs,
+    }
+    match hollyblood.edit.synthesize_beat_audio(spec, out_path) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("beat_audio_failed", e)
+    }
+}
+
+priv fn cmd_edit_duck_mix(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let in_path = flag_str(args, "--in", "")
+    let bed_path = flag_str(args, "--bed", "")
+    let out_path = flag_str(args, "--out", "")
+    if in_path.is_empty() || bed_path.is_empty() || out_path.is_empty() {
+        return err_json("missing_args", "usage: hollyblood edit duck-mix --in <dialogue_or_video> --bed <music> --out <path> [--gain-db -6]")
+    }
+    let .Ok(gain_db) = flag_f64(args, "--gain-db", -6.0) else { return err_json("bad_flag", "invalid --gain-db") }
+    let .Ok(ratio) = flag_f64(args, "--duck-ratio", 8.0) else { return err_json("bad_flag", "invalid --duck-ratio") }
+    let .Ok(lufs) = flag_f64(args, "--target-lufs", -14.0) else { return err_json("bad_flag", "invalid --target-lufs") }
+    let req = hollyblood.edit.DuckedMixRequest {
+        video_or_dialogue_path: in_path,
+        music_bed_path: bed_path,
+        output_path: out_path,
+        music_gain_db: gain_db,
+        duck_ratio: ratio,
+        normalize_loudness: !flag_bool(args, "--no-loudnorm"),
+        target_lufs: lufs,
+    }
+    match hollyblood.edit.mix_ducked_master(req) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("duck_mix_failed", e)
+    }
+}
+
+priv fn cmd_edit_safe_zone(args: [str]) -> (u8, str) {
+    let ratio = flag_str(args, "--ratio", "")
+    let target = if !ratio.is_empty() { ratio } else if args.len > 0u64 { args[0u64].clone() } else { "9:16" }
+    match hollyblood.edit.platform_safe_zone(target) {
+        .Ok(sz) => (0u8, std.json.encode(sz))
+        .Err(e) => err_json("bad_ratio", e)
+    }
+}
+
+priv fn parse_csv_ratios(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let t = part.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+priv fn cmd_edit_ad_kit(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let spec_path = flag_str(args, "--spec", "")
+    if !spec_path.is_empty() {
+        let raw = match read_safe_text_file(spec_path, "ad_kit_spec") {
+            .Ok(t) => t
+            .Err(e) => return err_json("bad_ad_kit_spec", e)
+        }
+        let spec = match try std.json.decode<hollyblood.edit.AdKitSpec>(raw) {
+            .Ok(s) => s
+            .Err(std.json.Bad { at, .. }) => return err_json("bad_ad_kit_spec", "invalid ad_kit JSON at byte ${at}")
+        }
+        return match hollyblood.edit.export_ad_kit(spec) {
+            .Ok(res) => (0u8, std.json.encode(res))
+            .Err(e) => err_json("ad_kit_failed", e)
+        }
+    }
+    let in_path = flag_str(args, "--in", "")
+    let out_dir = flag_str(args, "--out-dir", "")
+    if in_path.is_empty() || out_dir.is_empty() {
+        return err_json("missing_args", "usage: hollyblood edit ad-kit (--spec <json> | --in <mp4> --out-dir <dir> [--ratios 9:16,1:1,4:5,16:9] [--base-name ad])")
+    }
+    let (fps, crf) = match parse_fps_crf(args) {
+        .Ok(v) => v
+        .Err(e) => return err_json("bad_flag", e)
+    }
+    let ratios_raw = flag_str(args, "--ratios", "9:16,1:1,4:5,16:9")
+    let spec = hollyblood.edit.AdKitSpec {
+        input_path: in_path,
+        output_dir: out_dir,
+        base_name: flag_str(args, "--base-name", "ad"),
+        ratios: parse_csv_ratios(ratios_raw),
+        caption_preset: flag_str(args, "--preset-caption", "HormoziBold"),
+        normalize_loudness: !flag_bool(args, "--no-loudnorm"),
+        fps: fps,
+        crf: crf,
+        preset: flag_str(args, "--preset", "fast"),
+        draw_safe_zone_guide: flag_bool(args, "--safe-zone-guide"),
+        beat_music_path: flag_str(args, "--bed", ""),
+        duck_music: !flag_bool(args, "--no-duck"),
+    }
+    match hollyblood.edit.export_ad_kit(spec) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("ad_kit_failed", e)
+    }
+}
+
+pub fn dispatch_edit(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if args.is_empty() {
+        return err_json("missing_subcommand", "usage: hollyblood edit <doctor|probe|waveform|loudness|captions|export|export-v2|beat-audio|duck-mix|safe-zone|ad-kit|transcribe|disfluency|transcript-cut|voice-clean|captions-kinetic|speed-ramp|beats|beat-cut|align|sfx|dialogue-mix|shots|highlights|reframe|codecs|grade|otio-import|otio-export>")
+    }
+    let sub = hollyblood.core.ascii_lower_trim(args[0u64])
+    let rest = slice_args(args, 1u64)
+    if dispatch_transcript_edit(sub, rest.view_of()) is .Some(speech) { return speech }
+    if dispatch_kinetic_edit(sub, rest.view_of()) is .Some(kinetic) { return kinetic }
+    if dispatch_tracking_edit(sub, rest.view_of()) is .Some(tracking) { return tracking }
+    match sub {
+        "doctor" => (0u8, std.json.encode(hollyblood.edit.media_doctor()))
+        "codecs" => (0u8, std.json.encode(hollyblood.edit.media_doctor_codecs()))
+        "grade" => cmd_grade(rest.view_of())
+        "otio-import" => cmd_otio(rest.view_of(), true)
+        "otio-export" => cmd_otio(rest.view_of(), false)
+        "probe" => cmd_edit_probe(rest.view_of())
+        "waveform" => cmd_edit_waveform(rest.view_of())
+        "loudness" => cmd_edit_loudness(rest.view_of())
+        "captions" => cmd_edit_captions(rest.view_of())
+        "export" => cmd_edit_export(rest.view_of())
+        "export-v2" | "export_v2" => cmd_edit_export_v2(rest.view_of())
+        "beat-audio" | "beat_audio" => cmd_edit_beat_audio(rest.view_of())
+        "duck-mix" | "duck_mix" => cmd_edit_duck_mix(rest.view_of())
+        "safe-zone" | "safe_zone" => cmd_edit_safe_zone(rest.view_of())
+        "ad-kit" | "ad_kit" => cmd_edit_ad_kit(rest.view_of())
+        "align" => cmd_edit_align(rest.view_of())
+        "sfx" => cmd_edit_sfx(rest.view_of())
+        "dialogue-mix" | "dialogue_mix" => cmd_edit_dialogue_mix(rest.view_of())
+        _ => err_json("unknown_subcommand", "unknown edit subcommand: ${args[0u64]}")
+    }
+}

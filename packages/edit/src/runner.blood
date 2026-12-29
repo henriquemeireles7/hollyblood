@@ -1,0 +1,748 @@
+namespace hollyblood.edit
+
+pub const DEFAULT_FFMPEG_TIMEOUT_MS: u64 = 180_000u64
+pub const DEFAULT_FFPROBE_TIMEOUT_MS: u64 = 30_000u64
+pub const DEFAULT_FFMPEG_MAX_OUTPUT_BYTES: u64 = 2_097_152u64
+
+@derive(std.Json, Eq, Show)
+pub struct MediaCmdResult {
+    pub ok: bool
+    pub exit_code: i32
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool
+    pub elapsed_ms: u64
+    pub blocked_reason: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MediaProbeInfo {
+    pub duration_ms: u64
+    pub audio_duration_ms: u64 = 0u64
+    pub video_duration_ms: u64 = 0u64
+    pub width: u32
+    pub height: u32
+    pub sar_num: u32 = 1u32
+    pub sar_den: u32 = 1u32
+    pub fps: f64
+    pub fps_milli: u64 = 0u64
+    pub has_video: bool
+    pub has_audio: bool
+    pub vcodec: str = ""
+    pub acodec: str = ""
+    pub sample_rate: u32
+    pub channels: u32
+    pub file_bytes: u64
+}
+
+priv fn from_proc_result(r: bloodkit.proc.ProcResult) -> MediaCmdResult {
+    MediaCmdResult {
+        ok: r.ok,
+        exit_code: r.exit_code,
+        stdout: r.stdout.clone(),
+        stderr: r.stderr.clone(),
+        timed_out: r.timed_out,
+        elapsed_ms: r.elapsed_ms,
+        blocked_reason: r.blocked_reason.clone(),
+    }
+}
+
+priv fn make_error_cmd(reason: str) -> MediaCmdResult {
+    MediaCmdResult {
+        ok: false,
+        exit_code: -1i32,
+        stdout: "",
+        stderr: reason.clone(),
+        timed_out: false,
+        elapsed_ms: 0u64,
+        blocked_reason: reason.clone(),
+    }
+}
+
+/// Builds a strict `bloodkit.proc.ProcPolicy` allowlisting a single resolved media binary.
+/// `allow_leading_dash_args` is enabled ONLY for internal trusted FFmpeg/FFprobe flags;
+/// every caller-supplied path MUST be validated with `is_safe_media_path`.
+pub fn make_media_proc_policy(allowed_bin: str, timeout_ms: u64) -> bloodkit.proc.ProcPolicy {
+    let t_ms = if timeout_ms == 0u64 { DEFAULT_FFMPEG_TIMEOUT_MS } else { timeout_ms }
+    bloodkit.proc.ProcPolicy {
+        allowed_bins: [allowed_bin.clone()],
+        allowed_subcommands: [],
+        allow_leading_dash_args: true,
+        allow_path_traversal: false,
+        max_output_bytes: DEFAULT_FFMPEG_MAX_OUTPUT_BYTES,
+        timeout_ms: t_ms,
+        cwd: "",
+    }
+}
+
+priv fn is_existing_binary_file(p: str) -> bool needs { std.sys.Fs } {
+    if !is_safe_media_path(p) { return false }
+    if bloodkit.proc.is_blocked_shell_bin(p) { return false }
+    let .Ok(st) = (try std.sys.Fs.stat(p)) else { return false }
+    if st.kind == .File { return true }
+    if st.kind == .Symlink {
+        let .Ok(target) = (try std.sys.Fs.resolve(p)) else { return false }
+        if bloodkit.proc.is_blocked_shell_bin(target) { return false }
+        let .Ok(tst) = (try std.sys.Fs.stat(target)) else { return false }
+        return tst.kind == .File
+    }
+    false
+}
+
+/// Resolves a media binary honoring a validated environment override (`env_key`, e.g.
+/// `EDDY_FFMPEG` / `EDDY_FFPROBE`) before falling back to `resolve_binary(name, fallback)`.
+/// Empty, unsafe, directory, or missing env overrides fall back cleanly.
+pub fn resolve_binary_env(
+    name: str,
+    env_key: str,
+    fallback: str,
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    let clean_key = env_key.trim()
+    if !clean_key.is_empty() {
+        if std.sys.Env.var(clean_key) is .Some(raw) {
+            let cand = raw.trim()
+            if !cand.is_empty() && is_existing_binary_file(cand) {
+                return cand
+            }
+        }
+    }
+    resolve_binary(name, fallback)
+}
+
+/// Runs an explicit FFmpeg binary through `bloodkit.proc.run_sandboxed` with scrubbed env,
+/// timeout, and output caps.
+pub fn run_ffmpeg_args_with_bin(
+    bin: str,
+    args: [str],
+    timeout_ms: u64,
+) -> MediaCmdResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let clean_bin = bin.trim()
+    if clean_bin.is_empty() {
+        return make_error_cmd("ffmpeg binary not found")
+    }
+    if !is_existing_binary_file(clean_bin) {
+        return make_error_cmd("unsafe or missing ffmpeg binary: ${clean_bin}")
+    }
+    let policy = make_media_proc_policy(clean_bin, timeout_ms)
+    from_proc_result(bloodkit.proc.run_sandboxed(policy, clean_bin, args))
+}
+
+/// Runs FFmpeg through `bloodkit.proc.run_sandboxed` with scrubbed env, timeout, and output caps.
+pub fn run_ffmpeg_args(
+    args: [str],
+    timeout_ms: u64,
+) -> MediaCmdResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bin = resolve_binary("ffmpeg", "/usr/bin/ffmpeg")
+    if bin.is_empty() {
+        return make_error_cmd("ffmpeg binary not found")
+    }
+    run_ffmpeg_args_with_bin(bin, args, timeout_ms)
+}
+
+/// Runs an explicit FFprobe binary through `bloodkit.proc.run_sandboxed` with scrubbed env,
+/// timeout, and output caps.
+pub fn run_ffprobe_args_with_bin(
+    bin: str,
+    args: [str],
+    timeout_ms: u64,
+) -> MediaCmdResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let clean_bin = bin.trim()
+    if clean_bin.is_empty() {
+        return make_error_cmd("ffprobe binary not found")
+    }
+    if !is_existing_binary_file(clean_bin) {
+        return make_error_cmd("unsafe or missing ffprobe binary: ${clean_bin}")
+    }
+    let t_ms = if timeout_ms == 0u64 { DEFAULT_FFPROBE_TIMEOUT_MS } else { timeout_ms }
+    let policy = make_media_proc_policy(clean_bin, t_ms)
+    from_proc_result(bloodkit.proc.run_sandboxed(policy, clean_bin, args))
+}
+
+/// Runs FFprobe through `bloodkit.proc.run_sandboxed` with scrubbed env, timeout, and output caps.
+pub fn run_ffprobe_args(
+    args: [str],
+    timeout_ms: u64,
+) -> MediaCmdResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bin = resolve_binary("ffprobe", "/usr/bin/ffprobe")
+    if bin.is_empty() {
+        return make_error_cmd("ffprobe binary not found")
+    }
+    run_ffprobe_args_with_bin(bin, args, timeout_ms)
+}
+
+priv fn temp_content_hash16(prefix: str, content: str, tag: u64) -> str {
+    let digest = hollyblood.core.sha256_hex("${tag}:${prefix}:${content}")
+    if digest.len() >= 16u64 { return digest[0u64..16u64].clone() }
+    digest.clone()
+}
+
+priv fn resolve_safe_temp_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("TMPDIR") is .Some(raw) {
+        let dir = raw.trim()
+        if is_safe_ffmpeg_filter_path(dir) { return dir }
+    }
+    "/tmp"
+}
+
+priv fn make_exclusive_temp_candidate(base: str, prefix: str, tag: u64, hex: str, attempt: u64, ext: str) -> str {
+    if tag != 0u64 {
+        return std.path.join(base, "hb_edit_${prefix}_${tag}_${hex}_${attempt}.${ext}")
+    }
+    std.path.join(base, "hb_edit_${prefix}_${hex}_${attempt}.${ext}")
+}
+
+/// Atomically creates and writes a unique temporary text file using `O_CREAT|O_EXCL`
+/// (`.CreateNew`) without requiring `std.sys.Clock` or `std.sys.Random`.
+priv fn write_temp_text_exclusive(
+    prefix: str,
+    ext: str,
+    content: str,
+    tag: u64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let base = resolve_safe_temp_dir()
+    let hex = temp_content_hash16(prefix, content, tag)
+    let bs: [u8] = content
+    let attempt: u64 = 0u64
+    while attempt < 1024u64 {
+        let cand = make_exclusive_temp_candidate(base, prefix, tag, hex, attempt, ext)
+        match move try std.sys.Fs.open(cand, .CreateNew) {
+            .Ok(fd) => {
+                let wr = try std.sys.Fs.write_all(fd, bs)
+                let cl = try std.sys.Fs.close(move fd)
+                if wr is .Err(_) || cl is .Err(_) {
+                    cleanup_temp_file(cand)
+                    return .Err("failed writing temp file: ${cand}")
+                }
+                return .Ok(cand)
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .Exists {
+                    attempt += 1u64
+                    continue
+                }
+                return .Err("failed creating temp file: ${cand}")
+            }
+        }
+    }
+    .Err("failed allocating unique temp file")
+}
+
+priv fn write_temp_filter_script_tagged(
+    prefix: str,
+    filtergraph: str,
+    tag: u64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    if filtergraph.trim().is_empty() {
+        return .Err("filtergraph must not be empty")
+    }
+    if hollyblood.core.has_nul_byte(filtergraph) {
+        return .Err("filtergraph contains NUL byte")
+    }
+    write_temp_text_exclusive(prefix, "flt", filtergraph, tag)
+}
+
+/// Writes a validated FFmpeg filtergraph to a unique safe temporary script file so
+/// filter expressions containing `;` or `()` never pass through subprocess argv.
+pub fn write_temp_filter_script(
+    prefix: str,
+    filtergraph: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    write_temp_filter_script_tagged(prefix, filtergraph, 0u64)
+}
+
+pub fn cleanup_temp_file(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() {
+        let _rm = try std.sys.Fs.remove(path)
+    }
+}
+
+priv fn is_allowed_filter_script_flag(flag: str) -> bool {
+    flag == "-/filter_complex"
+        || flag == "-/filter:v"
+        || flag == "-/filter:a"
+        || flag == "-filter_complex_script"
+        || flag == "-filter_script:v"
+        || flag == "-filter_script:a"
+}
+
+priv fn legacy_filter_flag(flag: str) -> str {
+    match flag {
+        "-/filter:v" => "-filter_script:v"
+        "-/filter:a" => "-filter_script:a"
+        "-/filter_complex" => "-filter_complex_script"
+        _ => flag.clone()
+    }
+}
+
+priv fn should_retry_legacy_filter_flag(res: MediaCmdResult) -> bool {
+    !res.ok
+        && !res.timed_out
+        && res.blocked_reason.is_empty()
+        && (res.stderr.contains("Unrecognized option") || res.stderr.contains("Option not found"))
+}
+
+priv fn validate_script_exec_precheck(
+    clean_bin: str,
+    script_flag: str,
+    pre_args: [str],
+    post_args: [str],
+    timeout_ms: u64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if clean_bin.is_empty() {
+        return .Err("ffmpeg binary not found")
+    }
+    if !is_existing_binary_file(clean_bin) {
+        return .Err("unsafe or missing ffmpeg binary: ${clean_bin}")
+    }
+    if !is_allowed_filter_script_flag(script_flag) {
+        return .Err("unsupported filter script flag: ${script_flag}")
+    }
+    let policy = make_media_proc_policy(clean_bin, timeout_ms)
+    let _ = bloodkit.proc.validate_command(policy.clone(), clean_bin, pre_args)?
+    let _ = bloodkit.proc.validate_command(policy, clean_bin, post_args)?
+    .Ok(true)
+}
+
+priv fn build_single_script_args(pre_args: [str], script_flag: str, script_path: str, post_args: [str]) -> Vec<str> {
+    let args: Vec<str> = Vec.with_capacity(pre_args.len + post_args.len + 2u64)
+    for a in pre_args { args.push(a.clone()) }
+    args.push(script_flag.clone())
+    args.push(script_path.clone())
+    for a in post_args { args.push(a.clone()) }
+    args
+}
+
+priv fn build_va_script_args(
+    pre_args: [str],
+    v_flag: str,
+    v_path: str,
+    a_flag: str,
+    a_path: str,
+    post_args: [str],
+) -> Vec<str> {
+    let args: Vec<str> = Vec.with_capacity(pre_args.len + post_args.len + 4u64)
+    for a in pre_args { args.push(a.clone()) }
+    if !v_path.is_empty() {
+        args.push(v_flag.clone())
+        args.push(v_path.clone())
+    }
+    if !a_path.is_empty() {
+        args.push(a_flag.clone())
+        args.push(a_path.clone())
+    }
+    for a in post_args { args.push(a.clone()) }
+    args
+}
+
+priv fn prepare_filter_script_exec(
+    bin: str,
+    script_flag: str,
+    filtergraph: str,
+    pre_args: [str],
+    post_args: [str],
+    timeout_ms: u64,
+) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let clean_bin = bin.trim()
+    let _ = validate_script_exec_precheck(clean_bin, script_flag, pre_args, post_args, timeout_ms)?
+    let pid_tag = std.sys.Process.pid().to_u64()
+    let script_path = write_temp_filter_script_tagged("fg", filtergraph, pid_tag)?
+    .Ok((clean_bin, script_path))
+}
+
+/// Runs an explicit FFmpeg binary with a single filtergraph written to a temp script file
+/// (`-/filter_complex`, `-/filter:v`, or `-/filter:a`, with automatic FFmpeg 6/7
+/// `-filter_script:*` fallback), preserving all `bloodkit.proc` command safety checks and
+/// cleaning up the script file unconditionally.
+pub fn run_ffmpeg_with_script_with_bin(
+    bin: str,
+    pre_args: [str],
+    script_flag: str,
+    filtergraph: str,
+    post_args: [str],
+    timeout_ms: u64,
+) -> MediaCmdResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (clean_bin, script_path) = match prepare_filter_script_exec(
+        bin, script_flag, filtergraph, pre_args, post_args, timeout_ms,
+    ) {
+        .Ok(pair) => pair
+        .Err(msg) => return make_error_cmd(msg)
+    }
+    let args = build_single_script_args(pre_args, script_flag, script_path, post_args)
+    let res = run_ffmpeg_args_with_bin(clean_bin, args.view_of(), timeout_ms)
+    let legacy_flag = legacy_filter_flag(script_flag)
+    let final_res = if legacy_flag != script_flag && should_retry_legacy_filter_flag(res) {
+        let retry_args = build_single_script_args(pre_args, legacy_flag, script_path, post_args)
+        run_ffmpeg_args_with_bin(clean_bin, retry_args.view_of(), timeout_ms)
+    } else {
+        res
+    }
+    cleanup_temp_file(script_path)
+    final_res
+}
+
+/// Runs FFmpeg with a single filtergraph written to a temp script file (`-/filter_complex`,
+/// `-/filter:v`, or `-/filter:a`, with automatic FFmpeg 6/7 `-filter_script:*` fallback),
+/// cleaning up the script file unconditionally.
+pub fn run_ffmpeg_with_script(
+    pre_args: [str],
+    script_flag: str,
+    filtergraph: str,
+    post_args: [str],
+    timeout_ms: u64,
+) -> MediaCmdResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bin = resolve_binary("ffmpeg", "/usr/bin/ffmpeg")
+    if bin.is_empty() {
+        return make_error_cmd("ffmpeg binary not found")
+    }
+    run_ffmpeg_with_script_with_bin(bin, pre_args, script_flag, filtergraph, post_args, timeout_ms)
+}
+
+/// Runs FFmpeg with optional video and audio filter scripts (`-/filter:v` and/or
+/// `-/filter:a`, with automatic FFmpeg 6/7 `-filter_script:v`/`-filter_script:a` fallback),
+/// cleaning up both temp files unconditionally.
+pub fn run_ffmpeg_with_va_scripts(
+    pre_args: [str],
+    video_filter: str,
+    audio_filter: str,
+    post_args: [str],
+    timeout_ms: u64,
+) -> MediaCmdResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let pid_tag = std.sys.Process.pid().to_u64()
+    let v_path = ""
+    let a_path = ""
+    if !video_filter.trim().is_empty() {
+        match write_temp_filter_script_tagged("vf", video_filter, pid_tag) {
+            .Ok(p) => { v_path = p }
+            .Err(msg) => return make_error_cmd(msg)
+        }
+    }
+    if !audio_filter.trim().is_empty() {
+        match write_temp_filter_script_tagged("af", audio_filter, pid_tag) {
+            .Ok(p) => { a_path = p }
+            .Err(msg) => {
+                cleanup_temp_file(v_path)
+                return make_error_cmd(msg)
+            }
+        }
+    }
+    let args = build_va_script_args(pre_args, "-/filter:v", v_path, "-/filter:a", a_path, post_args)
+    let res = run_ffmpeg_args(args.view_of(), timeout_ms)
+    let final_res = if should_retry_legacy_filter_flag(res) {
+        let retry_args = build_va_script_args(pre_args, "-filter_script:v", v_path, "-filter_script:a", a_path, post_args)
+        run_ffmpeg_args(retry_args.view_of(), timeout_ms)
+    } else {
+        res
+    }
+    cleanup_temp_file(v_path)
+    cleanup_temp_file(a_path)
+    final_res
+}
+
+priv fn parse_u64_ascii_range(bs: [u8], s: u64, e: u64) -> Option<u64> {
+    let l = s
+    while l < e && bs[l] <= 32u8 { l += 1u64 }
+    let r = e
+    while r > l && bs[r - 1u64] <= 32u8 { r -= 1u64 }
+    if l >= r { return .None }
+    let acc: u64 = 0u64
+    while l < r {
+        let ch = bs[l]
+        if ch < '0' || ch > '9' { return .None }
+        let d = (ch - '0').to_u64()
+        if acc > (18_446_744_073_709_551_615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        l += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn parse_rational_u64_pair(raw: str) -> Option<(u64, u64)> {
+    let bs: [u8] = raw
+    let l: u64 = 0u64
+    let r = bs.len
+    while l < r && bs[l] <= 32u8 { l += 1u64 }
+    while r > l && bs[r - 1u64] <= 32u8 { r -= 1u64 }
+    if l >= r { return .None }
+    let slash = std.bytes.find_byte(bs, l, r, '/')
+    if slash >= r { return .None }
+    if std.bytes.find_byte(bs, slash + 1u64, r, '/') < r { return .None }
+    let .Some(num) = parse_u64_ascii_range(bs, l, slash) else { return .None }
+    let .Some(den) = parse_u64_ascii_range(bs, slash + 1u64, r) else { return .None }
+    .Some((num, den))
+}
+
+/// Parses an FFprobe rational frame rate (e.g. `"30000/1001"` -> `29970`, `"24000/1001"` ->
+/// `23976`, `"30/1"` -> `30000`) into exact rounded milli-fps (`u64`), returning `0` on invalid input.
+pub fn parse_rational_fps_milli(raw: str) -> u64 {
+    if parse_rational_u64_pair(raw) is .Some((num, den)) {
+        if num == 0u64 || den == 0u64 { return 0u64 }
+        if num <= 10_000_000_000_000u64 {
+            return (num * 1000u64 + den / 2u64) / den
+        }
+        let ratio = (num.to_f64() / den.to_f64()) * 1000.0
+        return if ratio > 0.0 && ratio < 1_000_000_000.0 { std.f64.round(ratio).to_u64() } else { 0u64 }
+    }
+    let bs: [u8] = raw
+    if std.bytes.find_byte(bs, 0u64, bs.len, '/') < bs.len { return 0u64 }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return 0u64 }
+    let v = try { std.num.parse_f64(trimmed)? } catch { std.Malformed { .. } => 0.0 }
+    if v > 0.0 && v <= 1_000_000.0 { std.f64.round(v * 1000.0).to_u64() } else { 0u64 }
+}
+
+priv fn parse_rational_fps(raw: str) -> f64 {
+    if parse_rational_u64_pair(raw) is .Some((num, den)) {
+        if num == 0u64 || den == 0u64 { return 0.0 }
+        return num.to_f64() / den.to_f64()
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "0/0" { return 0.0 }
+    let parts = trimmed.split("/")
+    if parts.len() == 2u64 {
+        let num = try { std.num.parse_f64(parts[0u64])? } catch { std.Malformed { .. } => 0.0 }
+        let den = try { std.num.parse_f64(parts[1u64])? } catch { std.Malformed { .. } => 0.0 }
+        if den > 0.0 && num > 0.0 { return num / den }
+        return 0.0
+    }
+    let v = try { std.num.parse_f64(trimmed)? } catch { std.Malformed { .. } => 0.0 }
+    if v > 0.0 { v } else { 0.0 }
+}
+
+priv fn parse_sec_str_ms(raw: str) -> u64 {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return 0u64 }
+    let secs = try { std.num.parse_f64(trimmed)? } catch { std.Malformed { .. } => -1.0 }
+    if !(secs >= 0.0) || secs > 864000.0 { return 0u64 }
+    std.f64.round(secs * 1000.0).to_u64()
+}
+
+priv fn parse_u32_str(raw: str) -> u32 {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return 0u32 }
+    let v = try { std.num.parse_u64(trimmed)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    v.to_u32()
+}
+
+priv fn parse_sar_ratio(raw: str) -> (u32, u32) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "N/A" { return (1u32, 1u32) }
+    let parts = trimmed.split(":")
+    if parts.len() != 2u64 { return (1u32, 1u32) }
+    let num = parse_u32_str(parts[0u64])
+    let den = parse_u32_str(parts[1u64])
+    if num == 0u32 || den == 0u32 { return (1u32, 1u32) }
+    (num, den)
+}
+
+priv fn is_attached_picture(sc: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(flags) = sc.opt_field("disposition")? else { return false }
+    flags.i64_or("attached_pic", 0i64)? != 0i64
+}
+
+priv fn apply_stream_cursor(sc: std.json.Cursor, ctype: str, mut info: MediaProbeInfo) fails { std.json.Bad } {
+    if ctype == "video" && !info.has_video {
+        info.has_video = true
+        info.vcodec = sc.str_or("codec_name", "")?
+        info.video_duration_ms = parse_sec_str_ms(sc.str_or("duration", "")?)
+        info.width = sc.i64_or("width", 0i64)?.to_u32()
+        info.height = sc.i64_or("height", 0i64)?.to_u32()
+        let (sar_num, sar_den) = parse_sar_ratio(sc.str_or("sample_aspect_ratio", "")?)
+        info.sar_num = sar_num
+        info.sar_den = sar_den
+        let avg_raw = sc.str_or("avg_frame_rate", "")?
+        let r_raw = sc.str_or("r_frame_rate", "")?
+        let avg_fps = parse_rational_fps(avg_raw)
+        if avg_fps > 0.0 {
+            info.fps = avg_fps
+            info.fps_milli = parse_rational_fps_milli(avg_raw)
+        } else {
+            info.fps = parse_rational_fps(r_raw)
+            info.fps_milli = parse_rational_fps_milli(r_raw)
+        }
+        if info.duration_ms == 0u64 { info.duration_ms = info.video_duration_ms }
+    } else if ctype == "audio" && !info.has_audio {
+        info.has_audio = true
+        info.acodec = sc.str_or("codec_name", "")?
+        info.audio_duration_ms = parse_sec_str_ms(sc.str_or("duration", "")?)
+        info.sample_rate = parse_u32_str(sc.str_or("sample_rate", "")?)
+        info.channels = sc.i64_or("channels", 0i64)?.to_u32()
+        if info.duration_ms == 0u64 { info.duration_ms = info.audio_duration_ms }
+    }
+}
+
+@derive(Eq, Show)
+priv enum ProbeMode {
+    Info,
+    Stitch,
+}
+
+/// Keep raw stream order, SAR and rates for concat compatibility. Duration isn't
+/// part of the signature, but time_base is: equal FPS can use different ticks.
+@derive(Eq, Show)
+priv struct StreamSignature {
+    kind: str
+    attached_pic: bool
+    codec: str
+    width: i64
+    height: i64
+    sar: str
+    pixels: str
+    rate: str
+    ticks: str
+    sample_rate: str
+    channels: i64
+}
+
+priv fn stream_signature(sc: std.json.Cursor, kind: str, attached: bool) -> StreamSignature fails { std.json.Bad } {
+    StreamSignature {
+        kind: kind.clone(),
+        attached_pic: attached,
+        codec: sc.str_or("codec_name", "")?,
+        width: sc.i64_or("width", 0i64)?,
+        height: sc.i64_or("height", 0i64)?,
+        sar: sc.str_or("sample_aspect_ratio", "")?,
+        pixels: sc.str_or("pix_fmt", "")?,
+        rate: sc.str_or("r_frame_rate", "")?,
+        ticks: sc.str_or("time_base", "")?,
+        sample_rate: sc.str_or("sample_rate", "")?,
+        channels: sc.i64_or("channels", 0i64)?,
+    }
+}
+
+priv fn parse_probe_json_cursor(
+    root: std.json.Cursor, file_bytes: u64, mode: ProbeMode,
+) -> (MediaProbeInfo, Vec<StreamSignature>) fails { std.json.Bad } {
+    let signature: Vec<StreamSignature> = []
+    let info = MediaProbeInfo {
+        duration_ms: 0u64,
+        width: 0u32,
+        height: 0u32,
+        fps: 0.0,
+        has_video: false,
+        has_audio: false,
+        sample_rate: 0u32,
+        channels: 0u32,
+        file_bytes: file_bytes,
+    }
+    if root.opt_field("format")? is .Some(fmt) {
+        info.duration_ms = parse_sec_str_ms(fmt.str_or("duration", "")?)
+    }
+    if root.opt_field("streams")? is .Some(streams) {
+        let s_arr = streams
+        while s_arr.next_elem()? is .Some(sc) {
+            let kind = sc.str_or("codec_type", "")?
+            let attached = kind == "video" && is_attached_picture(sc)?
+            // Art belongs in the raw concat signature, never in the playable video summary.
+            if !attached { apply_stream_cursor(sc, kind, mut info)? }
+            if mode == .Stitch { signature.push(stream_signature(sc, kind, attached)?) }
+        }
+    }
+    (info, signature)
+}
+
+/// Probes duration, resolution, FPS (float + exact milli-fps), audio presence, and sample rate
+/// via an explicit sandboxed `ffprobe` binary.
+pub fn probe_media_info_with_bin(
+    ffprobe_bin: str,
+    media_path: str,
+) -> Result<MediaProbeInfo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (info, _) = probe_media_details_with_bin(ffprobe_bin, media_path, .Info)?
+    .Ok(info)
+}
+
+/// Probes duration, resolution, FPS (float + exact milli-fps), audio presence, and sample rate
+/// via sandboxed `ffprobe`.
+pub fn probe_media_info(media_path: str) -> Result<MediaProbeInfo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (info, _) = probe_media_details(media_path, .Info)?
+    .Ok(info)
+}
+
+priv fn regular_media_size(media_path: str) -> Result<u64, str> needs { std.sys.Fs } {
+    if !is_safe_media_path(media_path) { return .Err("unsafe media path") }
+    let .Ok(st) = (try std.sys.Fs.stat(media_path)) else { return .Err("media file not found: ${media_path}") }
+    if st.kind != .File { return .Err("media input must be a regular file: ${media_path}") }
+    .Ok(st.len)
+}
+
+priv fn probe_media_details(
+    media_path: str, mode: ProbeMode,
+) -> Result<(MediaProbeInfo, Vec<StreamSignature>), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    probe_media_details_with_bin("", media_path, mode)
+}
+
+priv fn probe_media_details_with_bin(
+    ffprobe_bin: str, media_path: str, mode: ProbeMode,
+) -> Result<(MediaProbeInfo, Vec<StreamSignature>), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let fsize = regular_media_size(media_path)?
+    // Request just the artwork flag, keeping tags and other dispositions out of stdout.
+    let fields = "format=duration:stream_disposition=attached_pic:stream=codec_type,codec_name,width,height,sample_aspect_ratio,r_frame_rate,sample_rate,channels,avg_frame_rate,duration"
+    if mode == .Stitch { fields.push(",pix_fmt,time_base") }
+    let argv: [str; 7] = [
+        "-v", "error",
+        "-print_format", "json=compact=1",
+        "-show_entries", fields,
+        media_path.clone(),
+    ]
+    let res = if ffprobe_bin.trim().is_empty() {
+        run_ffprobe_args(argv, DEFAULT_FFPROBE_TIMEOUT_MS)
+    } else {
+        run_ffprobe_args_with_bin(ffprobe_bin, argv, DEFAULT_FFPROBE_TIMEOUT_MS)
+    }
+    if !res.ok {
+        return .Err("ffprobe failed: ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    let raw = std.bytes.of_str(res.stdout.trim())
+    let cur = std.json.Cursor.new(raw.view_of())
+    try {
+        .Ok(parse_probe_json_cursor(cur, fsize, mode)?)
+    } catch {
+        std.json.Bad { .. } => .Err("invalid ffprobe json output")
+    }
+}
+
+/// Probes a media file's duration in milliseconds using sandboxed `ffprobe`.
+pub fn probe_duration_ms(media_path: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _ = regular_media_size(media_path)?
+    let res = run_ffprobe_args([
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        media_path.clone(),
+    ], DEFAULT_FFPROBE_TIMEOUT_MS)
+    if !res.ok {
+        return .Err("ffprobe failed: ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    let raw = res.stdout.trim()
+    let secs = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => return .Err("invalid ffprobe duration: ${raw}") }
+    if !(secs >= 0.0) || secs > 864000.0 {
+        return .Err("invalid duration out of range")
+    }
+    .Ok(std.f64.round(secs * 1000.0).to_u64())
+}
+
+/// Extracts a single video frame as PNG and verifies its IHDR header + CRC-32 via `bloodkit.visual`.
+pub fn extract_frame_png_and_inspect(
+    video_path: str,
+    timestamp_ms: u64,
+    out_png: str,
+) -> Result<bloodkit.visual.PngInfo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !is_safe_media_path(video_path) || !is_safe_media_path(out_png) {
+        return .Err("unsafe path in extract_frame_png_and_inspect")
+    }
+    if !fs_path_exists(video_path) { return .Err("video file not found: ${video_path}") }
+    let ts = format_ms_seconds(timestamp_ms)
+    let res = run_ffmpeg_args([
+        "-y", "-loglevel", "error",
+        "-ss", ts,
+        "-i", video_path.clone(),
+        "-frames:v", "1",
+        out_png.clone(),
+    ], DEFAULT_FFPROBE_TIMEOUT_MS)
+    if !res.ok {
+        return .Err("frame extract failed: ${res.stderr.trim()}")
+    }
+    match try bloodkit.visual.inspect_png_file(out_png) {
+        .Ok(info) => .Ok(info)
+        .Err(bloodkit.visual.VisualError { message, .. }) => .Err("png inspect failed: ${message}")
+    }
+}

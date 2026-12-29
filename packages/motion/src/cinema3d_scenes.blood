@@ -1,0 +1,748 @@
+/// Cinema 3D cyclorama backdrop, precomputed trig tables, reusable indexed mesh scratch,
+/// front-to-back sculpted scene builders (`liquid_splash`, `openpbr_product`, `celadon`,
+/// `copper_relay`), and accent rail overlays.
+namespace hollyblood.motion
+
+@derive(Copy, Eq)
+priv enum C3dTriMode {
+    DoubleSided
+    BackCullZTest
+    BackCullNoZTest
+}
+
+@derive(Copy, Eq)
+priv enum C3dPixelFmt {
+    Rgb24
+    Rgba32
+}
+
+priv struct C3dTrigTables {
+    cos40: Vec<f64>
+    sin40: Vec<f64>
+    sin6_40: Vec<f64>
+    cos6_40: Vec<f64>
+    cos9_40: Vec<f64>
+    sin9_40: Vec<f64>
+    cos32: Vec<f64>
+    sin32: Vec<f64>
+    cos24: Vec<f64>
+    sin24: Vec<f64>
+    cos8: Vec<f64>
+    sin8: Vec<f64>
+}
+
+priv struct C3dMeshScratch {
+    pos: Vec<Vec3>
+    nor: Vec<Vec3>
+    mat_id: Vec<u8>
+    proj: Vec<C3dProj>
+    col_r: Vec<f64>
+    col_g: Vec<f64>
+    col_b: Vec<f64>
+    shaded: Vec<u8>
+    mats: Vec<CinemaPbrMat>
+    ti0: Vec<u32>
+    ti1: Vec<u32>
+    ti2: Vec<u32>
+    tmode: Vec<C3dTriMode>
+}
+
+priv fn c3d_hex_to_linear(hex: str) -> Rgb {
+    try {
+        let rgb = bloodkit.visual.parse_hex_rgb(hex)?
+        srgb_u8_to_linear_rgb(rgb.r, rgb.g, rgb.b)
+    } catch {
+        bloodkit.visual.VisualError { .. } => Rgb.new(0.2f32, 0.4f32, 0.8f32)
+    }
+}
+
+priv fn c3d_cam_basis(cam: Camera3D, w: u32, h: u32) -> C3dCamBasis {
+    let fwd = cam.target.sub(cam.eye)
+    let axes = Mat4.facing(fwd, cam.up.scaled(-1.0))
+    let half_rad = (cam.fov_deg * 0.5) * (std.f64.PI / 180.0)
+    let focal_px = (h.to_f64() * 0.5) / std.f64.tan(half_rad)
+    C3dCamBasis {
+        eye: cam.eye,
+        axes,
+        focal_px,
+        cx: w.to_f64() * 0.5,
+        cy: h.to_f64() * 0.5,
+        near_z: cam.near_z,
+    }
+}
+
+priv fn c3d_make_rig(accent_lin: Rgb, grade: CinemaGrade, exp_gain: f64) -> C3dStudioRig {
+    C3dStudioRig {
+        key_dir: Vec3.new(0.62, 0.76, 0.58).unit(),
+        key_col: Rgb.new(1.55f32, 1.48f32, 1.38f32),
+        fill_dir: Vec3.new(-0.75, 0.32, 0.55).unit(),
+        fill_col: Rgb.new(0.52f32, 0.64f32, 0.85f32),
+        rim_dir: Vec3.new(-0.55, 0.58, -0.78).unit(),
+        rim_col: lerp_linear_rgb(accent_lin, Rgb.new(1.35f32, 1.35f32, 1.45f32), 0.42f32),
+        ambient: Rgb.new(0.14f32, 0.16f32, 0.22f32),
+        grade,
+        exp_gain,
+    }
+}
+
+priv fn c3d_frame_cam(t01: f32, orbit_deg: f64) -> Camera3D {
+    let eased = ease_at(Ease.whip(), t01).to_f64()
+    let ang = ((-24.0 + orbit_deg * eased) * std.f64.PI) / 180.0
+    let radius: f64 = 5.35 - 0.32 * ease_at(Ease.snap(), t01).to_f64()
+    Camera3D {
+        eye: Vec3.new(radius * std.f64.sin(ang), 1.48 - 0.22 * eased, radius * std.f64.cos(ang)),
+        target: Vec3.new(0.0, 0.08, 0.0),
+        up: Vec3.new(0.0, 1.0, 0.0),
+        fov_deg: 36.0,
+        near_z: 0.1,
+    }
+}
+
+priv fn c3d_fill_unit_circle(segs: i32) -> (Vec<f64>, Vec<f64>) {
+    let su = segs.to_u64()
+    let cs = Vec.with_capacity<f64>(su)
+    let sn = Vec.with_capacity<f64>(su)
+    let inv_s = (2.0 * std.f64.PI) / segs.to_f64()
+    let i: i32 = 0i32
+    while i < segs {
+        let a = i.to_f64() * inv_s
+        cs.push(std.f64.cos(a))
+        sn.push(std.f64.sin(a))
+        i += 1i32
+    }
+    (move cs, move sn)
+}
+
+priv fn c3d_trig_tables_new() -> C3dTrigTables {
+    let (cos40, sin40) = c3d_fill_unit_circle(40i32)
+    let (cos32, sin32) = c3d_fill_unit_circle(32i32)
+    let (cos24, sin24) = c3d_fill_unit_circle(24i32)
+    let (cos8, sin8) = c3d_fill_unit_circle(8i32)
+    let sin6_40 = Vec.with_capacity<f64>(40u64)
+    let cos6_40 = Vec.with_capacity<f64>(40u64)
+    let cos9_40 = Vec.with_capacity<f64>(40u64)
+    let sin9_40 = Vec.with_capacity<f64>(40u64)
+    let inv40 = (2.0 * std.f64.PI) / 40.0
+    let i: i32 = 0i32
+    while i < 40i32 {
+        let theta = i.to_f64() * inv40
+        sin6_40.push(std.f64.sin(6.0 * theta))
+        cos6_40.push(std.f64.cos(6.0 * theta))
+        cos9_40.push(std.f64.cos(9.0 * theta))
+        sin9_40.push(std.f64.sin(9.0 * theta))
+        i += 1i32
+    }
+    C3dTrigTables {
+        cos40: move cos40, sin40: move sin40,
+        sin6_40: move sin6_40, cos6_40: move cos6_40,
+        cos9_40: move cos9_40, sin9_40: move sin9_40,
+        cos32: move cos32, sin32: move sin32,
+        cos24: move cos24, sin24: move sin24,
+        cos8: move cos8, sin8: move sin8,
+    }
+}
+
+priv fn c3d_mesh_new() -> C3dMeshScratch {
+    C3dMeshScratch {
+        pos: Vec.with_capacity<Vec3>(1024u64),
+        nor: Vec.with_capacity<Vec3>(1024u64),
+        mat_id: Vec.with_capacity<u8>(1024u64),
+        proj: Vec.with_capacity<C3dProj>(1024u64),
+        col_r: Vec.with_capacity<f64>(1024u64),
+        col_g: Vec.with_capacity<f64>(1024u64),
+        col_b: Vec.with_capacity<f64>(1024u64),
+        shaded: Vec.with_capacity<u8>(1024u64),
+        mats: Vec.with_capacity<CinemaPbrMat>(8u64),
+        ti0: Vec.with_capacity<u32>(1024u64),
+        ti1: Vec.with_capacity<u32>(1024u64),
+        ti2: Vec.with_capacity<u32>(1024u64),
+        tmode: Vec.with_capacity<C3dTriMode>(1024u64),
+    }
+}
+
+priv fn c3d_mesh_clear(mut m: C3dMeshScratch) {
+    m.pos.clear()
+    m.nor.clear()
+    m.mat_id.clear()
+    m.proj.clear()
+    m.col_r.clear()
+    m.col_g.clear()
+    m.col_b.clear()
+    m.shaded.clear()
+    m.mats.clear()
+    m.ti0.clear()
+    m.ti1.clear()
+    m.ti2.clear()
+    m.tmode.clear()
+}
+
+@inline
+priv fn c3d_mesh_add_mat(mut m: C3dMeshScratch, mat: CinemaPbrMat) -> u8 {
+    let id = m.mats.len().to_u8()
+    m.mats.push(mat)
+    id
+}
+
+@inline
+priv fn c3d_mesh_add_vert(mut m: C3dMeshScratch, p: Vec3, n: Vec3, mat_id: u8) -> u32 {
+    let idx = m.pos.len().to_u32()
+    m.pos.push(p)
+    m.nor.push(n)
+    m.mat_id.push(mat_id)
+    idx
+}
+
+@inline
+priv fn c3d_mesh_push_tri(mut m: C3dMeshScratch, i0: u32, i1: u32, i2: u32, mode: C3dTriMode) {
+    m.ti0.push(i0)
+    m.ti1.push(i1)
+    m.ti2.push(i2)
+    m.tmode.push(mode)
+}
+
+@inline
+priv fn c3d_mesh_push_quad(mut m: C3dMeshScratch, i0: u32, i1: u32, i2: u32, i3: u32, mode: C3dTriMode) {
+    c3d_mesh_push_tri(mut m, i0, i1, i2, mode)
+    c3d_mesh_push_tri(mut m, i0, i2, i3, mode)
+}
+
+// ── Studio Cyclorama Background ──────────────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct C3dBackdropParams {
+    top: Rgb
+    bg: Rgb
+    glow: Rgb
+    inv_w: f64
+    inv_h: f64
+    grade: CinemaGrade
+    gain: f64
+}
+
+@inline
+priv fn c3d_backdrop_sample(bp: C3dBackdropParams, px: u32, py: u32) -> (f64, f64, f64) {
+    let u = px.to_f64() * bp.inv_w
+    let v = py.to_f64() * bp.inv_h
+    let dx = (u - 0.5) * 1.45
+    let dy = v - 0.46
+    let d2 = dx * dx + dy * dy
+    let spot = std.f64.exp(-d2 * 4.2) * 0.55
+    let vig = 1.0 - std.f64.min(0.45, d2 * 0.42)
+    let tr = bp.top.r.to_f64()
+    let tg = bp.top.g.to_f64()
+    let tb = bp.top.b.to_f64()
+    let lr = (tr + (bp.bg.r.to_f64() - tr) * v + bp.glow.r.to_f64() * spot) * vig
+    let lg = (tg + (bp.bg.g.to_f64() - tg) * v + bp.glow.g.to_f64() * spot) * vig
+    let lb = (tb + (bp.bg.b.to_f64() - tb) * v + bp.glow.b.to_f64() * spot) * vig
+    let (sr, sg, sb) = grade_cinema_srgb01_gain(lr, lg, lb, bp.grade, bp.gain)
+    (sr * 255.0, sg * 255.0, sb * 255.0)
+}
+
+priv fn c3d_backdrop_knots(half_w: u32, step: u32) -> Vec<u32> {
+    let last = half_w - 1u32
+    let xs = Vec.with_capacity<u32>((half_w / step + 2u32).to_u64())
+    let x: u32 = 0u32
+    while x < last { xs.push(x); x += step }
+    xs.push(last)
+    xs
+}
+
+priv fn c3d_backdrop_eval_row(bp: C3dBackdropParams, xs: [u32], py: u32, mut row: Vec<f64>) {
+    for i in 0..xs.len {
+        let (r, g, b) = c3d_backdrop_sample(bp, xs[i], py)
+        let o = i * 3u64
+        row[o] = r
+        row[o + 1u64] = g
+        row[o + 2u64] = b
+    }
+}
+
+@inline
+priv fn c3d_push_fmt_px(mut dst: Vec<u8>, r: u8, g: u8, b: u8, fmt: C3dPixelFmt) {
+    dst.push(r)
+    dst.push(g)
+    dst.push(b)
+    if fmt == C3dPixelFmt.Rgba32 { dst.push(255u8) }
+}
+
+priv fn c3d_backdrop_emit_scanline(
+    mut dst: Vec<u8>, w: u32, half_w: u32, xs: [u32], top: [f64], bot: [f64], ty: f64, fmt: C3dPixelFmt,
+) {
+    let bpp: u64 = if fmt == C3dPixelFmt.Rgba32 { 4u64 } else { 3u64 }
+    let row_start = dst.len()
+    let r0 = top[0u64] + (bot[0u64] - top[0u64]) * ty
+    let g0 = top[1u64] + (bot[1u64] - top[1u64]) * ty
+    let b0 = top[2u64] + (bot[2u64] - top[2u64]) * ty
+    let k: u64 = 0u64
+    while k + 1u64 < xs.len {
+        let o1 = (k + 1u64) * 3u64
+        let r1 = top[o1] + (bot[o1] - top[o1]) * ty
+        let g1 = top[o1 + 1u64] + (bot[o1 + 1u64] - top[o1 + 1u64]) * ty
+        let b1 = top[o1 + 2u64] + (bot[o1 + 2u64] - top[o1 + 2u64]) * ty
+        let span = xs[k + 1u64] - xs[k]
+        let inv_s = 1.0 / span.to_f64()
+        let dr = (r1 - r0) * inv_s
+        let dg = (g1 - g0) * inv_s
+        let db = (b1 - b0) * inv_s
+        let rc = r0
+        let gc = g0
+        let bc = b0
+        let s: u32 = 0u32
+        while s < span {
+            c3d_push_fmt_px(mut dst, c3d_clamp_u8(rc), c3d_clamp_u8(gc), c3d_clamp_u8(bc), fmt)
+            rc += dr; gc += dg; bc += db
+            s += 1u32
+        }
+        r0 = r1; g0 = g1; b0 = b1
+        k += 1u64
+    }
+    c3d_push_fmt_px(mut dst, c3d_clamp_u8(r0), c3d_clamp_u8(g0), c3d_clamp_u8(b0), fmt)
+    let j = (w - half_w).to_u64()
+    while j > 0u64 {
+        j -= 1u64
+        let src = row_start + j * bpp
+        c3d_push_fmt_px(mut dst, dst[src], dst[src + 1u64], dst[src + 2u64], fmt)
+    }
+}
+
+priv fn c3d_studio_backdrop_bytes(
+    w: u32, h: u32, bg_lin: Rgb, accent_lin: Rgb, grade: CinemaGrade, exp: f32, fmt: C3dPixelFmt,
+) -> Vec<u8> {
+    if w == 0u32 || h == 0u32 { return [] }
+    let bpp: u64 = if fmt == C3dPixelFmt.Rgba32 { 4u64 } else { 3u64 }
+    let bp = C3dBackdropParams {
+        top: lerp_linear_rgb(bg_lin, Rgb.new(0.05f32, 0.06f32, 0.10f32), 0.35f32),
+        bg: bg_lin,
+        glow: lerp_linear_rgb(bg_lin, accent_lin, 0.24f32),
+        inv_w: if w > 1u32 { 1.0 / (w.to_f64() - 1.0) } else { 1.0 },
+        inv_h: if h > 1u32 { 1.0 / (h.to_f64() - 1.0) } else { 1.0 },
+        grade, gain: agx_exposure_gain(exp),
+    }
+    let step: u32 = if w >= 640u32 && h >= 360u32 { 8u32 } else if w >= 128u32 && h >= 72u32 { 4u32 } else { 1u32 }
+    let half_w = (w + 1u32) / 2u32
+    let xs = c3d_backdrop_knots(half_w, step)
+    let row_len = xs.len() * 3u64
+    let row_top = Vec.with_capacity<f64>(row_len)
+    let row_bot = Vec.with_capacity<f64>(row_len)
+    for _ in 0..row_len { row_top.push(0.0); row_bot.push(0.0) }
+    let dst = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * bpp)
+    c3d_backdrop_eval_row(bp, xs.view_of(), 0u32, mut row_top)
+    if h == 1u32 {
+        c3d_backdrop_emit_scanline(mut dst, w, half_w, xs.view_of(), row_top.view_of(), row_top.view_of(), 0.0, fmt)
+        return dst
+    }
+    let y0: u32 = 0u32
+    while y0 < h - 1u32 {
+        let y1 = if y0 + step < h - 1u32 { y0 + step } else { h - 1u32 }
+        c3d_backdrop_eval_row(bp, xs.view_of(), y1, mut row_bot)
+        let inv_dy = 1.0 / (y1 - y0).to_f64()
+        let y_end = if y1 == h - 1u32 { y1 + 1u32 } else { y1 }
+        let py = y0
+        while py < y_end {
+            c3d_backdrop_emit_scanline(
+                mut dst, w, half_w, xs.view_of(), row_top.view_of(), row_bot.view_of(),
+                (py - y0).to_f64() * inv_dy, fmt,
+            )
+            py += 1u32
+        }
+        for ci in 0..row_len { row_top[ci] = row_bot[ci] }
+        y0 = y1
+    }
+    dst
+}
+
+// ── Sculpted Geometry Builders (Branchless Floor/Pool First, Z-Tested Hero Geometry Second) ──
+
+priv fn c3d_append_octa_droplet(
+    mut m: C3dMeshScratch, trig: C3dTrigTables, center: Vec3, rad: f64, stretch_y: f64, mat_id: u8,
+) {
+    let top_i = c3d_mesh_add_vert(mut m, Vec3.new(center.x, center.y + rad * stretch_y, center.z), Vec3.new(0.0, 1.0, 0.0), mat_id)
+    let bot_i = c3d_mesh_add_vert(mut m, Vec3.new(center.x, center.y - rad * stretch_y, center.z), Vec3.new(0.0, -1.0, 0.0), mat_id)
+    let eq_base = m.pos.len().to_u32()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let ca = trig.cos8[i]
+        let sa = trig.sin8[i]
+        let _ = c3d_mesh_add_vert(
+            mut m,
+            Vec3.new(center.x + rad * ca, center.y, center.z + rad * sa),
+            Vec3.new(ca, 0.0, sa),
+            mat_id,
+        )
+        i += 1u64
+    }
+    let s: u32 = 0u32
+    while s < 8u32 {
+        let s1 = if s + 1u32 < 8u32 { s + 1u32 } else { 0u32 }
+        let v0 = eq_base + s
+        let v1 = eq_base + s1
+        c3d_mesh_push_tri(mut m, top_i, v1, v0, C3dTriMode.BackCullZTest)
+        c3d_mesh_push_tri(mut m, bot_i, v0, v1, C3dTriMode.BackCullZTest)
+        s += 1u32
+    }
+}
+
+/// Appends the non-overlapping obsidian floor quad first and reflective pool second (`y1 > y`,
+/// strictly closer to the downward-looking camera), both using branchless `BackCullNoZTest`.
+priv fn c3d_append_obsidian_floor(
+    mut m: C3dMeshScratch, trig: C3dTrigTables, y: f64, bg_lin: Rgb, accent_lin: Rgb, glaze: f64,
+) {
+    let floor_mat = CinemaPbrMat {
+        albedo: lerp_linear_rgb(bg_lin, Rgb.new(0.012f32, 0.016f32, 0.026f32), 0.72f32),
+        metallic: 0.35, roughness: 0.16, glaze: std.f64.max(0.55, glaze * 0.9), emissive: 0.0,
+    }
+    let pool_mat = CinemaPbrMat {
+        albedo: lerp_linear_rgb(floor_mat.albedo, accent_lin, 0.10f32),
+        metallic: 0.45, roughness: 0.09, glaze: 0.95, emissive: 0.015,
+    }
+    let f_id = c3d_mesh_add_mat(mut m, floor_mat)
+    let p_id = c3d_mesh_add_mat(mut m, pool_mat)
+    let up = Vec3.new(0.0, 1.0, 0.0)
+
+    let h: f64 = 5.6
+    let f0 = c3d_mesh_add_vert(mut m, Vec3.new(-h, y, h), up, f_id)
+    let f1 = c3d_mesh_add_vert(mut m, Vec3.new(h, y, h), up, f_id)
+    let f2 = c3d_mesh_add_vert(mut m, Vec3.new(h, y, -h), up, f_id)
+    let f3 = c3d_mesh_add_vert(mut m, Vec3.new(-h, y, -h), up, f_id)
+    c3d_mesh_push_quad(mut m, f0, f1, f2, f3, C3dTriMode.BackCullNoZTest)
+
+    let r: f64 = 1.95
+    let y1 = y + 0.008
+    let pc = c3d_mesh_add_vert(mut m, Vec3.new(0.0, y1, 0.0), up, p_id)
+    let ring_base = m.pos.len().to_u32()
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let _ = c3d_mesh_add_vert(mut m, Vec3.new(r * trig.cos32[i], y1, r * trig.sin32[i]), up, p_id)
+        i += 1u64
+    }
+    let s: u32 = 0u32
+    while s < 32u32 {
+        let s1 = if s + 1u32 < 32u32 { s + 1u32 } else { 0u32 }
+        c3d_mesh_push_tri(mut m, pc, ring_base + s1, ring_base + s, C3dTriMode.BackCullNoZTest)
+        s += 1u32
+    }
+}
+
+priv fn c3d_append_splash_ring(
+    mut m: C3dMeshScratch, trig: C3dTrigTables,
+    vr: f64, sp1: f64, cp1: f64, sp2: f64, cp2: f64,
+    eff_h: f64, visc: f64, mat_id: u8,
+) -> u32 {
+    let base = m.pos.len().to_u32()
+    let crest_amp = (0.26 - 0.14 * visc) * eff_h
+    let lip = vr * vr
+    let dip = 0.12 * std.f64.sin(vr * std.f64.PI) * (1.0 - visc * 0.5)
+    let slope_y = 0.35 + 0.45 * (1.0 - vr)
+    let radial = 0.85 + 0.25 * vr
+    let inv_n = 1.0 / std.f64.sqrt(radial * radial + slope_y * slope_y)
+    let n_rad = radial * inv_n
+    let n_y = slope_y * inv_n
+    let s: u64 = 0u64
+    while s < 40u64 {
+        let sin_a = trig.sin6_40[s] * cp1 + trig.cos6_40[s] * sp1
+        let cos_b = trig.cos9_40[s] * cp2 + trig.sin9_40[s] * sp2
+        let wave = 1.0 + lip * crest_amp * sin_a + lip * crest_amp * 0.42 * cos_b
+        let r = 0.22 + vr * (1.06 + 0.30 * lip * wave)
+        let rise = lip * (1.18 * eff_h * wave) - dip
+        let ct = trig.cos40[s]
+        let st = trig.sin40[s]
+        let _ = c3d_mesh_add_vert(
+            mut m,
+            Vec3.new(r * ct, -0.78 + rise, r * st),
+            Vec3.new(ct * n_rad, n_y, st * n_rad),
+            mat_id,
+        )
+        s += 1u64
+    }
+    base
+}
+
+priv fn c3d_connect_ring_band(mut m: C3dMeshScratch, row0: u32, row1: u32, segs: u32, mode: C3dTriMode) {
+    let s: u32 = 0u32
+    while s < segs {
+        let s1 = if s + 1u32 < segs { s + 1u32 } else { 0u32 }
+        c3d_mesh_push_quad(mut m, row0 + s, row0 + s1, row1 + s1, row1 + s, mode)
+        s += 1u32
+    }
+}
+
+priv fn c3d_build_liquid_splash_mesh(
+    mut m: C3dMeshScratch, trig: C3dTrigTables,
+    t01: f32, p: ResolvedFilmParams, accent_lin: Rgb, bg_lin: Rgb, base_lin: Rgb,
+) {
+    let phase = t01.to_f64() * std.f64.PI * 2.0
+    let bloom = 0.58 + 0.42 * ease_at(Ease.snap(), clamp01(t01 * 1.35f32)).to_f64()
+    let eff_h = p.splash_height * bloom
+    c3d_append_obsidian_floor(mut m, trig, -0.82, bg_lin, accent_lin, p.glaze)
+
+    let fluid_id = c3d_mesh_add_mat(mut m, CinemaPbrMat {
+        albedo: lerp_linear_rgb(Rgb.new(0.03f32, 0.10f32, 0.20f32), accent_lin, 0.48f32),
+        metallic: p.metallic, roughness: p.roughness, glaze: p.glaze, emissive: 0.03,
+    })
+    let rim_id = c3d_mesh_add_mat(mut m, CinemaPbrMat {
+        albedo: lerp_linear_rgb(accent_lin, base_lin, 0.42f32),
+        metallic: std.f64.min(1.0, p.metallic + 0.18),
+        roughness: std.f64.max(0.05, p.roughness * 0.65),
+        glaze: std.f64.min(1.0, p.glaze + 0.18), emissive: 0.09,
+    })
+
+    let sp1 = std.f64.sin(phase * 1.4)
+    let cp1 = std.f64.cos(phase * 1.4)
+    let sp2 = std.f64.sin(phase * 0.9)
+    let cp2 = std.f64.cos(phase * 0.9)
+    let prev_f = c3d_append_splash_ring(mut m, trig, 0.0, sp1, cp1, sp2, cp2, eff_h, p.viscosity, fluid_id)
+    let ri: i32 = 1i32
+    while ri <= 4i32 {
+        let cur = c3d_append_splash_ring(mut m, trig, ri.to_f64() / 7.0, sp1, cp1, sp2, cp2, eff_h, p.viscosity, fluid_id)
+        c3d_connect_ring_band(mut m, prev_f, cur, 40u32, C3dTriMode.DoubleSided)
+        prev_f = cur
+        ri += 1i32
+    }
+    let prev_r = c3d_append_splash_ring(mut m, trig, 4.0 / 7.0, sp1, cp1, sp2, cp2, eff_h, p.viscosity, rim_id)
+    let rj: i32 = 5i32
+    while rj <= 7i32 {
+        let cur = c3d_append_splash_ring(mut m, trig, rj.to_f64() / 7.0, sp1, cp1, sp2, cp2, eff_h, p.viscosity, rim_id)
+        c3d_connect_ring_band(mut m, prev_r, cur, 40u32, C3dTriMode.DoubleSided)
+        prev_r = cur
+        rj += 1i32
+    }
+
+    let jet_y = -0.32 + 0.56 * eff_h * (0.86 + 0.14 * std.f64.sin(phase * 1.5))
+    c3d_append_octa_droplet(mut m, trig, Vec3.new(0.0, jet_y, 0.0), 0.22, 1.85, rim_id)
+    let two_pi = 2.0 * std.f64.PI
+    let d_count = p.droplet_count.to_i32()
+    let d: i32 = 0i32
+    while d < d_count {
+        let frac = d.to_f64() / std.f64.max(1.0, d_count.to_f64())
+        let theta = frac * two_pi + phase * 0.35 + (d % 3i32).to_f64() * 0.21
+        let arc = 0.20 + 0.80 * std.f64.sin((t01.to_f64() * 0.85 + frac * 0.5) * std.f64.PI).abs()
+        let rad = 1.38 + 0.48 * arc + 0.14 * std.f64.sin(theta * 6.0)
+        let dy = -0.18 + eff_h * (0.62 + 0.44 * arc) + 0.14 * std.f64.cos(theta * 3.0)
+        let size = 0.048 + 0.036 * ((d % 4i32).to_f64() / 3.0)
+        c3d_append_octa_droplet(mut m, trig, Vec3.new(rad * std.f64.cos(theta), dy, rad * std.f64.sin(theta)), size, 1.28, rim_id)
+        d += 1i32
+    }
+}
+
+priv fn c3d_append_lathe_ring(
+    mut m: C3dMeshScratch, trig: C3dTrigTables, rot: Mat4, center: Vec3,
+    rad: f64, y: f64, n_rad: f64, n_y: f64, mat_id: u8,
+) -> u32 {
+    let base = m.pos.len().to_u32()
+    let s: u64 = 0u64
+    while s < 24u64 {
+        let c = trig.cos24[s]
+        let sn = trig.sin24[s]
+        let nor = rot.vector(Vec3.new(n_rad * c, n_y, n_rad * sn))
+        let _ = c3d_mesh_add_vert(mut m, rot.vector(Vec3.new(rad * c, y, rad * sn)).add(center), nor, mat_id)
+        s += 1u64
+    }
+    base
+}
+
+priv fn c3d_append_lathe_band(
+    mut m: C3dMeshScratch, trig: C3dTrigTables, rot: Mat4, center: Vec3,
+    r0: f64, y0: f64, r1: f64, y1: f64, mat_id: u8,
+) {
+    let dr = r1 - r0
+    let dy = y1 - y0
+    let inv_len = 1.0 / std.f64.sqrt(dy * dy + dr * dr)
+    let n_rad = dy * inv_len
+    let n_y = -dr * inv_len
+    let bot_base = c3d_append_lathe_ring(mut m, trig, rot, center, r0, y0, n_rad, n_y, mat_id)
+    let top_base = c3d_append_lathe_ring(mut m, trig, rot, center, r1, y1, n_rad, n_y, mat_id)
+    let i: u32 = 0u32
+    while i < 24u32 {
+        let i1 = if i + 1u32 < 24u32 { i + 1u32 } else { 0u32 }
+        c3d_mesh_push_quad(mut m, bot_base + i, top_base + i, top_base + i1, bot_base + i1, C3dTriMode.BackCullZTest)
+        i += 1u32
+    }
+}
+
+priv fn c3d_build_openpbr_product_mesh(
+    mut m: C3dMeshScratch, trig: C3dTrigTables,
+    t01: f32, p: ResolvedFilmParams, accent_lin: Rgb, bg_lin: Rgb, base_lin: Rgb,
+) {
+    c3d_append_obsidian_floor(mut m, trig, -1.04, bg_lin, accent_lin, p.glaze)
+    let eased = ease_at(Ease.whip(), t01).to_f64()
+    let rot = Quat.euler_deg(Vec3.new(4.0 * (1.0 - eased), -20.0 + p.camera_orbit_deg * 0.45 * eased, 0.0)).matrix()
+    let center = Vec3.new(0.0, 0.02 + 0.04 * std.f64.sin(t01.to_f64() * 2.0 * std.f64.PI), 0.0)
+    let body_id = c3d_mesh_add_mat(mut m, CinemaPbrMat {
+        albedo: base_lin, metallic: p.metallic, roughness: p.roughness, glaze: p.glaze, emissive: 0.03,
+    })
+    let collar_id = c3d_mesh_add_mat(mut m, CinemaPbrMat {
+        albedo: accent_lin, metallic: std.f64.min(1.0, p.metallic + 0.45),
+        roughness: std.f64.max(0.06, p.roughness * 0.65),
+        glaze: std.f64.min(1.0, p.glaze + 0.15), emissive: 0.22,
+    })
+    let prof_r: [f64; 8] = [0.58, 0.72, 0.78, 0.74, 0.56, 0.42, 0.44, 0.34]
+    let prof_y: [f64; 8] = [-0.94, -0.82, -0.20, 0.38, 0.66, 0.78, 0.94, 1.04]
+    for k in 0..7 {
+        let mat_id = if k == 4 || k == 5 { collar_id } else { body_id }
+        c3d_append_lathe_band(mut m, trig, rot, center, prof_r[k], prof_y[k], prof_r[k + 1], prof_y[k + 1], mat_id)
+    }
+    let top_n = rot.vector(Vec3.new(0.0, 1.0, 0.0)).unit()
+    let top_ci = c3d_mesh_add_vert(mut m, rot.vector(Vec3.new(0.0, 1.05, 0.0)).add(center), top_n, body_id)
+    let cap_base = m.pos.len().to_u32()
+    let s: u64 = 0u64
+    while s < 24u64 {
+        let q = rot.vector(Vec3.new(0.34 * trig.cos24[s], 1.04, 0.34 * trig.sin24[s])).add(center)
+        let _ = c3d_mesh_add_vert(mut m, q, top_n, body_id)
+        s += 1u64
+    }
+    let j: u32 = 0u32
+    while j < 24u32 {
+        let j1 = if j + 1u32 < 24u32 { j + 1u32 } else { 0u32 }
+        c3d_mesh_push_tri(mut m, top_ci, cap_base + j1, cap_base + j, C3dTriMode.BackCullZTest)
+        j += 1u32
+    }
+}
+
+priv fn c3d_build_scene_mesh(
+    mut m: C3dMeshScratch, trig: C3dTrigTables,
+    norm_tmpl: str, t01: f32, p: ResolvedFilmParams, accent_lin: Rgb, bg_lin: Rgb, base_lin: Rgb,
+) {
+    c3d_mesh_clear(mut m)
+    if norm_tmpl == "liquid_splash" {
+        c3d_build_liquid_splash_mesh(mut m, trig, t01, p, accent_lin, bg_lin, base_lin)
+    } else {
+        c3d_build_openpbr_product_mesh(mut m, trig, t01, p, accent_lin, bg_lin, base_lin)
+    }
+}
+
+// ── Cinema Accent Rail Overlay ───────────────────────────────────────────────────────────────
+
+priv fn c3d_accent_rail_geom(w: u32, h: u32, t01: f32) -> (i32, i32, i32, i32, i32) {
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let rail_h = std.num.max<i32>(2i32, hi / 180i32)
+    let margin_x = std.num.max<i32>(16i32, wi / 28i32)
+    let bar_w = std.num.max<i32>(12i32, wi - margin_x * 2i32)
+    let fill_w = std.num.max<i32>(4i32, (bar_w.to_f64() * clamp01(t01).to_f64()).to_i32())
+    let y_bot = hi - std.num.max<i32>(14i32, hi / 30i32)
+    (margin_x, y_bot, bar_w, fill_w, rail_h)
+}
+
+priv fn c3d_fill_rect_rgb24(
+    mut rgb: Vec<u8>, mut dirty_min: Vec<i32>, mut dirty_max: Vec<i32>,
+    fb_w: u32, fb_h: u32, x: i32, y: i32, rw: i32, rh: i32, c: Rgba8,
+) {
+    if rw <= 0i32 || rh <= 0i32 || c.a == 0u8 { return }
+    let (x0, y0, x1, y1) = clamp_rect_bounds(fb_w, fb_h, x, y, rw, rh)
+    if x0 >= x1 || y0 >= y1 { return }
+    let stride = fb_w.to_u64() * 3u64
+    let alpha = c.a.to_u32()
+    let xr = x1 - 1i32
+    let py = y0
+    while py < y1 {
+        let py_u = py.to_u64()
+        if x0 < dirty_min[py_u] { dirty_min[py_u] = x0 }
+        if xr > dirty_max[py_u] { dirty_max[py_u] = xr }
+        let idx = py_u * stride + x0.to_u64() * 3u64
+        let px = x0
+        while px < x1 {
+            rgb[idx] = blend_chan(rgb[idx], c.r, alpha)
+            rgb[idx + 1u64] = blend_chan(rgb[idx + 1u64], c.g, alpha)
+            rgb[idx + 2u64] = blend_chan(rgb[idx + 2u64], c.b, alpha)
+            idx += 3u64
+            px += 1i32
+        }
+        py += 1i32
+    }
+}
+
+priv fn c3d_accent_rgb8(accent_lin: Rgb, grade: CinemaGrade, exp_gain: f64) -> (u8, u8, u8) {
+    let (ar, ag, ab) = grade_cinema_srgb01_gain(accent_lin.r.to_f64(), accent_lin.g.to_f64(), accent_lin.b.to_f64(), grade, exp_gain)
+    (c3d_clamp_u8(ar * 255.0), c3d_clamp_u8(ag * 255.0), c3d_clamp_u8(ab * 255.0))
+}
+
+priv fn c3d_draw_cinema_accents_rgb24(
+    mut rgb: Vec<u8>, mut dirty_min: Vec<i32>, mut dirty_max: Vec<i32>,
+    w: u32, h: u32, t01: f32, accent_lin: Rgb, grade: CinemaGrade, exp_gain: f64,
+) {
+    let (margin_x, y_bot, bar_w, fill_w, rail_h) = c3d_accent_rail_geom(w, h, t01)
+    let (r8, g8, b8) = c3d_accent_rgb8(accent_lin, grade, exp_gain)
+    c3d_fill_rect_rgb24(mut rgb, mut dirty_min, mut dirty_max, w, h, margin_x, y_bot, bar_w, rail_h, Rgba8.new(r8, g8, b8, 56u8))
+    c3d_fill_rect_rgb24(mut rgb, mut dirty_min, mut dirty_max, w, h, margin_x, y_bot, fill_w, rail_h, Rgba8.new(r8, g8, b8, 224u8))
+}
+
+priv fn c3d_mark_dirty_rect(
+    mut dirty_min: Vec<i32>, mut dirty_max: Vec<i32>, fb_w: u32, fb_h: u32, x: i32, y: i32, rw: i32, rh: i32,
+) {
+    let (x0, y0, x1, y1) = clamp_rect_bounds(fb_w, fb_h, x, y, rw, rh)
+    if x0 >= x1 || y0 >= y1 { return }
+    let xr = x1 - 1i32
+    let py = y0
+    while py < y1 {
+        let py_u = py.to_u64()
+        if x0 < dirty_min[py_u] { dirty_min[py_u] = x0 }
+        if xr > dirty_max[py_u] { dirty_max[py_u] = xr }
+        py += 1i32
+    }
+}
+
+priv fn c3d_draw_cinema_accents(
+    mut fb: FrameBuffer, mut dirty_min: Vec<i32>, mut dirty_max: Vec<i32>,
+    t01: f32, accent_lin: Rgb, grade: CinemaGrade, exp_gain: f64,
+) {
+    let (margin_x, y_bot, bar_w, fill_w, rail_h) = c3d_accent_rail_geom(fb.width, fb.height, t01)
+    let (r8, g8, b8) = c3d_accent_rgb8(accent_lin, grade, exp_gain)
+    c3d_mark_dirty_rect(mut dirty_min, mut dirty_max, fb.width, fb.height, margin_x, y_bot, bar_w, rail_h)
+    fill_rect(mut fb, margin_x, y_bot, bar_w, rail_h, Rgba8.new(r8, g8, b8, 56u8))
+    fill_rect(mut fb, margin_x, y_bot, fill_w, rail_h, Rgba8.new(r8, g8, b8, 224u8))
+}
+
+priv fn c3d_new_zbuf(w: u32, h: u32) -> Vec<f32> {
+    let n = w.to_u64() * h.to_u64()
+    let z = Vec.with_capacity<f32>(n)
+    for _ in 0..n { z.push(1.0e30f32) }
+    z
+}
+
+priv fn c3d_new_dirty_bounds(w: u32, h: u32) -> (Vec<i32>, Vec<i32>) {
+    let hu = h.to_u64()
+    let wi = w.to_i32()
+    let dmin = Vec.with_capacity<i32>(hu)
+    let dmax = Vec.with_capacity<i32>(hu)
+    for _ in 0..hu {
+        dmin.push(wi)
+        dmax.push(-1i32)
+    }
+    (move dmin, move dmax)
+}
+
+priv fn c3d_clone_bytes(src: [u8]) -> Vec<u8> {
+    let n = src.len
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n { out.push(src[i]) }
+    out
+}
+
+priv fn c3d_clear_zbuf_all(mut zbuf: Vec<f32>) {
+    let n = zbuf.len()
+    let i: u64 = 0u64
+    while i < n {
+        zbuf[i] = 1.0e30f32
+        i += 1u64
+    }
+}
+
+priv fn c3d_rotate_dirty_bounds(
+    mut dirty_min: Vec<i32>, mut dirty_max: Vec<i32>,
+    mut prev_min: Vec<i32>, mut prev_max: Vec<i32>,
+    mut solid_min: Vec<i32>, mut solid_max: Vec<i32>,
+    w: u32, h: u32,
+) {
+    let wi = w.to_i32()
+    let hu = h.to_u64()
+    let py: u64 = 0u64
+    while py < hu {
+        prev_min[py] = dirty_min[py]
+        prev_max[py] = dirty_max[py]
+        dirty_min[py] = wi
+        dirty_max[py] = -1i32
+        solid_min[py] = wi
+        solid_max[py] = -1i32
+        py += 1u64
+    }
+}

@@ -1,0 +1,43 @@
+namespace hollyblood.core
+
+priv fn wide_schema() -> str {
+    let top = r##""Wide": {"type": "object", "required": ["clips"], "properties": {
+        "clips": {"type": "array", "items": {"type": "integer"}},
+        "title": {"type": "string"}
+    }}"##
+    spec_schema_doc("wide", "wide spec", "Wide", [top])
+}
+
+priv fn wide_object(n: u64, tail: str) -> str {
+    let fields: Vec<str> = Vec.with_capacity(n + 2u64)
+    fields.push("\"clips\":[]")
+    for i in 0u64..n { fields.push("\"k${i}\":0") }
+    if !tail.is_empty() { fields.push(tail.clone()) }
+    "{${std.text.join(fields, ",")}}"
+}
+
+test "duplicate keys are still caught in large objects, at the duplicate's pointer" {
+    let schema = wide_schema()
+    let r = check_spec_json(schema, wide_object(200u64, "\"title\":\"a\",\"title\":\"b\""))
+    assert r.errors.len() == 1u64
+    assert r.errors[0u64] == SpecIssue { pointer: "/title", message: "duplicate field" }
+    let unknown_dup = check_spec_json(schema, wide_object(200u64, "\"k7\":1"))
+    assert unknown_dup.errors.len() == 1u64 && unknown_dup.errors[0u64] == SpecIssue { pointer: "/k7", message: "duplicate field" }
+    let small = check_spec_json(schema, r#"{"clips":[],"title":"a","title":"b"}"#)
+    assert small.errors.len() == 1u64 && small.errors[0u64].pointer == "/title"
+    let wide = check_spec_json(schema, wide_object(5000u64, ""))
+    assert wide.errors.is_empty() && wide.warnings.len() == MAX_SPEC_ISSUES
+    assert wide.warnings[0u64].pointer == "/k0" && wide.warnings[99u64].pointer == "/k99"
+}
+
+test "did-you-mean skips edit distance when the lengths alone rule a hint out" {
+    assert edit_distance_within("start_m", "start_ms", 2u64) == 1u64
+    assert edit_distance_within("kitten", "sitting", 2u64) == 3u64
+    let huge = std.text.join(Vec.filled(100000u64, "a"), "")
+    assert edit_distance_within(huge, "title", 2u64) == 3u64
+    assert edit_distance_within("", "abc", 2u64) == 3u64
+    let r = check_spec_json(wide_schema(), "{\"clips\":[],\"${huge}\":0,\"titel\":\"x\"}")
+    assert r.warnings.len() == 2u64
+    assert r.warnings[0u64].message == "unknown field, ignored by the decoder"
+    assert r.warnings[1u64].message.contains("did you mean `title`?")
+}

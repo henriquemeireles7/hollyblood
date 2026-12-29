@@ -1,0 +1,276 @@
+namespace hollyblood.edit
+
+const EDDY_SAMPLE_LOUDNORM_STDERR: str = "[Parsed_loudnorm_9 @ 0x5d1]\n{\n\t\"input_i\" : \"-27.60\",\n\t\"input_tp\" : \"-9.00\",\n\t\"input_lra\" : \"4.30\",\n\t\"input_thresh\" : \"-38.10\",\n\t\"output_i\" : \"-14.03\",\n\t\"output_tp\" : \"-1.50\",\n\t\"output_lra\" : \"3.90\",\n\t\"output_thresh\" : \"-24.48\",\n\t\"normalization_type\" : \"dynamic\",\n\t\"target_offset\" : \"0.03\"\n}\n[out#0/null @ 0x5d2] video:0KiB audio:1172KiB"
+
+priv fn ref_two_level_escape(p: str) -> str {
+    let one = std.bytes.Bytes.new()
+    for i in 0u64..p.len() {
+        let b = p.byte(i)
+        if b == 92u8 || b == 39u8 || b == 58u8 { one.push_byte(92u8) }
+        one.push_byte(b)
+    }
+    let two = std.bytes.Bytes.new()
+    let v = one.view_of()
+    for i in 0u64..v.len {
+        let b = v[i]
+        if b == 92u8 || b == 39u8 || b == 91u8 || b == 93u8 || b == 44u8 || b == 59u8 { two.push_byte(92u8) }
+        two.push_byte(b)
+    }
+    std.bytes.Bytes.into_str_lossy(move two)
+}
+
+test "escape_filtergraph_path matches eddy.ffmpeg.escape_filter_path byte-for-byte" {
+    assert escape_filtergraph_path("") == ""
+    assert escape_filtergraph_path("/tmp/a.ass") == "/tmp/a.ass"
+    assert escape_filtergraph_path("/x/My Clips/a.ass") == "/x/My Clips/a.ass"
+    assert escape_filtergraph_path("C:/a.ass") == "C\\\\:/a.ass"
+    assert escape_filtergraph_path("/a,b;[c]/it's.ass") == "/a\\,b\\;\\[c\\]/it\\\\\\'s.ass"
+    assert escape_filtergraph_path("/tmp/a'b:c,d/captions.ass") == "/tmp/a\\\\\\'b\\\\:c\\,d/captions.ass"
+    assert escape_filtergraph_path("a\\b") == "a\\\\\\\\b"
+    assert escape_filtergraph_path("[]") == "\\[\\]"
+    assert escape_filtergraph_path(";,") == "\\;\\,"
+    assert escape_filtergraph_path("/tmp/café/sub'1:2[3],4;5\\6.ass") == ref_two_level_escape("/tmp/café/sub'1:2[3],4;5\\6.ass")
+
+    // Verify all 128 ASCII bytes match the exact two-pass reference
+    let all_ascii = std.bytes.Bytes.with_capacity(127u64)
+    for b in 1u64..128u64 {
+        all_ascii.push_byte(b.to_u8())
+    }
+    let ascii_str = std.bytes.Bytes.into_str_lossy(move all_ascii)
+    assert escape_filtergraph_path(ascii_str) == ref_two_level_escape(ascii_str)
+
+    // Backwards compatibility: escape_ass_filter_path stays one-level
+    assert escape_ass_filter_path("C:/a.ass") == "C\\:/a.ass"
+    assert escape_ass_filter_path("/tmp/a'b:c,d/captions.ass") == "/tmp/a\\'b\\:c\\,d/captions.ass"
+}
+
+test "loudnorm text parsing preserves exact decimals and rejects hostile/non-finite inputs" {
+    assert is_loudnorm_decimal("-27.60")
+    assert is_loudnorm_decimal("0.00")
+    assert is_loudnorm_decimal("+0.03")
+    assert is_loudnorm_decimal("11")
+    assert is_loudnorm_decimal("-14.000")
+
+    assert !is_loudnorm_decimal("")
+    assert !is_loudnorm_decimal("-")
+    assert !is_loudnorm_decimal("+")
+    assert !is_loudnorm_decimal(".")
+    assert !is_loudnorm_decimal("-.")
+    assert !is_loudnorm_decimal("-inf")
+    assert !is_loudnorm_decimal("inf")
+    assert !is_loudnorm_decimal("nan")
+    assert !is_loudnorm_decimal("NaN")
+    assert !is_loudnorm_decimal("1.2.3")
+    assert !is_loudnorm_decimal("1e2")
+    assert !is_loudnorm_decimal(" -27.60 ")
+    assert !is_loudnorm_decimal("-27.60:linear=false")
+    assert !is_loudnorm_decimal("-27.60,aevalsrc=0")
+    assert !is_loudnorm_decimal("-27.60;rm")
+    assert !is_loudnorm_decimal("-27.60\n")
+    assert !is_loudnorm_decimal("123456789012345678901234567890123")
+
+    let .Ok(m) = parse_loudnorm_text(EDDY_SAMPLE_LOUDNORM_STDERR) else { assert false; return }
+    assert m.measured_i == "-27.60"
+    assert m.measured_tp == "-9.00"
+    assert m.measured_lra == "4.30"
+    assert m.measured_thresh == "-38.10"
+    assert m.measured_offset == "0.03"
+
+    // Earlier AND trailing unrelated braces in stderr do not confuse the parser
+    let with_prefix = "[info] metadata {foo: bar}\n${EDDY_SAMPLE_LOUDNORM_STDERR}\n[info] done {ok}"
+    assert parse_loudnorm_text(with_prefix) == .Ok(m.clone())
+
+    // Custom non-default target parameters work and preserve exact measured decimals
+    let custom_target = LoudnessTarget { target_lufs: -16.0, true_peak_dbtp: -1.0, lra: 9.0 }
+    let .Ok(custom_filt) = build_loudnorm_apply_filter_text(custom_target, m.clone()) else { assert false; return }
+    assert custom_filt == "loudnorm=I=-16.0:TP=-1.0:LRA=9.0:measured_I=-27.60:measured_TP=-9.00:measured_LRA=4.30:measured_thresh=-38.10:offset=0.03:linear=true"
+
+    // Build pass-2 filter preserving exact trailing zeros without f64 round-trip
+    let .Ok(filt) = build_loudnorm_apply_filter_text(LoudnessTarget {}, m.clone()) else { assert false; return }
+    assert filt == "loudnorm=I=-14.0:TP=-1.5:LRA=11.0:measured_I=-27.60:measured_TP=-9.00:measured_LRA=4.30:measured_thresh=-38.10:offset=0.03:linear=true"
+
+    // Reject silent (-inf), missing json, missing key, and hostile text fields
+    let silent = EDDY_SAMPLE_LOUDNORM_STDERR.replace("\"-27.60\"", "\"-inf\"")
+    assert parse_loudnorm_text(silent).is_err()
+    assert parse_loudnorm_text("no json here").is_err()
+    let missing_key = EDDY_SAMPLE_LOUDNORM_STDERR.replace("\"target_offset\"", "\"other\"")
+    assert parse_loudnorm_text(missing_key).is_err()
+    let hostile_json = EDDY_SAMPLE_LOUDNORM_STDERR.replace("\"-27.60\"", "\"-27.60,aevalsrc=0\"")
+    assert parse_loudnorm_text(hostile_json).is_err()
+
+    assert build_loudnorm_apply_filter_text(
+        LoudnessTarget {},
+        LoudnormText { measured_i: "-27.60:evil=1", ..m.clone() },
+    ).is_err()
+    assert build_loudnorm_apply_filter_text(
+        LoudnessTarget {},
+        LoudnormText { measured_offset: "-inf", ..m.clone() },
+    ).is_err()
+    assert build_loudnorm_apply_filter_text(
+        LoudnessTarget { target_lufs: 0.0 },
+        m.clone(),
+    ).is_err()
+}
+
+test "voice presence EQ preset matches eddy chain and composes with exact-text loudnorm" {
+    let expected_eq = "highpass=f=80,afftdn=nr=10:nf=-45:tn=1,equalizer=f=300:t=q:w=1:g=-2,equalizer=f=3000:t=q:w=1.2:g=2.5"
+    assert voice_presence_eq_filter() == expected_eq
+    assert build_voice_preset_filter(.VoicePresence) == expected_eq
+    assert build_voice_preset_filter(.WetDryDefault).contains("deesser=i=0.4")
+
+    assert parse_voice_clean_preset("voice_presence") == .Ok(.VoicePresence)
+    assert parse_voice_clean_preset(" Presence ") == .Ok(.VoicePresence)
+    assert parse_voice_clean_preset("EDDY") == .Ok(.VoicePresence)
+    assert parse_voice_clean_preset("default") == .Ok(.WetDryDefault)
+    assert parse_voice_clean_preset("wet_dry_default") == .Ok(.WetDryDefault)
+    assert parse_voice_clean_preset("bogus").is_err()
+
+    let .Ok(one_pass) = build_voice_presence_cleanup_filter(LoudnessTarget {}, .None) else { assert false; return }
+    assert one_pass == "${expected_eq},loudnorm=I=-14.0:TP=-1.5:LRA=11.0"
+
+    let m = LoudnormText {
+        measured_i: "-27.60",
+        measured_tp: "-9.00",
+        measured_lra: "4.30",
+        measured_thresh: "-38.10",
+        measured_offset: "0.03",
+    }
+    let .Ok(two_pass) = build_voice_presence_cleanup_filter(LoudnessTarget {}, .Some(m)) else { assert false; return }
+    assert two_pass == "${expected_eq},loudnorm=I=-14.0:TP=-1.5:LRA=11.0:measured_I=-27.60:measured_TP=-9.00:measured_LRA=4.30:measured_thresh=-38.10:offset=0.03:linear=true"
+
+    // VoiceCleanSpec with preset: "voice_presence" injects the exact preset chain; empty preset stays backwards compatible
+    let spec_pres = VoiceCleanSpec { input_path: "/tmp/in.mp4", output_path: "/tmp/out.mp4", wet: 1.0, preset: "voice_presence" }
+    let .Ok(fc_pres) = build_voice_clean_filter(spec_pres) else { assert false; return }
+    assert fc_pres.contains(expected_eq)
+    assert validate_voice_clean_spec(VoiceCleanSpec { input_path: "/tmp/in.mp4", output_path: "/tmp/out.mp4", preset: "unknown" }).is_err()
+}
+
+test "real offline FFmpeg smoke: escape_filtergraph_path burns ASS from special-char path" {
+    provide { std.sys.Host } {
+        let doc = media_doctor()
+        assert doc.ready
+
+        let td = std.r#test.TempDir.with_prefix("hb-esc-fg-")?
+        defer { let _ = try td.close() }
+
+        let tricky_dir = std.path.join(td.path(), "a'b:c,d[0];e")
+        std.sys.Fs.make_dir_all(tricky_dir)?
+        let ass_path = std.path.join(tricky_dir, "captions.ass")
+        let words = [
+            WordToken { text: "Escaped", start_ms: 0u64, end_ms: 400u64, confidence: 0.99, is_filler: false },
+        ]
+        let ass_text = generate_ass_subtitles(words, .HormoziBold, 320u32, 180u32)
+        std.sys.write_text(ass_path, ass_text)?
+
+        let escaped = escape_filtergraph_path(ass_path)
+        let out_mp4 = std.path.join(td.path(), "burned.mp4")
+
+        // Prove subtitles=<escaped> inside -/filter_complex succeeds on path with ' : , [ ] ;
+        let fc_sub = "[0:v]subtitles=${escaped}[v]"
+        let r_sub = run_ffmpeg_with_script(
+            ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x101318:s=320x180:r=10:d=0.4"],
+            "-/filter_complex",
+            fc_sub,
+            ["-map", "[v]", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", out_mp4.clone()],
+            30_000u64,
+        )
+        assert r_sub.ok
+        assert fs_file_size(out_mp4) > 500u64
+
+        // Prove ass=filename=<escaped> inside -/filter_complex also succeeds
+        let fc_ass = "[0:v]ass=filename=${escaped}[v]"
+        let r_ass = run_ffmpeg_with_script(
+            ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x101318:s=320x180:r=10:d=0.4"],
+            "-/filter_complex",
+            fc_ass,
+            ["-map", "[v]", "-f", "null", "-"],
+            30_000u64,
+        )
+        assert r_ass.ok
+
+        // Also prove direct -filter_complex argv works on a path with ' : , [ ] (no shell ';')
+        let argv_dir = std.path.join(td.path(), "a'b:c,d[0]")
+        std.sys.Fs.make_dir_all(argv_dir)?
+        let argv_ass = std.path.join(argv_dir, "captions.ass")
+        std.sys.write_text(argv_ass, ass_text)?
+        let r_argv = run_ffmpeg_args([
+            "-nostdin", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=0x101318:s=320x180:r=10:d=0.4",
+            "-filter_complex", "[0:v]subtitles=${escape_filtergraph_path(argv_ass)}[v]",
+            "-map", "[v]", "-f", "null", "-",
+        ], 30_000u64)
+        assert r_argv.ok
+
+        // Prove 1-level escape_ass_filter_path fails on this same special-char path in -filter_complex
+        let fc_one_level = "[0:v]subtitles=${escape_ass_filter_path(ass_path)}[v]"
+        let r_one = run_ffmpeg_with_script(
+            ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x101318:s=320x180:r=10:d=0.4"],
+            "-/filter_complex",
+            fc_one_level,
+            ["-map", "[v]", "-f", "null", "-"],
+            30_000u64,
+        )
+        assert !r_one.ok
+    }
+}
+
+test "real offline FFmpeg smoke: voice-presence EQ + exact-text two-pass loudnorm hits -14 LUFS" {
+    provide { std.sys.Host } {
+        let doc = media_doctor()
+        assert doc.ready
+
+        let td = std.r#test.TempDir.with_prefix("hb-voice-ln-")?
+        defer { let _ = try td.close() }
+
+        let src_wav = std.path.join(td.path(), "voice.wav")
+        let r_gen = run_ffmpeg_args([
+            "-nostdin", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+            "-af", "volume=-18dB",
+            src_wav.clone(),
+        ], 30_000u64)
+        assert r_gen.ok
+
+        // Pass 1: voice-presence EQ + loudnorm print_format=json
+        let target = LoudnessTarget {}
+        let pass1_af = "${voice_presence_eq_filter()},${build_loudnorm_measure_filter(target.target_lufs, target.true_peak_dbtp, target.lra)}"
+        let r_p1 = run_ffmpeg_args([
+            "-nostdin", "-hide_banner", "-nostats", "-v", "info",
+            "-i", src_wav.clone(),
+            "-vn", "-af", pass1_af,
+            "-f", "null", "-",
+        ], 30_000u64)
+        assert r_p1.ok
+
+        let .Ok(measured) = parse_loudnorm_text(r_p1.stderr) else { assert false; return }
+        assert is_loudnorm_decimal(measured.measured_i)
+        assert is_loudnorm_decimal(measured.measured_tp)
+        assert is_loudnorm_decimal(measured.measured_lra)
+        assert is_loudnorm_decimal(measured.measured_thresh)
+        assert is_loudnorm_decimal(measured.measured_offset)
+
+        // Pass 2: voice-presence EQ + exact-text linear loudnorm
+        let .Ok(pass2_af) = build_voice_presence_cleanup_filter(target, .Some(measured)) else { assert false; return }
+        let out_m4a = std.path.join(td.path(), "cleaned.m4a")
+        let r_p2 = run_ffmpeg_args([
+            "-nostdin", "-y", "-v", "error",
+            "-i", src_wav.clone(),
+            "-af", pass2_af,
+            "-c:a", "aac", "-ar", "48000", "-b:a", "160k",
+            out_m4a.clone(),
+        ], 30_000u64)
+        assert r_p2.ok
+        assert fs_file_size(out_m4a) > 1_000u64
+
+        let .Ok(post) = measure_loudness(out_m4a) else { assert false; return }
+        assert is_lufs_in_range(post.input_i)
+
+        // Also verify measure_loudness_text returns exact validated decimal text on the real file
+        let .Ok(post_txt) = measure_loudness_text(out_m4a, target) else { assert false; return }
+        assert is_loudnorm_decimal(post_txt.measured_i)
+        assert is_loudnorm_decimal(post_txt.measured_tp)
+        assert is_loudnorm_decimal(post_txt.measured_lra)
+        assert is_loudnorm_decimal(post_txt.measured_thresh)
+        assert is_loudnorm_decimal(post_txt.measured_offset)
+    }
+}

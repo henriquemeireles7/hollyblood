@@ -1,0 +1,79 @@
+/// Wavefront positions, UVs and convex fan triangulation. Expand corners so
+/// independent position and UV indices preserve texture seams.
+namespace hollyblood.motion
+
+priv fn scene_obj_number(raw: str) -> Result<f64, str> {
+    let n: Option<f64> = try std.num.parse_f64(raw)
+    let .Some(v) = n else { return .Err("invalid OBJ number") }
+    if !std.f64.is_finite(v) || v.abs() > 10000.0 { return .Err("OBJ coordinate out of range") }
+    .Ok(v)
+}
+
+priv fn scene_obj_index(raw: str, len: u64) -> Result<u64, str> {
+    let n: Option<i64> = try std.num.parse_i64(raw)
+    let .Some(v) = n else { return .Err("invalid OBJ index") }
+    if v == 0i64 || v > len.to_i64() || v < 0i64 - len.to_i64() { return .Err("OBJ index out of bounds") }
+    .Ok(if v > 0i64 { v.to_u64() - 1u64 } else { (len.to_i64() + v).to_u64() })
+}
+
+priv fn scene_obj_face(
+    toks: [str], positions: [Vec3], tex: [Vec3], mut geo: SceneGeometry,
+) -> Result<bool, str> {
+    if toks.len < 4u64 || toks.len > 4097u64 { return .Err("invalid OBJ face size") }
+    let base = geo.vertices.len()
+    if base + toks.len - 1u64 > SCENE_MAX_VERTS { return .Err("too many OBJ corners") }
+    let j = 1u64
+    while j < toks.len {
+        let pair = toks[j].split("/")
+        let idx = scene_obj_index(pair[0u64], positions.len)?
+        let uv = Vec3 {}
+        if pair.len() > 1u64 && !pair[1u64].is_empty() {
+            uv = tex[scene_obj_index(pair[1u64], tex.len)?]
+        } else {
+            geo.has_uv = false
+        }
+        geo.vertices.push(SceneVertex { point: positions[idx], u: uv.x, v: 1.0 - uv.y })
+        if j > 2u64 {
+            geo.indices.push(base)
+            geo.indices.push(base + j - 2u64)
+            geo.indices.push(base + j - 1u64)
+        }
+        j += 1u64
+    }
+    .Ok(true)
+}
+
+priv fn scene_obj_tokens(line: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    for token in line.replace("\t", " ").split(" ") {
+        if token.starts_with("#") { break }
+        if !token.is_empty() { tokens.push(token.clone()) }
+    }
+    tokens
+}
+
+pub fn decode_obj_mesh(text: str) -> Result<SceneGeometry, str> {
+    if text.len() > 8_388_608u64 { return .Err("OBJ exceeds 8 MiB") }
+    let geo = SceneGeometry { has_uv: true }
+    let pos: Vec<Vec3> = []
+    let tex: Vec<Vec3> = []
+    for line in text.split("\n") {
+        if line.len() > 65_536u64 { return .Err("OBJ line too long") }
+        let t = scene_obj_tokens(line.trim())
+        if t.is_empty() { continue }
+        match t[0u64] {
+            "v" => {
+                if t.len() < 4u64 || pos.len() >= SCENE_MAX_VERTS { return .Err("invalid OBJ vertex list") }
+                pos.push(Vec3.new(scene_obj_number(t[1u64])?, scene_obj_number(t[2u64])?, scene_obj_number(t[3u64])?))
+            }
+            "vt" => {
+                if t.len() < 3u64 || tex.len() >= SCENE_MAX_VERTS { return .Err("invalid OBJ UV list") }
+                tex.push(Vec3.new(scene_obj_number(t[1u64])?, scene_obj_number(t[2u64])?, 0.0))
+            }
+            "f" => { let _ = scene_obj_face(t.view_of(), pos.view_of(), tex.view_of(), mut geo)? }
+            _ => {}
+        }
+    }
+    if geo.indices.is_empty() { return .Err("no OBJ faces") }
+    .Ok(move geo)
+}

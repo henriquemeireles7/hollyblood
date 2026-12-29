@@ -1,0 +1,315 @@
+/// Strict merge templates: `{{ field }}` placeholders inside a JSON template document are replaced
+/// with JSON-string-escaped row values from JSONL or RFC 4180 CSV data. Missing fields, unclosed
+/// braces, and invalid field names are hard errors (no silent blanks).
+namespace hollyblood.motion
+
+pub const MAX_MERGE_ROWS: u64 = 10_000u64
+pub const MAX_MERGE_FIELDS: u64 = 256u64
+pub const MAX_MERGE_VALUE_BYTES: u64 = 65_536u64
+pub const MAX_MERGE_TEMPLATE_BYTES: u64 = 1_048_576u64
+
+@derive(std.Json, Eq, Show)
+pub struct MergeRow {
+    pub keys: Vec<str> = []
+    pub values: Vec<str> = []
+}
+
+pub fn merge_row_get(row: MergeRow, key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < row.keys.len() && i < row.values.len() {
+        if row.keys[i] == key { return .Some(row.values[i].clone()) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn merge_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 { return false }
+    let bs: [u8] = name
+    for b in bs {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// JSON string-body escaping (no surrounding quotes) so values cannot break the template JSON.
+priv fn json_escape_body(v: str) -> str {
+    let enc = std.json.encode<str>(v)
+    if enc.len() < 2u64 { return "" }
+    enc[1u64..enc.len() - 1u64].clone()
+}
+
+priv fn push_json_escaped_body(mut out: std.bytes.Bytes, v: str) {
+    let bs: [u8] = v
+    let clean = true
+    for b in bs {
+        if b < 32u8 || b >= 127u8 || b == '"' || b == '\\' {
+            clean = false
+            break
+        }
+    }
+    if clean {
+        out.push_str(v)
+    } else {
+        out.push_str(json_escape_body(v))
+    }
+}
+
+priv fn merge_read_field(tmpl: str, i: u64) -> Result<(u64, str), str> {
+    let bs: [u8] = tmpl
+    let j = i + 2u64
+    while j + 1u64 < bs.len && !(bs[j] == '}' && bs[j + 1u64] == '}') { j += 1u64 }
+    if j + 1u64 >= bs.len { return .Err("unclosed {{ placeholder at byte ${i}") }
+    let raw: view str = tmpl[i + 2u64..j]
+    let name = raw.trim().clone()
+    if !merge_name_ok(name) { return .Err("invalid placeholder name at byte ${i}: use [A-Za-z0-9_.-]") }
+    .Ok((j, name))
+}
+
+priv struct CompiledMergeTemplate {
+    source: str
+    lit_starts: Vec<u64>
+    lit_lens: Vec<u64>
+    fields: Vec<str>
+    field_quoted: Vec<bool>
+    unique_fields: Vec<str>
+}
+
+/// Pre-compiles a merge template once into alternating literal byte ranges + placeholder names.
+priv fn compile_merge_template(tmpl: str) -> Result<CompiledMergeTemplate, str> {
+    if tmpl.len() > MAX_MERGE_TEMPLATE_BYTES { return .Err("merge template too large") }
+    let lit_starts: Vec<u64> = []
+    let lit_lens: Vec<u64> = []
+    let fields: Vec<str> = []
+    let field_quoted: Vec<bool> = []
+    let unique_fields: Vec<str> = []
+    let seen_fields: Set<str> = Set.new()
+    let bs: [u8] = tmpl
+    let i: u64 = 0u64
+    let lit: u64 = 0u64
+    let quoted = false
+    while i + 1u64 < bs.len {
+        if bs[i] == '{' && bs[i + 1u64] == '{' {
+            let (j, name) = merge_read_field(tmpl, i)?
+            lit_starts.push(lit)
+            lit_lens.push(i - lit)
+            if !seen_fields.contains(name) {
+                seen_fields.insert(name.clone())
+                unique_fields.push(name.clone())
+            }
+            fields.push(move name)
+            field_quoted.push(quoted)
+            i = j + 2u64
+            lit = i
+            continue
+        }
+        if bs[i] == 34u8 { quoted = !quoted }
+        if quoted && bs[i] == 92u8 { i += 1u64 }
+        i += 1u64
+    }
+    lit_starts.push(lit)
+    lit_lens.push(bs.len - lit)
+    .Ok(CompiledMergeTemplate {
+        source: tmpl.clone(),
+        lit_starts: move lit_starts,
+        lit_lens: move lit_lens,
+        fields: move fields,
+        field_quoted: move field_quoted,
+        unique_fields: move unique_fields,
+    })
+}
+
+priv fn merge_row_index_map(row: MergeRow) -> Map<str, str> {
+    let n = std.num.min<u64>(row.keys.len(), row.values.len())
+    let m: Map<str, str> = Map.new()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        m.insert(row.keys[i].clone(), row.values[i].clone())
+    }
+    m
+}
+
+/// Renders a pre-compiled merge template against one row with identical error and escaping semantics.
+priv fn merge_compiled_template(compiled: CompiledMergeTemplate, row: MergeRow) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(compiled.source.len() + 256u64)
+    let use_map = row.keys.len() > 8u64 && compiled.fields.len() > 1u64
+    let row_map = if use_map { merge_row_index_map(row) } else { Map.new<str, str>() }
+    let k: u64 = 0u64
+    while k < compiled.fields.len() {
+        let name = compiled.fields[k]
+        let found = if use_map { row_map.lookup(name) } else { merge_row_get(row, name) }
+        let .Some(val) = found else { return .Err("row is missing field: ${name}") }
+        out.push_str_range(compiled.source, compiled.lit_starts[k], compiled.lit_lens[k])
+        if !compiled.field_quoted[k] { return .Err("merge fields must be inside JSON strings") }
+        push_json_escaped_body(mut out, val)
+        if out.len() > MAX_MERGE_TEMPLATE_BYTES { return .Err("expanded template too large") }
+        k += 1u64
+    }
+    let tail_idx = compiled.fields.len()
+    let tail_len = compiled.lit_lens[tail_idx]
+    if out.len() + tail_len > MAX_MERGE_TEMPLATE_BYTES { return .Err("expanded template too large") }
+    out.push_str_range(compiled.source, compiled.lit_starts[tail_idx], tail_len)
+    match try std.bytes.Bytes.into_str(move out) {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err("merged template is not valid UTF-8")
+    }
+}
+
+/// Lists placeholder names in template order (duplicates kept once).
+pub fn template_fields(tmpl: str) -> Result<Vec<str>, str> {
+    let compiled = compile_merge_template(tmpl)?
+    .Ok(compiled.unique_fields)
+}
+
+/// Replaces every `{{ name }}` with the row's JSON-escaped value. Fails on any missing field.
+pub fn merge_template_text(tmpl: str, row: MergeRow) -> Result<str, str> {
+    if tmpl.len() > MAX_MERGE_TEMPLATE_BYTES { return .Err("merge template exceeds ${MAX_MERGE_TEMPLATE_BYTES} bytes") }
+    let compiled = compile_merge_template(tmpl)?
+    merge_compiled_template(compiled, row)
+}
+
+priv fn json_scalar_text(v: std.json.Value, key: str) -> Result<str, str> {
+    match v {
+        .Str { value } => .Ok(value.clone())
+        .Number { .. } => .Ok(std.json.Value.encode(v))
+        .Bool { value } => .Ok(if value { "true" } else { "false" })
+        .Null => .Ok("")
+        _ => .Err("field ${key} must be a string, number, bool, or null")
+    }
+}
+
+priv fn push_row_checked(mut rows: Vec<MergeRow>, move row: MergeRow) -> Result<bool, str> {
+    if rows.len() >= MAX_MERGE_ROWS { return .Err("merge data exceeds ${MAX_MERGE_ROWS} rows") }
+    if row.keys.len() > MAX_MERGE_FIELDS { return .Err("merge row exceeds ${MAX_MERGE_FIELDS} fields") }
+    for v in row.values {
+        if v.len() > MAX_MERGE_VALUE_BYTES { return .Err("merge value exceeds ${MAX_MERGE_VALUE_BYTES} bytes") }
+    }
+    rows.push(move row)
+    .Ok(true)
+}
+
+/// Parses JSON Lines: one flat object per non-blank line.
+pub fn parse_jsonl_rows(text: str) -> Result<Vec<MergeRow>, str> {
+    let rows: Vec<MergeRow> = []
+    let line_no: u64 = 0u64
+    for raw in text.split("\n") {
+        line_no += 1u64
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let v = match try std.json.Value.parse(line) {
+            .Ok(x) => x
+            .Err(_) => return .Err("JSONL line ${line_no} is not valid JSON")
+        }
+        let row = match v {
+            .Object { keys, values } => {
+                let r = MergeRow {}
+                let k: u64 = 0u64
+                while k < keys.len() {
+                    let key = keys.get(k)
+                    r.keys.push(key.clone())
+                    r.values.push(json_scalar_text(values.get(k), key)?)
+                    k += 1u64
+                }
+                r
+            }
+            _ => return .Err("JSONL line ${line_no} must be a JSON object")
+        }
+        let _ = push_row_checked(mut rows, move row)?
+    }
+    .Ok(rows)
+}
+
+priv fn csv_take_field(mut cur: std.bytes.Bytes) -> Result<str, str> {
+    let taken = std.mem.replace(mut cur, std.bytes.Bytes.new())
+    match try std.bytes.Bytes.into_str(move taken) {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err("CSV field is not valid UTF-8")
+    }
+}
+
+priv fn csv_quoted(bs: [u8], from_at: u64, mut cur: std.bytes.Bytes) -> Result<u64, str> {
+    let i = from_at
+    while i < bs.len {
+        if bs[i] == '"' {
+            if i + 1u64 >= bs.len || bs[i + 1u64] != '"' { return .Ok(i) }
+            i += 1u64
+        }
+        cur.push_byte(bs[i])
+        i += 1u64
+    }
+    .Err("CSV has an unterminated quoted field")
+}
+
+/// RFC 4180 records: `,` separators, `"` quoting with `""` escapes, LF or CRLF row ends.
+pub fn parse_csv_records(text: str) -> Result<Vec<Vec<str>>, str> {
+    let recs: Vec<Vec<str>> = []
+    let rec: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let bs: [u8] = text
+    let was_quoted = false
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == '"' {
+            if !cur.is_empty() || was_quoted { return .Err("CSV quote inside an unquoted field at byte ${i}") }
+            i = csv_quoted(bs, i + 1u64, mut cur)?
+            was_quoted = true
+        } else if b == ',' {
+            rec.push(csv_take_field(mut cur)?)
+            was_quoted = false
+        } else if b == '\n' || b == '\r' {
+            if b == '\r' && i + 1u64 < bs.len && bs[i + 1u64] == '\n' { i += 1u64 }
+            rec.push(csv_take_field(mut cur)?)
+            was_quoted = false
+            let done = std.mem.replace(mut rec, [])
+            if !(done.len() == 1u64 && done[0u64].is_empty()) { recs.push(move done) }
+        } else {
+            if was_quoted { return .Err("CSV data after closing quote at byte ${i}") }
+            cur.push_byte(b)
+        }
+        i += 1u64
+    }
+    if !cur.is_empty() || !rec.is_empty() || was_quoted {
+        rec.push(csv_take_field(mut cur)?)
+        recs.push(move rec)
+    }
+    .Ok(recs)
+}
+
+/// Parses CSV with a header row into merge rows (every row must match the header width).
+pub fn parse_csv_rows(text: str) -> Result<Vec<MergeRow>, str> {
+    let recs = parse_csv_records(text)?
+    if recs.len() == 0u64 { return .Err("CSV has no header row") }
+    let header = recs[0u64].clone()
+    let seen: Vec<str> = []
+    for h in header {
+        if seen.contains(h.trim()) { return .Err("duplicate CSV header: ${h}") }
+        seen.push(h.trim().clone())
+        if !merge_name_ok(h.trim()) { return .Err("CSV header has an invalid field name: ${h}") }
+    }
+    let rows: Vec<MergeRow> = []
+    let r: u64 = 1u64
+    while r < recs.len() {
+        if recs[r].len() != header.len() {
+            return .Err("CSV row ${r + 1u64} has ${recs[r].len()} fields; header has ${header.len()}")
+        }
+        let row = MergeRow {}
+        let c: u64 = 0u64
+        while c < header.len() {
+            row.keys.push(header[c].trim().clone())
+            row.values.push(recs[r][c].clone())
+            c += 1u64
+        }
+        let _ = push_row_checked(mut rows, move row)?
+        r += 1u64
+    }
+    .Ok(rows)
+}
+
+/// Chooses the parser from the file extension (`.csv` vs JSON Lines).
+pub fn parse_merge_rows(path: str, text: str) -> Result<Vec<MergeRow>, str> {
+    let lower = hollyblood.core.ascii_lower_trim(path)
+    if lower.ends_with(".csv") { parse_csv_rows(text) } else { parse_jsonl_rows(text) }
+}

@@ -1,0 +1,62 @@
+namespace hollyblood.motion
+
+priv fn schema_knot(x: f64, y: f64, a: Option<PathPoint>) -> CubicKnot {
+    CubicKnot { p: PathPoint { x: x, y: y }, a: a.clone(), b: a.clone() }
+}
+
+/// Mirrors the `p11_events_tests`, `p12_chart_tests` and `motion2d_tests` fixtures in one spec so
+/// that every struct in the composition schema is exercised.
+priv fn schema_composition_fixture() -> CompositionSpec {
+    let curve: Option<PathPoint> = .Some(PathPoint { x: 0.26, y: 0.02 })
+    let none: Option<PathPoint> = .None
+    let from: Vec<CubicKnot> = [schema_knot(0.1, 0.1, curve.clone()), schema_knot(0.9, 0.1, curve.clone()), schema_knot(0.9, 0.9, curve), schema_knot(0.1, 0.9, none.clone())]
+    let to: Vec<CubicKnot> = [schema_knot(0.5, 0.01, none.clone()), schema_knot(0.99, 0.5, none.clone()), schema_knot(0.5, 0.99, none.clone()), schema_knot(0.01, 0.5, none)]
+    CompositionSpec {
+        fps: 25u32, events: [TimeEvent { name: "feature_reveal", ms: 400u64 }],
+        beats_ms: [10u64, 500u64], words_ms: [100u64], rms: [0.0, 0.5],
+        sequences: [
+            SequenceSpec { id: "feature", at: "@feature_reveal", kind: "code_diff", rms_gain: 0.5,
+                steps: [CodeDiffStep { at: "@feature_reveal", offset_ms: 80i64, lines: ["hello"], highlight: 0u64, scroll: 0u64 }] },
+            SequenceSpec { id: "shape", kind: "morph", morph_from: from, morph_to: to, plate_items: ["one"] },
+            SequenceSpec { id: "chart", kind: "chart", at: "@beat_1", offset_ms: -40i64,
+                chart: ChartLayerSpec { style: "line", points: [ChartPoint { label: "Jan", value: 2.0 }, ChartPoint { label: "Feb", value: 4.0 }] } },
+        ],
+    }
+}
+
+priv fn decodes_composition(t: str) -> bool { (try std.json.decode<CompositionSpec>(t)).is_ok() }
+
+test "composition schema: test fixtures validate and schema and decoder agree field by field" {
+    let schema = composition_json_schema()
+    let fixtures = [
+        schema_composition_fixture(),
+        default_editorial_composition("HOLLYBLOOD", "Remotion-grade headless video", "COMPOSE", 1280u32, 720u32, 30u32, 45u64),
+        CompositionSpec { sequences: [SequenceSpec { kind: "chart", chart: ChartLayerSpec { style: "bar", points: [ChartPoint { label: "<Jan>", value: 2.0 }] } }] },
+    ]
+    for spec in fixtures {
+        let raw = std.json.encode(spec)
+        let r = hollyblood.core.check_spec_json(schema, raw)
+        if !r.errors.is_empty() { let _ = dbg(r.errors.clone()) }
+        assert r.errors.is_empty() && r.warnings.is_empty()
+        let ok = check_composition_spec(raw)
+        if ok is .Err(e) { let _ = dbg(e.clone()) }
+        assert ok.is_ok()
+    }
+    let parity = hollyblood.core.spec_schema_parity(schema, std.json.encode(schema_composition_fixture())) { t => decodes_composition(t) }
+    if !parity.failures.is_empty() { let _ = dbg(parity.failures.clone()) }
+    assert parity.failures.is_empty() && parity.cases > 150u64
+}
+
+test "composition check reports decoder, compile and pointer errors" {
+    let .Err(dec) = check_composition_spec(r#"{"fps": 29.97}"#) else { assert false; return }
+    assert dec.contains("field `fps`") && dec.contains("line 1")
+    let .Err(cue) = check_composition_spec(r#"{"sequences": [{"at": "@nope"}]}"#) else { assert false; return }
+    assert !cue.is_empty()
+    let .Err(size) = check_composition_spec(r#"{"width": 1281}"#) else { assert false; return }
+    assert size.contains("even")
+    let r = hollyblood.core.check_spec_json(composition_json_schema(), r#"{"sequences": [{"morph_from": [{"p": {"x": 1}, "a": {"x": 0, "y": "0"}}]}], "fsp": 30}"#)
+    assert r.errors.len() == 2u64
+    assert r.errors[0u64].pointer == "/sequences/0/morph_from/0/p/y" && r.errors[0u64].message == "missing required field"
+    assert r.errors[1u64].pointer == "/sequences/0/morph_from/0/a/y"
+    assert r.warnings.len() == 1u64 && r.warnings[0u64].pointer == "/fsp" && r.warnings[0u64].message.contains("`fps`")
+}

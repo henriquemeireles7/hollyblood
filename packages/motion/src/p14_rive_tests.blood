@@ -1,0 +1,327 @@
+/// Phase 14 Rive tests: Pure-Blood LZ77+Huffman DEFLATE PNG compression (`cl-fc50`),
+/// SHA-256 frame-settling deduplication in `composition_render.blood`, and
+/// Typed Data-Bound `MotionComponentSpec` ViewModels.
+namespace hollyblood.motion
+
+priv fn build_synthetic_ui_rgba(width: u32, height: u32) -> FrameBuffer {
+    let bg_top = Rgb.new(0.015f32, 0.022f32, 0.045f32)
+    let bg_bot = Rgb.new(0.004f32, 0.006f32, 0.014f32)
+    let fb = FrameBuffer.new_gradient_v(width, height, bg_top, bg_bot)
+    let w = width.to_i32()
+    let h = height.to_i32()
+    // Header accent band + card container + diagonal stripe accents
+    fill_rounded_rect(mut fb, w / 16i32, h / 12i32, w * 7i32 / 8i32, h / 10i32, 12i32, Rgba8.new(245u8, 158u8, 11u8, 255u8))
+    fill_rounded_rect(mut fb, w / 16i32, h / 4i32, w * 7i32 / 8i32, h / 2i32, 20i32, Rgba8.new(24u8, 30u8, 46u8, 240u8))
+    fill_rounded_rect(mut fb, w / 10i32, h / 3i32, w / 3i32, h / 6i32, 10i32, Rgba8.new(255u8, 59u8, 92u8, 220u8))
+    fill_rounded_rect(mut fb, w / 2i32, h / 3i32, w / 3i32, h / 6i32, 10i32, Rgba8.new(56u8, 189u8, 248u8, 210u8))
+    move fb
+}
+
+priv fn decode_png_to_rgba_via_ffmpeg(
+    png_path: str,
+    raw_path: str,
+) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let ffmpeg_bin = resolve_ffmpeg_bin()?
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: [ffmpeg_bin.clone()],
+        allow_leading_dash_args: true,
+        allow_path_traversal: false,
+        max_output_bytes: 65_536u64,
+        timeout_ms: FFMPEG_TIMEOUT_MS,
+    }
+    let args: [str; 10] = [
+        "-y",
+        "-loglevel", "error",
+        "-i", png_path.clone(),
+        "-f", "rawvideo",
+        "-pix_fmt", "rgba",
+        raw_path.clone(),
+    ]
+    let res = bloodkit.proc.run_sandboxed(policy, ffmpeg_bin, args)
+    if !res.ok {
+        return .Err("ffmpeg png decode failed: ${res.stderr}")
+    }
+    let data = try { std.sys.Fs.read(raw_path)? } catch { std.sys.IoError { .. } => return .Err("failed reading decoded RGBA") }
+    .Ok(move data)
+}
+
+test "P14: pure-Blood LZ77+Huffman DEFLATE PNG achieves >=80% reduction at 1080p and bit-exact FFmpeg decode" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p14-png-")?
+        defer { let _ = try td.close() }
+
+        // 1. 1920x1080 editorial UI/gradient frame must compress >= 80% (<= raw / 5)
+        let fb_hd = build_synthetic_ui_rgba(1920u32, 1080u32)
+        let raw_hd: u64 = 1920u64 * 1080u64 * 4u64
+        let .Ok(png_hd) = encode_rgba_to_png(1920u32, 1080u32, fb_hd.rgba.view_of()) else {
+            assert false
+            return
+        }
+        assert png_hd.len() <= raw_hd / 5u64
+        let hd_ok = try {
+            let info = bloodkit.visual.inspect_png_bytes(png_hd.view_of())?
+            info.width == 1920u32 && info.height == 1080u32
+        } catch {
+            bloodkit.visual.VisualError { .. } => false
+        }
+        assert hd_ok
+
+        // 2. 360x640 frame (previously 922 KB in cl-fc50) must compress < 150 KB AND decode bit-for-bit via FFmpeg
+        let fb_sm = build_synthetic_ui_rgba(360u32, 640u32)
+        let .Ok(png_sm) = encode_rgba_to_png(360u32, 640u32, fb_sm.rgba.view_of()) else {
+            assert false
+            return
+        }
+        assert png_sm.len() < 150_000u64
+        let png_sm_path = std.path.join(td.path(), "frame_360x640.png")
+        let raw_sm_path = std.path.join(td.path(), "frame_360x640.rgba")
+        let _ = try std.sys.Fs.write_atomic(png_sm_path, png_sm.view_of())
+        let .Ok(decoded) = decode_png_to_rgba_via_ffmpeg(png_sm_path, raw_sm_path) else {
+            assert false
+            return
+        }
+        assert decoded.len() == fb_sm.rgba.len()
+        let i: u64 = 0u64
+        while i < decoded.len() {
+            assert decoded[i] == fb_sm.rgba[i]
+            i += 1u64
+        }
+
+        // 3. Incompressible pseudo-random 64x64 frame exercises stored-block fallback & decodes bit-for-bit
+        let noise_len: u64 = 64u64 * 64u64 * 4u64
+        let noise = Vec.with_capacity<u8>(noise_len)
+        let state: u64 = 0x9E3779B97F4A7C15u64
+        let ni: u64 = 0u64
+        while ni < noise_len {
+            state = state ^ (state << 13u64)
+            state = state ^ (state >> 7u64)
+            state = state ^ (state << 17u64)
+            noise.push((state & 0xFFu64).to_u8())
+            ni += 1u64
+        }
+        let .Ok(png_noise) = encode_rgba_to_png(64u32, 64u32, noise.view_of()) else {
+            assert false
+            return
+        }
+        let png_n_path = std.path.join(td.path(), "noise_64x64.png")
+        let raw_n_path = std.path.join(td.path(), "noise_64x64.rgba")
+        let _ = try std.sys.Fs.write_atomic(png_n_path, png_noise.view_of())
+        let .Ok(dec_n) = decode_png_to_rgba_via_ffmpeg(png_n_path, raw_n_path) else {
+            assert false
+            return
+        }
+        assert dec_n.len() == noise.len()
+        let nj: u64 = 0u64
+        while nj < dec_n.len() {
+            assert dec_n[nj] == noise[nj]
+            nj += 1u64
+        }
+    }
+}
+
+priv fn resolve_ffprobe_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+    let home_p = match std.sys.Env.var("HOME") {
+        .Some(h) => "${h}/.local/bin/ffprobe"
+        .None => ""
+    }
+    let cands: [str; 4] = [home_p, "/usr/local/bin/ffprobe", "/usr/bin/ffprobe", "/opt/homebrew/bin/ffprobe"]
+    for c in cands {
+        if !c.is_empty() && file_exists_ok(c) { return c.clone() }
+    }
+    ""
+}
+
+test "P14: frame-settling deduplication skips >=80 hold frames on 120-frame composition and outputs exact MP4" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p14-settle-")?
+        defer { let _ = try td.close() }
+
+        let seq_badge = SequenceSpec {
+            id: "settle-badge",
+            from_frame: 0u64,
+            duration_in_frames: 120u64,
+            kind: "badge",
+            badge: "PHASE 14",
+            x_pct: 0.08,
+            y_pct: 0.22,
+            font_size_px: 20.0,
+            accent_hex: "#F59E0B",
+            fg_hex: "#0B0C10",
+            spring_enter: false,
+            enter_frames: 18u64,
+            exit_frames: 10u64,
+        }
+        let seq_title = SequenceSpec {
+            id: "settle-title",
+            from_frame: 0u64,
+            duration_in_frames: 120u64,
+            kind: "typography",
+            title: "SETTLED HOLD FRAMES",
+            subtitle: "Zero redundant librsvg passes",
+            font_role: "condensed_display",
+            x_pct: 0.08,
+            y_pct: 0.38,
+            font_size_px: 30.0,
+            accent_hex: "#FBBF24",
+            fg_hex: "#F5F6FA",
+            spring_enter: false,
+            enter_frames: 18u64,
+            exit_frames: 10u64,
+        }
+        let comp = CompositionSpec {
+            id: "p14-settle-comp",
+            width: 320u32,
+            height: 180u32,
+            fps: 30u32,
+            duration_in_frames: 120u64,
+            bg_hex: "#0B0C10",
+            accent_hex: "#F59E0B",
+            fg_hex: "#F5F6FA",
+            theme_preset: "obsidian",
+            theme_mode: "dark",
+            sequences: [seq_badge, seq_title],
+        }
+        let out_mp4 = std.path.join(td.path(), "settled_120f.mp4")
+        let .Ok((vr, stats)) = render_composition_mp4_with_stats(comp, out_mp4) else {
+            assert false
+            return
+        }
+        assert vr.width == 320u32 && vr.height == 180u32
+        assert vr.fps == 30u32
+        assert vr.frame_count == 120u64
+        assert vr.bytes_written > 1000u64
+        assert stats.total_frames == 120u64
+        assert stats.settled_skipped_frames >= 80u64
+        assert stats.unique_frames_rendered + stats.settled_skipped_frames == 120u64
+
+        // Verify exact frame count via ffprobe when available
+        let probe_bin = resolve_ffprobe_bin()
+        if !probe_bin.is_empty() {
+            let policy = bloodkit.proc.ProcPolicy {
+                allowed_bins: [probe_bin.clone()],
+                allow_leading_dash_args: true,
+                allow_path_traversal: false,
+                max_output_bytes: 16_384u64,
+                timeout_ms: FFMPEG_TIMEOUT_MS,
+            }
+            let args: [str; 10] = [
+                "-v", "error",
+                "-count_frames",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=nb_read_frames",
+                "-of", "default=nw=1:nk=1",
+                out_mp4,
+            ]
+            let pr = bloodkit.proc.run_sandboxed(policy, probe_bin, args)
+            assert pr.ok
+            assert pr.stdout.trim() == "120"
+        }
+    }
+}
+
+priv fn sample_component_spec() -> MotionComponentSpec {
+    MotionComponentSpec {
+        id: "hero-kpi-card",
+        template: "typography",
+        initial_state: "enter",
+        fields: [
+            ViewModelField { name: "title", field_type: "str", required: true },
+            ViewModelField { name: "subtitle", field_type: "str", required: false, default_value: "Live Telemetry" },
+            ViewModelField { name: "accent_hex", field_type: "hex_color", required: false, default_value: "#38BDF8" },
+            ViewModelField { name: "font_size_px", field_type: "num", required: false, default_value: "56", min_num: 12.0, max_num: 180.0 },
+            ViewModelField { name: "spring_enter", field_type: "bool", required: false, default_value: "true" },
+            ViewModelField { name: "theme_preset", field_type: "enum_choice", required: false, default_value: "obsidian", allowed_values: ["paper", "obsidian", "forest"] },
+        ],
+        states: [
+            ComponentStatePreset { state: "enter", duration_frames: 18u64, scale: 1.0, opacity: 1.0, offset_y_px: 0.0, spring_stiffness: 140.0, spring_damping: 14.0 },
+            ComponentStatePreset { state: "idle", duration_frames: 60u64, scale: 1.0, opacity: 1.0, offset_y_px: 0.0, spring_stiffness: 120.0, spring_damping: 16.0 },
+            ComponentStatePreset { state: "highlight", duration_frames: 24u64, scale: 1.08, opacity: 1.0, offset_y_px: -8.0, spring_stiffness: 180.0, spring_damping: 12.0 },
+            ComponentStatePreset { state: "exit", duration_frames: 12u64, scale: 1.0, opacity: 1.0, offset_y_px: 0.0, spring_stiffness: 130.0, spring_damping: 18.0 },
+        ],
+    }
+}
+
+test "P14: MotionComponentSpec ViewModel validation, typed binding rejection, state machine, and SequenceSpec conversion" {
+    let spec = sample_component_spec()
+    assert validate_motion_component(spec).is_ok()
+
+    // Valid bindings + default resolution
+    let good_bindings: [ComponentBinding; 3] = [
+        ComponentBinding { name: "title", value: "HOLLYBLOOD RIVE" },
+        ComponentBinding { name: "accent_hex", value: "#F59E0B" },
+        ComponentBinding { name: "font_size_px", value: "72" },
+    ]
+    let .Ok(resolved) = bind_component_viewmodel(spec, good_bindings) else {
+        assert false
+        return
+    }
+    assert resolved.len() == 6u64
+
+    // Rejections: bad hex, out-of-range num, missing required, invalid enum, bad bool, unknown field
+    let bad_hex: [ComponentBinding; 2] = [
+        ComponentBinding { name: "title", value: "OK" },
+        ComponentBinding { name: "accent_hex", value: "not-a-hex" },
+    ]
+    assert bind_component_viewmodel(spec, bad_hex).is_err()
+
+    let bad_num: [ComponentBinding; 2] = [
+        ComponentBinding { name: "title", value: "OK" },
+        ComponentBinding { name: "font_size_px", value: "999" },
+    ]
+    assert bind_component_viewmodel(spec, bad_num).is_err()
+
+    let missing_req: [ComponentBinding; 1] = [
+        ComponentBinding { name: "subtitle", value: "No Title" },
+    ]
+    assert bind_component_viewmodel(spec, missing_req).is_err()
+
+    let bad_enum: [ComponentBinding; 2] = [
+        ComponentBinding { name: "title", value: "OK" },
+        ComponentBinding { name: "theme_preset", value: "neon_invalid" },
+    ]
+    assert bind_component_viewmodel(spec, bad_enum).is_err()
+
+    let bad_bool: [ComponentBinding; 2] = [
+        ComponentBinding { name: "title", value: "OK" },
+        ComponentBinding { name: "spring_enter", value: "maybe" },
+    ]
+    assert bind_component_viewmodel(spec, bad_bool).is_err()
+
+    let unknown_field: [ComponentBinding; 2] = [
+        ComponentBinding { name: "title", value: "OK" },
+        ComponentBinding { name: "rogue_field", value: "x" },
+    ]
+    assert bind_component_viewmodel(spec, unknown_field).is_err()
+
+    // State machine evaluation via analytical spring_value
+    let .Ok(f_enter0) = evaluate_component_state(spec, good_bindings, "enter", 0u64, 30u32) else { assert false; return }
+    let .Ok(f_enter12) = evaluate_component_state(spec, good_bindings, "enter", 12u64, 30u32) else { assert false; return }
+    let .Ok(f_idle) = evaluate_component_state(spec, good_bindings, "idle", 5u64, 30u32) else { assert false; return }
+    let .Ok(f_hi) = evaluate_component_state(spec, good_bindings, "highlight", 15u64, 30u32) else { assert false; return }
+    let .Ok(f_exit) = evaluate_component_state(spec, good_bindings, "exit", 18u64, 30u32) else { assert false; return }
+
+    assert f_enter0.opacity == 0.0 && f_enter12.opacity > 0.5
+    assert f_idle.progress == 1.0 && f_idle.opacity == 1.0 && f_idle.scale == 1.0
+    assert f_hi.scale > 1.02 && f_hi.offset_y_px < -2.0
+    assert f_exit.opacity < 0.25
+    assert f_idle.resolved_title == "HOLLYBLOOD RIVE"
+    assert f_idle.resolved_subtitle == "Live Telemetry"
+    assert f_idle.resolved_accent_hex == "#F59E0B"
+
+    // Convert typed component to CompositionSpec SequenceSpec and validate
+    let .Ok(seq) = component_to_sequence_spec(spec, good_bindings, 4u64, 90u64) else { assert false; return }
+    assert seq.id == "hero-kpi-card"
+    assert seq.title == "HOLLYBLOOD RIVE"
+    assert seq.accent_hex == "#F59E0B"
+    assert seq.font_size_px == 72.0
+    assert seq.enter_frames == 18u64 && seq.exit_frames == 12u64
+    let comp = CompositionSpec {
+        id: "vm-comp",
+        width: 1280u32,
+        height: 720u32,
+        fps: 30u32,
+        duration_in_frames: 120u64,
+        sequences: [seq],
+    }
+    assert validate_composition(comp).is_ok()
+}

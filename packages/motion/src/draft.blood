@@ -1,0 +1,48 @@
+/// Draft (`--draft`) render settings for `motion render`, `film render` and `film still`:
+/// half linear scale, `ultrafast` x264 at CRF >= 32. Timing fields are never touched, so
+/// a draft has the same fps, frame count and duration as its final.
+namespace hollyblood.motion
+
+/// Raw RGB24 -> H.264 `yuv420p` `+faststart` ffmpeg argv. `Final` is exactly today's argv
+/// (`-preset veryfast`, x264 default CRF); `Draft` swaps in `ultrafast` and a draft CRF.
+pub fn rgb24_x264_args(
+    width: u32,
+    height: u32,
+    fps: u32,
+    raw_path: str,
+    out_mp4_path: str,
+    q: hollyblood.core.RenderQuality,
+) -> Vec<str> {
+    let preset = if hollyblood.core.is_draft(q) { hollyblood.core.DRAFT_X264_PRESET } else { "veryfast" }
+    let args: Vec<str> = [
+        "-y", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "rgb24",
+        "-video_size", "${width}x${height}", "-framerate", "${fps}",
+        "-i", raw_path.clone(), "-c:v", "libx264", "-preset", preset,
+    ]
+    if hollyblood.core.is_draft(q) {
+        args.push("-crf")
+        args.push("${hollyblood.core.DRAFT_X264_CRF}")
+    }
+    args.push("-pix_fmt")
+    args.push("yuv420p")
+    args.push("-movflags")
+    args.push("+faststart")
+    args.push(out_mp4_path.clone())
+    args
+}
+
+/// Half-scale twin of a motion scene (dims even, >= the motion minimum); timing unchanged.
+pub fn draft_motion_spec(spec: MotionSceneSpec) -> MotionSceneSpec {
+    let out = spec.clone()
+    out.width = hollyblood.core.draft_dim(spec.width, MIN_MOTION_WIDTH)
+    out.height = hollyblood.core.draft_dim(spec.height, MIN_MOTION_HEIGHT)
+    out
+}
+
+/// Half-scale twin of a Cinema 3D film spec (dims even, >= the motion minimum); timing unchanged.
+pub fn draft_film_spec(spec: FilmSpec) -> FilmSpec {
+    let out = spec.clone()
+    out.width = hollyblood.core.draft_dim(spec.width, MIN_MOTION_WIDTH)
+    out.height = hollyblood.core.draft_dim(spec.height, MIN_MOTION_HEIGHT)
+    out
+}

@@ -1,0 +1,100 @@
+namespace hollyblood.edit
+
+priv fn p10_sample_timeline() -> TimelineSpec {
+    TimelineSpec {
+        id: "tl_p10",
+        title: "P10 Rough Cut",
+        clips: [
+            TimelineClip { id: "intro", source_path: "/tmp/hb p10/intro.mp4", start_ms: 0u64, end_ms: 2500u64 },
+            TimelineClip { id: "", source_path: "/tmp/body#1.mp4", start_ms: 1200u64, end_ms: 5200u64, speed: 2.0 },
+            TimelineClip { id: "outro", source_path: "/tmp/outro.mov", start_ms: 333u64, end_ms: 1777u64, mute: true },
+        ],
+        audio_layers: [
+            AudioLayer { id: "music", source_path: "/tmp/bed.wav", offset_ms: 0u64, gain_db: -9.5, duck_under_speech: true },
+            AudioLayer { id: "sfx", source_path: "/tmp/whoosh 100%.wav", offset_ms: 1500u64, gain_db: 3.0 },
+        ],
+        captions: CaptionTrackSpec { enabled: true, preset: "HormoziBold", words: [WordToken { text: "hi", start_ms: 10u64, end_ms: 300u64, confidence: 0.9, is_filler: false }] },
+        export: ExportSpec { output_path: "/tmp/p10_out.mp4", aspect_ratio: "16:9", fps: 25u32, crf: 18u32 },
+    }
+}
+
+test "p10_otio: TimelineSpec -> .otio -> TimelineSpec round trip is lossless (timings, stacking, offsets, metadata)" {
+    let spec = p10_sample_timeline()
+    let .Ok(otio) = timeline_to_otio(spec) else { assert false; return }
+    assert otio.contains("\"OTIO_SCHEMA\":\"Timeline.1\"")
+    assert otio.contains("\"OTIO_SCHEMA\":\"Stack.1\"")
+    assert otio.contains("\"kind\":\"Audio\"")
+    assert otio.contains("LinearTimeWarp.1")
+    assert otio.contains("Gap.1")
+    assert otio.contains("file:///tmp/hb%20p10/intro.mp4")
+    assert otio.contains("file:///tmp/body%231.mp4")
+    assert otio.contains("whoosh%20100%25.wav")
+
+    let .Ok(back) = otio_to_timeline(otio, "/tmp/unused.mp4") else { assert false; return }
+    assert back == spec
+    assert back.clips[1u64].speed == 2.0
+    assert back.audio_layers[1u64].offset_ms == 1500u64
+    assert clip_program_ms(back.clips[1u64]) == 2000u64
+
+    let .Ok(otio2) = timeline_to_otio(back) else { assert false; return }
+    assert otio2 == otio
+}
+
+test "p10_otio: imports foreign OTIO (24 fps rationals, Clip.1 media_reference, no hollyblood metadata) within 1 ms" {
+    let doc = "{\"OTIO_SCHEMA\":\"Timeline.1\",\"name\":\"Resolve Cut\",\"global_start_time\":null,\"metadata\":{},\"tracks\":{\"OTIO_SCHEMA\":\"Stack.1\",\"children\":[{\"OTIO_SCHEMA\":\"Track.1\",\"name\":\"Video 1\",\"kind\":\"Video\",\"children\":[{\"OTIO_SCHEMA\":\"Clip.1\",\"name\":\"A001\",\"source_range\":{\"OTIO_SCHEMA\":\"TimeRange.1\",\"start_time\":{\"OTIO_SCHEMA\":\"RationalTime.1\",\"rate\":24.0,\"value\":24.0},\"duration\":{\"OTIO_SCHEMA\":\"RationalTime.1\",\"rate\":24.0,\"value\":48.0}},\"media_reference\":{\"OTIO_SCHEMA\":\"ExternalReference.1\",\"target_url\":\"file:///media/A001.mov\"},\"effects\":[]},{\"OTIO_SCHEMA\":\"Clip.1\",\"name\":\"A002\",\"source_range\":{\"OTIO_SCHEMA\":\"TimeRange.1\",\"start_time\":{\"OTIO_SCHEMA\":\"RationalTime.1\",\"rate\":30000.0,\"value\":1001.0},\"duration\":{\"OTIO_SCHEMA\":\"RationalTime.1\",\"rate\":30000.0,\"value\":30030.0}},\"media_reference\":{\"OTIO_SCHEMA\":\"ExternalReference.1\",\"target_url\":\"/media/A002.mov\"}}]},{\"OTIO_SCHEMA\":\"Track.1\",\"name\":\"Audio 1\",\"kind\":\"Audio\",\"children\":[{\"OTIO_SCHEMA\":\"Gap.1\",\"source_range\":{\"OTIO_SCHEMA\":\"TimeRange.1\",\"start_time\":{\"rate\":24.0,\"value\":0.0},\"duration\":{\"rate\":24.0,\"value\":12.0}}},{\"OTIO_SCHEMA\":\"Clip.1\",\"name\":\"VO\",\"source_range\":{\"OTIO_SCHEMA\":\"TimeRange.1\",\"start_time\":{\"rate\":48000.0,\"value\":0.0},\"duration\":{\"rate\":48000.0,\"value\":96000.0}},\"media_reference\":{\"OTIO_SCHEMA\":\"ExternalReference.1\",\"target_url\":\"file:///media/vo.wav\"}}]}]}}"
+    let .Ok(tl) = otio_to_timeline(doc, "/tmp/resolve_out.mp4") else { assert false; return }
+    assert tl.title == "Resolve Cut"
+    assert tl.export.output_path == "/tmp/resolve_out.mp4"
+    assert tl.clips.len() == 2u64
+    assert tl.clips[0u64].id == "A001"
+    assert tl.clips[0u64].source_path == "/media/A001.mov"
+    assert tl.clips[0u64].start_ms == 1000u64
+    assert tl.clips[0u64].end_ms == 3000u64
+    assert tl.clips[1u64].start_ms == 33u64
+    assert tl.clips[1u64].end_ms == 1034u64
+    assert tl.audio_layers.len() == 1u64
+    assert tl.audio_layers[0u64].offset_ms == 500u64
+    assert tl.audio_layers[0u64].source_path == "/media/vo.wav"
+}
+
+test "p10_otio_security: rejects remote/unsafe media URLs, multi-video, video gaps, bad schema, and unresolved ends" {
+    let spec = p10_sample_timeline()
+    let .Ok(good) = timeline_to_otio(spec) else { assert false; return }
+    let remote = good.replace("file:///tmp/outro.mov", "http://169.254.169.254/latest.mov")
+    assert otio_to_timeline(remote, "/tmp/o.mp4").is_err()
+    let trav = good.replace("file:///tmp/outro.mov", "file:///tmp/../etc/passwd")
+    assert otio_to_timeline(trav, "/tmp/o.mp4").is_err()
+    let bad_pct = good.replace("file:///tmp/outro.mov", "file:///tmp/outro%2")
+    assert otio_to_timeline(bad_pct, "/tmp/o.mp4").is_err()
+    let multi = good.replace("\"name\":\"A1\",\"kind\":\"Audio\"", "\"name\":\"A1\",\"kind\":\"Video\"")
+    assert otio_to_timeline(multi, "/tmp/o.mp4").is_err()
+
+    let gap_doc = "{\"OTIO_SCHEMA\":\"Timeline.1\",\"tracks\":{\"children\":[{\"OTIO_SCHEMA\":\"Track.1\",\"kind\":\"Video\",\"children\":[{\"OTIO_SCHEMA\":\"Gap.1\",\"source_range\":{\"duration\":{\"rate\":24.0,\"value\":5.0}}}]}]}}"
+    let .Err(gap_err) = otio_to_timeline(gap_doc, "/tmp/o.mp4") else { assert false; return }
+    assert gap_err.contains("video gaps")
+    assert otio_to_timeline("{\"OTIO_SCHEMA\":\"Clip.2\"}", "/tmp/o.mp4").is_err()
+    assert otio_to_timeline("{not json", "/tmp/o.mp4").is_err()
+    assert otio_to_timeline("", "/tmp/o.mp4").is_err()
+
+    let open_end = TimelineSpec { clips: [TimelineClip { source_path: "/tmp/a.mp4" }], export: ExportSpec { output_path: "/tmp/o.mp4" } }
+    let .Err(oe) = timeline_to_otio(open_end) else { assert false; return }
+    assert oe.contains("resolved end_ms")
+
+    assert file_url_to_path("file://localhost/tmp/a%20b.mp4") == .Ok("/tmp/a b.mp4")
+    assert file_url_to_path("https://x/a.mp4").is_err()
+    assert path_to_file_url("rel/a b.mp4") == "rel/a%20b.mp4"
+}
+
+test "p10_otio_files: .otio write/read on disk round trips and rejects non-.otio paths" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-p10-otio-")?
+        defer { let _ = try td.close() }
+        let spec = p10_sample_timeline()
+        let path = std.path.join(td.path(), "cut.otio")
+        assert write_otio_file(spec, path).is_ok()
+        let .Ok(back) = read_otio_file(path, "/tmp/x.mp4") else { assert false; return }
+        assert back == spec
+        assert write_otio_file(spec, std.path.join(td.path(), "cut.json")).is_err()
+        assert read_otio_file(std.path.join(td.path(), "missing.otio"), "/tmp/x.mp4").is_err()
+    }
+}

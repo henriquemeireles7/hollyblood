@@ -1,0 +1,459 @@
+/// Native `hollyblood mcp` server: stdio JSON-RPC 2.0 (MCP 2024-11-05) built on bloodkit.mcp.
+/// Each tool maps its JSON arguments onto the matching headless CLI verb and returns that
+/// verb's JSON output as the tool result. Paid generation (`gen run`) is deliberately not
+/// exposed; only the free `gen estimate` is.
+namespace hollyblood.cli
+
+priv fn hb_tool(mut tools: Vec<bloodkit.mcp.McpTool>, name: str, desc: str, schema: str) {
+    tools.push(bloodkit.mcp.McpTool {
+        name: name.clone(), description: desc.clone(), input_schema_json: schema.clone(),
+        money_gated: false, auto_heal_allowed: true,
+    })
+}
+
+priv fn push_hb_inspect_tools(mut tools: Vec<bloodkit.mcp.McpTool>) {
+    hb_tool(mut tools, "hollyblood_doctor", "Check FFmpeg, motion templates and generation adapters", r#"{"type":"object","additionalProperties":false,"properties":{}}"#)
+    hb_tool(mut tools, "hollyblood_probe", "Probe a media file (duration, streams, size)", r#"{"type":"object","additionalProperties":false,"properties":{"path":{"type":"string"}},"required":["path"]}"#)
+    hb_tool(mut tools, "hollyblood_plan_graph", "Validate and topologically plan a render graph spec", r#"{"type":"object","additionalProperties":false,"properties":{"spec":{"type":"string","description":"path to render graph JSON"}},"required":["spec"]}"#)
+    hb_tool(mut tools, "hollyblood_film_qa", "Run film QA sampling on a film spec", r#"{"type":"object","additionalProperties":false,"properties":{"spec":{"type":"string"},"project":{"type":"string"},"template":{"type":"string"},"samples":{"type":"integer","minimum":0}}}"#)
+    hb_tool(mut tools, "hollyblood_qa", "Inspect a rendered file by path, or sample a film spec", r#"{"type":"object","additionalProperties":false,"properties":{"path":{"type":"string"},"aspect":{"type":"string"},"profile":{"type":"string"},"spec":{"type":"string"},"project":{"type":"string"},"template":{"type":"string"},"samples":{"type":"integer","minimum":0}}}"#)
+    hb_tool(mut tools, "hollyblood_plan_storyboard", "Compare two local story plans without rendering or spending", r#"{"type":"object","additionalProperties":false,"properties":{"spec":{"type":"string"},"quality":{"enum":["draft_turbo","final_master"]}},"required":["spec"]}"#)
+    hb_tool(mut tools, "hollyblood_validate_spec", "Validate a spec file against its JSON Schema and decoder without rendering; errors carry JSON pointers", r#"{"type":"object","additionalProperties":false,"properties":{"kind":{"enum":["timeline","timeline-v2","composition","storyboard","series","ad-kit"]},"spec":{"type":"string"}},"required":["kind","spec"]}"#)
+    hb_tool(mut tools, "hollyblood_plan_demo", "Plan zoom windows from telemetry", r#"{"type":"object","additionalProperties":false,"properties":{"spec":{"type":"string"},"duration_ms":{"type":"integer","minimum":0}},"required":["spec","duration_ms"]}"#)
+    hb_tool(mut tools, "hollyblood_gen_estimate", "Estimate cost of an AI generation job (no spend)", r#"{"type":"object","additionalProperties":false,"properties":{"modality":{"type":"string"},"prompt":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0},"count":{"type":"integer","minimum":0},"duration_sec":{"type":"number"}},"required":["modality","prompt"]}"#)
+}
+
+priv fn push_hb_render_tools(mut tools: Vec<bloodkit.mcp.McpTool>) {
+    hb_tool(mut tools, "hollyblood_render_plate", "Render a still design plate PNG", r#"{"type":"object","additionalProperties":false,"properties":{"out":{"type":"string"},"template":{"type":"string"},"theme":{"type":"string"},"mode":{"type":"string"},"title":{"type":"string"},"subtitle":{"type":"string"},"badge":{"type":"string"},"kicker":{"type":"string"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0},"transparent":{"type":"boolean"}},"required":["out"]}"#)
+    hb_tool(mut tools, "hollyblood_render_composition", "Render a motion composition to MP4 (or one PNG frame)", r#"{"type":"object","additionalProperties":false,"properties":{"out":{"type":"string"},"spec":{"type":"string"},"frame":{"type":"integer","minimum":0},"title":{"type":"string"},"subtitle":{"type":"string"}},"required":["out"]}"#)
+    hb_tool(mut tools, "hollyblood_render_motion", "Render a motion scene as parallel frame-range shards", r#"{"type":"object","additionalProperties":false,"properties":{"out":{"type":"string"},"shard_dir":{"type":"string"},"spec":{"type":"string"},"template":{"type":"string"},"title":{"type":"string"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0},"fps":{"type":"integer","minimum":0},"duration_ms":{"type":"integer","minimum":0},"shards":{"type":"integer","minimum":0},"workers":{"type":"integer","minimum":0},"mode":{"type":"string"}},"required":["out","shard_dir"]}"#)
+    hb_tool(mut tools, "hollyblood_render_film", "Render a Cinema 3D film as parallel frame-range shards", r#"{"type":"object","additionalProperties":false,"properties":{"out":{"type":"string"},"shard_dir":{"type":"string"},"spec":{"type":"string"},"project":{"type":"string"},"template":{"type":"string"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0},"fps":{"type":"integer","minimum":0},"duration_ms":{"type":"integer","minimum":0},"seed":{"type":"integer","minimum":0},"shards":{"type":"integer","minimum":0},"workers":{"type":"integer","minimum":0},"mode":{"type":"string"}},"required":["out","shard_dir"]}"#)
+    hb_tool(mut tools, "hollyblood_export_ad_kit", "Export an ad kit across its configured aspect ratios", r#"{"type":"object","additionalProperties":false,"properties":{"spec":{"type":"string"}},"required":["spec"]}"#)
+    hb_tool(mut tools, "hollyblood_export_timeline", "Export a multi-track timeline v2 spec to MP4", r#"{"type":"object","additionalProperties":false,"properties":{"spec":{"type":"string"}},"required":["spec"]}"#)
+    hb_tool(mut tools, "hollyblood_render_series", "Render a TransitionSeries (scenes, transitions, media layers)", r#"{"type":"object","additionalProperties":false,"properties":{"spec":{"type":"string"},"plan_only":{"type":"boolean"}},"required":["spec"]}"#)
+}
+
+/// Builds the bloodkit.mcp server descriptor with every hollyblood tool.
+pub fn build_hollyblood_mcp_server() -> bloodkit.mcp.McpServer {
+    let tools: Vec<bloodkit.mcp.McpTool> = Vec.with_capacity(16u64)
+    push_hb_inspect_tools(mut tools)
+    push_hb_render_tools(mut tools)
+    let info = bloodkit.mcp.McpServerInfo {
+        name: "hollyblood", version: hollyblood.core.version(), protocol_version: bloodkit.mcp.MCP_PROTOCOL_VERSION,
+    }
+    bloodkit.mcp.new_mcp_server(info, tools)
+}
+
+// ── Argument mapping ───────────────────────────────────────────────────────────────────────
+/// Validate against the same schema advertised by tools/list, before any CLI
+/// defaults, help handling, file access or expensive render can take effect.
+priv struct McpArgumentIssue {
+    code: str = "invalid_argument"
+    message: str = ""
+    hint: str = ""
+}
+
+priv fn argument_error(id: str, issue: McpArgumentIssue) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    // Only the parsed request ID is echoed. Never interpolate caller text into JSON.
+    try { w.field_raw("id", id)? } catch { std.json.Bad { .. } => return bloodkit.mcp.encode_jsonrpc_error("null", -32600i64, "invalid id") }
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", -32602i64)
+    w.field_str("message", issue.message)
+    w.key("data")
+    w.begin_object()
+    w.field_str("error_code", issue.code)
+    if !issue.hint.is_empty() { w.field_str("did_you_mean", issue.hint) }
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn unknown_argument(key: str, props: std.json.DocNode) -> McpArgumentIssue {
+    if key.len() > 64u64 { return McpArgumentIssue { code: "unknown_argument", message: "argument name too long" } }
+    let names: Vec<str> = []
+    let it = props.fields()
+    while it.next(props) is .Some(field) { names.push(field.key_str()) }
+    let base = if key.ends_with("_path") { key[0u64..(key.len() - 5u64)].clone() } else { key.clone() }
+    let hint = if props.get(base) is .Some(_) { base.clone() } else { suggest(key, names.view_of()) }
+    let suffix = if hint.is_empty() { "" } else { ", did you mean '${hint}'?" }
+    McpArgumentIssue { code: "unknown_argument", message: "unknown argument '${key}'${suffix}", hint: hint }
+}
+
+priv fn matches_argument(rule: std.json.DocNode, value: std.json.DocNode) -> bool {
+    if rule.get("enum") is .Some(choices) {
+        let .Some(s) = value.as_str() else { return false }
+        let it = choices.elems()
+        while it.next(choices) is .Some(choice) {
+            if choice.as_str() is .Some(c) && c == s { return true }
+        }
+        return false
+    }
+    let .Some(t) = rule.get("type") else { return false }
+    let want = t.as_str() ?? ""
+    if want == "integer" { return value.as_i64() is .Some(n) && n >= 0i64 }
+    hollyblood.core.json_kind_name(value) == want || (want == "number" && value.is_number())
+}
+
+priv fn required_argument_issue(schema: std.json.DocNode, args: std.json.DocNode) -> Option<McpArgumentIssue> {
+    let .Some(required) = schema.get("required") else { return .None }
+    let it = required.elems()
+    while it.next(required) is .Some(name) {
+        let key = name.as_str() ?? ""
+        if args.get(key) is .Some(v) {
+            if !v.is_str() || !(v.as_str() ?? "").trim().is_empty() { continue }
+        }
+        return .Some(McpArgumentIssue { code: "missing_argument", message: "argument '${key}' is required" })
+    }
+    .None
+}
+
+priv fn check_arguments(schema: std.json.DocNode, args: std.json.DocNode) -> Option<McpArgumentIssue> {
+    let .Some(props) = schema.get("properties") else { return .Some(McpArgumentIssue { message: "invalid tool schema" }) }
+    if !args.is_object() { return .Some(McpArgumentIssue { message: "expected an argument object" }) }
+    // Only known fields reach this list, bounded by the tool schema.
+    let seen: Vec<str> = Vec.with_capacity(props.len())
+    let it = args.fields()
+    while it.next(args) is .Some(f) {
+        let key = f.key_str()
+        let .Some(rule) = props.get(key) else { return .Some(unknown_argument(key, props)) }
+        if seen.contains(key) {
+            return .Some(McpArgumentIssue { code: "duplicate_argument", message: "duplicate argument '${key}'" })
+        }
+        if !matches_argument(rule, f.value) { return .Some(McpArgumentIssue { message: "invalid value for argument '${key}'" }) }
+        seen.push(move key)
+    }
+    required_argument_issue(schema, args)
+}
+
+/// Parse the trusted registry once per stdio session, in tools/list order.
+priv fn mcp_schemas(server: bloodkit.mcp.McpServer) -> Vec<std.json.Doc> from { server } {
+    let schemas: Vec<std.json.Doc> = Vec.with_capacity(server.tools.len())
+    for idx in 0u64..server.tools.len() {
+        let .Ok(doc) = try std.json.Doc.parse(server.tools[idx].input_schema_json) else { return [] }
+        schemas.push(move doc)
+    }
+    schemas
+}
+
+priv fn checked_argv(server: bloodkit.mcp.McpServer, schemas: [std.json.Doc], req: bloodkit.mcp.McpRequest) -> Result<Vec<str>, McpArgumentIssue> {
+    for i in 0u64..server.tools.len() {
+        if server.tools[i].name != req.tool_name { continue }
+        if i < schemas.len { return validate_and_map(schemas[i].root(), req) }
+        // Single-line callers only need this tool's schema.
+        let .Ok(doc) = try std.json.Doc.parse(server.tools[i].input_schema_json) else { return .Err(McpArgumentIssue { message: "invalid tool schema" }) }
+        return validate_and_map(doc.root(), req)
+    }
+    .Err(McpArgumentIssue { code: "unknown_tool", message: "unknown hollyblood tool" })
+}
+
+priv fn validate_and_map(schema: std.json.DocNode, req: bloodkit.mcp.McpRequest) -> Result<Vec<str>, McpArgumentIssue> {
+    // With no fields and no required keys, use the public default translation.
+    let result = if req.args_json == "{}" && schema.get("required") is .None {
+        mcp_tool_argv(req.tool_name, req.args_json)
+    } else {
+        let .Ok(args) = try std.json.Doc.parse(req.args_json) else { return .Err(McpArgumentIssue { message: "invalid arguments" }) }
+        if check_arguments(schema, args.root()) is .Some(issue) { return .Err(issue) }
+        mapped_argv(req.tool_name, args.root())
+    }
+    match result {
+        .Ok(argv) => .Ok(move argv)
+        .Err(e) => .Err(McpArgumentIssue { message: e })
+    }
+}
+
+priv fn mcp_arg_str(c: std.json.DocNode, key: str) -> Result<Option<str>, str> {
+    let .Some(v) = c.get(key) else { return .Ok(.None) }
+    let .Some(s) = v.as_str() else { return .Err("argument '${key}' must be a string") }
+    if s.starts_with("--") || s == "-h" { return .Err("argument '${key}' cannot be a command option") }
+    .Ok(.Some(move s))
+}
+
+priv fn mcp_flag_str(mut argv: Vec<str>, c: std.json.DocNode, key: str) -> Result<bool, str> {
+    let v = mcp_arg_str(c, key)?
+    if v is .Some(s) && !s.is_empty() {
+        argv.push(mcp_option(key))
+        argv.push(s)
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+priv fn mcp_flag_int(mut argv: Vec<str>, c: std.json.DocNode, key: str) -> Result<bool, str> {
+    let .Some(v) = c.get(key) else { return .Ok(false) }
+    let .Some(n) = v.as_i64() else { return .Err("argument '${key}' must be an integer") }
+    if n < 0i64 { return .Err("argument '${key}' must be >= 0") }
+    argv.push(mcp_option(key))
+    argv.push("${n}")
+    .Ok(true)
+}
+
+priv fn mcp_flag_num(mut argv: Vec<str>, c: std.json.DocNode, key: str, flag: str) -> Result<bool, str> {
+    let .Some(v) = c.get(key) else { return .Ok(false) }
+    let .Some(f) = v.as_f64() else { return .Err("argument '${key}' must be a number") }
+    if !std.f64.is_finite(f) { return .Err("argument '${key}' must be finite") }
+    argv.push(flag.clone())
+    argv.push("${f}")
+    .Ok(true)
+}
+
+priv fn mcp_arg_bool(c: std.json.DocNode, key: str) -> Result<bool, str> {
+    let .Some(v) = c.get(key) else { return .Ok(false) }
+    let .Some(b) = v.as_bool() else { return .Err("argument '${key}' must be a boolean") }
+    .Ok(b)
+}
+
+priv fn mcp_flag_bool(mut argv: Vec<str>, c: std.json.DocNode, key: str, flag: str) -> Result<bool, str> {
+    if !mcp_arg_bool(c, key)? { return .Ok(false) }
+    argv.push(flag.clone())
+    .Ok(true)
+}
+
+priv fn mcp_strs(mut argv: Vec<str>, c: std.json.DocNode, keys: [str]) -> Result<bool, str> {
+    for k in keys {
+        let _ = mcp_flag_str(mut argv, c, k)?
+    }
+    .Ok(true)
+}
+
+priv fn mcp_ints(mut argv: Vec<str>, c: std.json.DocNode, keys: [str]) -> Result<bool, str> {
+    for k in keys {
+        let _ = mcp_flag_int(mut argv, c, k)?
+    }
+    .Ok(true)
+}
+
+priv fn mcp_option(key: str) -> str {
+    "--${mcp_flag_name(key)}"
+}
+
+/// JSON argument names use underscores, CLI flags use dashes.
+pub fn mcp_flag_name(key: str) -> str {
+    key.replace("_", "-")
+}
+
+priv fn mcp_verb_for_tool(tool: str) -> str {
+    match tool {
+        "hollyblood_doctor" => "doctor"
+        "hollyblood_probe" => "edit probe"
+        "hollyblood_plan_graph" => "graph plan"
+        "hollyblood_film_qa" | "hollyblood_qa" => "film qa"
+        "hollyblood_plan_storyboard" => "storyboard"
+        "hollyblood_plan_demo" => "motion demo"
+        "hollyblood_gen_estimate" => "gen estimate"
+        "hollyblood_render_plate" => "motion plate"
+        "hollyblood_render_composition" => "motion compose"
+        "hollyblood_render_motion" => "motion shards"
+        "hollyblood_render_film" => "film shards run"
+        "hollyblood_export_ad_kit" => "edit ad-kit"
+        "hollyblood_export_timeline" => "edit export-v2"
+        "hollyblood_render_series" => "series render"
+        "hollyblood_validate_spec" => "validate"
+        _ => ""
+    }
+}
+
+priv fn mcp_argv_prefix(tool: str) -> Result<Vec<str>, str> {
+    let verb = mcp_verb_for_tool(tool)
+    if verb.is_empty() { return .Err("unknown hollyblood tool: ${tool}") }
+    let bs: [u8] = verb
+    let argv: Vec<str> = Vec.with_capacity(16u64)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len {
+        if i == bs.len || bs[i] == ' ' {
+            argv.push(verb[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Ok(argv)
+}
+
+priv fn mcp_map_args(tool: str, mut argv: Vec<str>, c: std.json.DocNode) -> Result<bool, str> {
+    match tool {
+        "hollyblood_plan_storyboard" => {
+            argv.push("--dry-run")
+            mcp_strs(mut argv, c, ["spec", "quality"])
+        }
+        "hollyblood_plan_demo" => {
+            argv.push("--plan")
+            let _ = mcp_strs(mut argv, c, ["spec"])?
+            mcp_ints(mut argv, c, ["duration_ms"])
+        }
+        "hollyblood_probe" => {
+            let p = mcp_arg_str(c, "path")?
+            let .Some(path) = p else { return .Err("hollyblood_probe requires 'path'") }
+            argv.push(path)
+            .Ok(true)
+        }
+        "hollyblood_validate_spec" => {
+            let k = mcp_arg_str(c, "kind")?
+            let .Some(kind) = k else { return .Err("hollyblood_validate_spec requires 'kind'") }
+            argv.push(kind)
+            mcp_strs(mut argv, c, ["spec"])
+        }
+        "hollyblood_plan_graph" | "hollyblood_export_ad_kit" | "hollyblood_export_timeline" => mcp_strs(mut argv, c, ["spec"])
+        "hollyblood_render_series" => {
+            if mcp_arg_bool(c, "plan_only")? { argv[1u64] = "plan" }
+            mcp_strs(mut argv, c, ["spec"])
+        }
+        "hollyblood_film_qa" | "hollyblood_qa" => {
+            let _ = mcp_strs(mut argv, c, ["spec", "project", "template"])?
+            mcp_ints(mut argv, c, ["samples"])
+        }
+        "hollyblood_gen_estimate" => {
+            let _ = mcp_strs(mut argv, c, ["modality", "prompt", "provider", "model"])?
+            let _ = mcp_ints(mut argv, c, ["width", "height", "count"])?
+            mcp_flag_num(mut argv, c, "duration_sec", "--duration-sec")
+        }
+        "hollyblood_render_plate" => {
+            let _ = mcp_strs(mut argv, c, ["out", "template", "theme", "mode", "title", "subtitle", "badge", "kicker"])?
+            let _ = mcp_ints(mut argv, c, ["width", "height"])?
+            mcp_flag_bool(mut argv, c, "transparent", "--transparent")
+        }
+        "hollyblood_render_composition" => {
+            let _ = mcp_strs(mut argv, c, ["out", "spec", "title", "subtitle"])?
+            mcp_ints(mut argv, c, ["frame"])
+        }
+        "hollyblood_render_motion" => {
+            let _ = mcp_strs(mut argv, c, ["out", "shard_dir", "spec", "template", "title", "mode"])?
+            mcp_ints(mut argv, c, ["width", "height", "fps", "duration_ms", "shards", "workers"])
+        }
+        "hollyblood_render_film" => {
+            let _ = mcp_strs(mut argv, c, ["out", "shard_dir", "spec", "project", "template", "mode"])?
+            mcp_ints(mut argv, c, ["width", "height", "fps", "duration_ms", "seed", "shards", "workers"])
+        }
+        _ => .Ok(true)
+    }
+}
+
+priv fn media_qa_argv(c: std.json.DocNode, path: str) -> Result<Vec<str>, str> {
+    if !hollyblood.edit.is_safe_media_path(path) { return .Err("expected local media path") }
+    for key in ["spec", "project", "template"] {
+        if mcp_arg_str(c, key)? is .Some(_) { return .Err("choose a film spec or a media path") }
+    }
+    if c.get("samples") is .Some(_) { return .Err("samples is for film QA only") }
+    let argv: Vec<str> = ["qa", path.clone()]
+    let _ = mcp_strs(mut argv, c, ["aspect", "profile"])?
+    if argv.len() > 4u64 { return .Err("choose either aspect or profile") }
+    .Ok(argv)
+}
+
+/// Pure translation for callers mapping partial argument sets (including plan previews).
+/// The RPC boundary applies the full tools/list contract in checked_argv before dispatch.
+pub fn mcp_tool_argv(tool: str, args_json: str) -> Result<Vec<str>, str> {
+    let raw = if args_json.trim().is_empty() { "{}" } else { args_json.trim() }
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return .Err("invalid tool arguments") }
+    mapped_argv(tool, doc.root())
+}
+
+priv fn mapped_argv(tool: str, c: std.json.DocNode) -> Result<Vec<str>, str> {
+    if tool == "hollyblood_qa" {
+        if mcp_arg_str(c, "path")? is .Some(path) { return media_qa_argv(c, path) }
+        if mcp_arg_str(c, "aspect")? is .Some(_) || mcp_arg_str(c, "profile")? is .Some(_) {
+            return .Err("media QA requires a path")
+        }
+    }
+    let argv = mcp_argv_prefix(tool)?
+    let _ = mcp_map_args(tool, mut argv, c)?
+    if tool == "hollyblood_render_film" && flag_str(argv.view_of(), "--mode", "").is_empty() {
+        argv.push("--mode")
+        argv.push("local_parallel")
+    }
+    .Ok(argv)
+}
+
+// ── JSON-RPC plumbing (bloodkit.mcp parse/encode, effectful tools/call here) ──────────────
+
+priv fn hb_noop_handler(_name: str, _args: str) -> bloodkit.mcp.McpResponse {
+    bloodkit.mcp.mcp_tool_err("handled out-of-band")
+}
+
+priv fn encode_hb_tool_result(text: str, is_error: bool) -> str {
+    let w = std.json.Writer.with_capacity(text.len() + 64u64)
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.field_bool("isError", is_error)
+    w.end_object()
+    w.finish()
+}
+
+/// Handles one JSON-RPC line; `.None` for notifications and blank lines.
+pub fn handle_hollyblood_mcp_line(
+    server: bloodkit.mcp.McpServer, line: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    handle_mcp_with_schemas(server, [], line)
+}
+
+priv fn handle_mcp_with_schemas(
+    server: bloodkit.mcp.McpServer, schemas: [std.json.Doc], line: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    if line.trim().is_empty() { return .None }
+    let req = match bloodkit.mcp.parse_rpc_line_detailed(line) {
+        .Ok(r) => r
+        .Err(f) => {
+            if f.is_notification { return .None }
+            return .Some(bloodkit.mcp.encode_jsonrpc_error(f.id_raw, f.error.error_code, f.error.error_message))
+        }
+    }
+    if req.method != "tools/call" { return bloodkit.mcp.dispatch_rpc_line(server, line, hb_noop_handler) }
+    if !req.has_id { return .None }
+    let argv = match checked_argv(server, schemas, req) {
+        .Ok(a) => a
+        .Err(e) => return .Some(argument_error(req.id_raw, e))
+    }
+    let (code, body) = run_cli(argv.view_of())
+    .Some(bloodkit.mcp.encode_jsonrpc_result(req.id_raw, encode_hb_tool_result(body, code != 0u8)))
+}
+
+priv fn hb_mcp_write_line(resp: str) needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(resp.len() + 1u64)
+    buf.push_str(resp)
+    buf.push_byte('\n')
+    let _ = try std.sys.Stdio.write_out(buf.view_of())
+}
+
+/// Blocking stdio loop for `hollyblood mcp` (one JSON-RPC message per line until EOF).
+pub fn run_hollyblood_mcp_stdio() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    let server = build_hollyblood_mcp_server()
+    let schemas = mcp_schemas(server)
+    let reader = std.io.StdinLineReader.new(std.io.Options {})
+    loop {
+        let next = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { .. } => break
+            std.Malformed { .. } => {
+                hb_mcp_write_line(bloodkit.mcp.encode_jsonrpc_error("null", -32700i64, "Invalid UTF-8 in JSON-RPC frame"))
+                continue
+            }
+            std.io.TooLong { .. } => {
+                hb_mcp_write_line(bloodkit.mcp.encode_jsonrpc_error("null", -32700i64, "JSON-RPC line exceeds max_line_bytes"))
+                break
+            }
+        }
+        match next {
+            .None => break
+            .Some(line) => {
+                let reply = if schemas.is_empty() {
+                    // A broken registry entry must not disable validation on other tools.
+                    handle_hollyblood_mcp_line(server, line)
+                } else {
+                    handle_mcp_with_schemas(server, schemas.view_of(), line)
+                }
+                if reply is .Some(resp) { hb_mcp_write_line(resp) }
+            }
+        }
+    }
+}

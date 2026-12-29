@@ -1,0 +1,206 @@
+/// Headless JSON CLI subcommands for `hollyblood motion`.
+namespace hollyblood.cli
+
+@derive(std.Json, Eq, Show)
+pub struct MotionTemplatesPayload {
+    pub ok: bool = true
+    pub templates: Vec<str> = []
+    pub plate_templates: Vec<str> = []
+    pub vendor: hollyblood.motion.BloodshotVendorInfo = hollyblood.motion.BloodshotVendorInfo {}
+}
+
+priv fn build_motion_spec_from_flags(args: [str]) -> Result<hollyblood.motion.MotionSceneSpec, str> needs { std.sys.Fs } {
+    let spec_path = flag_str(args, "--spec", "")
+    if !spec_path.is_empty() {
+        let raw = read_safe_text_file(spec_path, "motion_spec")?
+        return hollyblood.motion.parse_motion_spec_json(raw)
+    }
+    let width = flag_u32(args, "--width", 1280u32)?
+    let height = flag_u32(args, "--height", 720u32)?
+    let fps = flag_u32(args, "--fps", 30u32)?
+    let duration_ms = flag_u64(args, "--duration-ms", 2000u64)?
+    let seed = flag_u64(args, "--seed", 42u64)?
+    let orbit = flag_f64(args, "--orbit-deg", 36.0)?
+    .Ok(hollyblood.motion.MotionSceneSpec {
+        template: flag_str(args, "--template", "animated_title"),
+        title: flag_str(args, "--title", "HOLLYBLOOD"),
+        subtitle: flag_str(args, "--subtitle", "HEADLESS MOTION ENGINE"),
+        badge: flag_str(args, "--badge", "LIVE"),
+        accent_hex: flag_str(args, "--accent", "#FF3B5C"),
+        bg_hex: flag_str(args, "--bg", "#0B0F1A"),
+        fg_hex: flag_str(args, "--fg", "#F5F7FF"),
+        width: width,
+        height: height,
+        fps: fps,
+        duration_ms: duration_ms,
+        seed: seed,
+        camera_orbit_deg: orbit,
+    })
+}
+
+priv fn build_plate_spec_from_flags(args: [str]) -> Result<hollyblood.motion.PlateSpec, str> {
+    let width = flag_u32(args, "--width", 1280u32)?
+    let height = flag_u32(args, "--height", 720u32)?
+    let transparent = flag_bool(args, "--transparent")
+    .Ok(hollyblood.motion.PlateSpec {
+        template: flag_str(args, "--template", "title_card"),
+        title: flag_str(args, "--title", "HOLLYBLOOD"),
+        subtitle: flag_str(args, "--subtitle", "Editorial Motion Engine"),
+        badge: flag_str(args, "--badge", "STUDIO"),
+        kicker: flag_str(args, "--kicker", "HEADLESS 2D + 3D"),
+        metric_value: flag_str(args, "--metric-value", "160ms"),
+        metric_label: flag_str(args, "--metric-label", "STRAIGHT-ALPHA PLATE"),
+        theme_preset: flag_str(args, "--theme", "obsidian"),
+        theme_mode: flag_str(args, "--mode", "dark"),
+        width: width,
+        height: height,
+        transparent_bg: transparent,
+        capture_backend: flag_str(args, "--capture", "auto"),
+    })
+}
+
+priv fn build_composition_from_flags(args: [str]) -> Result<hollyblood.motion.CompositionSpec, str> needs { std.sys.Fs } {
+    let spec_path = flag_str(args, "--spec", "")
+    if !spec_path.is_empty() {
+        let raw = read_safe_text_file(spec_path, "composition_spec")?
+        return load_anchored_composition(args, raw)
+    }
+    let width = flag_u32(args, "--width", 1280u32)?
+    let height = flag_u32(args, "--height", 720u32)?
+    let fps = flag_u32(args, "--fps", 30u32)?
+    let dur_frames = flag_u64(args, "--duration-frames", 45u64)?
+    let title = flag_str(args, "--title", "HOLLYBLOOD")
+    let subtitle = flag_str(args, "--subtitle", "Remotion-grade headless video")
+    let badge = flag_str(args, "--badge", "COMPOSE")
+    .Ok(hollyblood.motion.default_editorial_composition(title, subtitle, badge, width, height, fps, dur_frames))
+}
+
+priv fn cmd_motion_templates() -> (u8, str) {
+    let payload = MotionTemplatesPayload {
+        ok: true,
+        templates: hollyblood.motion.list_motion_templates(),
+        plate_templates: hollyblood.motion.list_plate_templates(),
+        vendor: hollyblood.motion.bloodshot_vendor_info(),
+    }
+    (0u8, std.json.encode(payload))
+}
+
+priv fn cmd_motion_fonts() -> (u8, str) needs { std.sys.Fs, std.sys.Env } {
+    let inv = hollyblood.motion.discover_system_fonts()
+    (0u8, std.json.encode(inv))
+}
+
+priv fn cmd_motion_frame(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Clock } {
+    let out_png = flag_str(args, "--out", "")
+    if out_png.is_empty() {
+        return err_json("missing_out", "usage: hollyblood motion frame --out <png_path> [--spec <json> | --template <name> ...]")
+    }
+    let spec = match build_motion_spec_from_flags(args) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_motion_spec", e)
+    }
+    let frame_idx = match flag_u64(args, "--frame", 0u64) {
+        .Ok(v) => v
+        .Err(e) => return err_json("bad_flag", e)
+    }
+    match hollyblood.motion.render_frame_png(spec, frame_idx, out_png) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("motion_frame_failed", e)
+    }
+}
+
+priv fn cmd_motion_render(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out_mp4 = flag_str(args, "--out", "")
+    if out_mp4.is_empty() {
+        return err_json("missing_out", "usage: hollyblood motion render --out <mp4_path> [--spec <json> | --template <name> ...] [--draft]")
+    }
+    let spec = match build_motion_spec_from_flags(args) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_motion_spec", e)
+    }
+    let quality = hollyblood.core.render_quality_from_flag(flag_bool(args, "--draft"))
+    match hollyblood.motion.render_motion_mp4_quality(spec, out_mp4, quality) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("motion_render_failed", e)
+    }
+}
+
+priv fn cmd_motion_plate(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out_png = flag_str(args, "--out", "")
+    if out_png.is_empty() {
+        return err_json("missing_out", "usage: hollyblood motion plate --out <png> [--template title_card|lower_third_card|metric_callout|code_card|split_hero] [--theme obsidian|paper|forest] [--mode dark|light] [--transparent]")
+    }
+    let spec = match build_plate_spec_from_flags(args) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_plate_spec", e)
+    }
+    if flag_bool(args, "--fit") {
+        let fit = match hollyblood.motion.parse_text_fit_mode(flag_str(args, "--fit", "shrink")) {
+            .Ok(m) => m
+            .Err(e) => return err_json("bad_fit", e)
+        }
+        return match hollyblood.motion.render_fitted_plate_png(spec, fit, out_png) {
+            .Ok(res) => (0u8, std.json.encode(res))
+            .Err(e) => err_json("plate_fit_failed", e)
+        }
+    }
+    match hollyblood.motion.render_plate_png(spec, out_png) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("motion_plate_failed", e)
+    }
+}
+
+priv fn cmd_motion_compose(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let out_path = flag_str(args, "--out", "")
+    if out_path.is_empty() {
+        return err_json("missing_out", "usage: hollyblood motion compose --out <mp4|png> [--spec <json>] [--frame <n>] [--title ...] [--subtitle ...]")
+    }
+    let comp = match build_composition_from_flags(args) {
+        .Ok(c) => c
+        .Err(e) => return err_json("bad_composition_spec", e)
+    }
+    let lower_out = hollyblood.core.ascii_lower_trim(out_path)
+    let has_frame_flag = !flag_str(args, "--frame", "").is_empty()
+    if lower_out.ends_with(".png") || has_frame_flag {
+        let frame_idx = match flag_u64(args, "--frame", 0u64) {
+            .Ok(v) => v
+            .Err(e) => return err_json("bad_flag", e)
+        }
+        return match hollyblood.motion.render_composition_frame_png(comp, frame_idx, out_path) {
+            .Ok(res) => (0u8, std.json.encode(res))
+            .Err(e) => err_json("motion_compose_frame_failed", e)
+        }
+    }
+    let cache_dir = flag_str(args, "--cache-dir", "")
+    if !cache_dir.is_empty() {
+        return match render_cached_segments(comp, cache_dir, out_path) {
+            .Ok(result) => (0u8, std.json.encode(result))
+            .Err(e) => err_json("motion_segment_failed", e)
+        }
+    }
+    match hollyblood.motion.render_composition_mp4(comp, out_path) {
+        .Ok(res) => (0u8, std.json.encode(res))
+        .Err(e) => err_json("motion_compose_failed", e)
+    }
+}
+
+pub fn dispatch_motion(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if args.is_empty() {
+        return err_json("missing_subcommand", "usage: hollyblood motion <templates|fonts|frame|render|render-range|shards|plate|compose|demo|component>")
+    }
+    let sub = hollyblood.core.ascii_lower_trim(args[0u64])
+    let rest = slice_args(args, 1u64)
+    match sub {
+        "templates" => cmd_motion_templates()
+        "fonts" => cmd_motion_fonts()
+        "component" => cmd_component(rest.view_of())
+        "demo" => cmd_motion_demo(rest.view_of())
+        "frame" => cmd_motion_frame(rest.view_of())
+        "render" => cmd_motion_render(rest.view_of())
+        "render-range" | "render_range" => cmd_motion_render_range(rest.view_of())
+        "shards" => cmd_motion_shards(rest.view_of())
+        "plate" => cmd_motion_plate(rest.view_of())
+        "compose" => cmd_motion_compose(rest.view_of())
+        _ => err_json("unknown_subcommand", "unknown motion subcommand: ${args[0u64]}")
+    }
+}

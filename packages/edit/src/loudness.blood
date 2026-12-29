@@ -1,0 +1,514 @@
+namespace hollyblood.edit
+
+pub const TARGET_LUFS: f64 = -14.0
+pub const MIN_LUFS: f64 = -15.0
+pub const MAX_LUFS: f64 = -13.0
+pub const MAX_TRUE_PEAK_DBTP: f64 = -1.5
+pub const TARGET_LRA: f64 = 11.0
+
+@derive(std.Json, Eq, Show)
+pub struct LoudnessReport {
+    pub input_i: f64
+    pub input_tp: f64
+    pub input_lra: f64
+    pub input_thresh: f64
+    pub target_offset: f64
+    pub in_range: bool
+}
+
+/// Target BS.1770 / EBU R128 loudness parameters for `loudnorm`.
+@derive(std.Json, Eq, Show)
+pub struct LoudnessTarget {
+    pub target_lufs: f64 = TARGET_LUFS
+    pub true_peak_dbtp: f64 = MAX_TRUE_PEAK_DBTP
+    pub lra: f64 = TARGET_LRA
+}
+
+/// First-pass FFmpeg `loudnorm=print_format=json` measurements preserved as exact decimal text
+/// so pass 2 receives FFmpeg's verbatim numbers without an `f64` round-trip.
+@derive(std.Json, Eq, Show)
+pub struct LoudnormText {
+    pub measured_i: str
+    pub measured_tp: str
+    pub measured_lra: str
+    pub measured_thresh: str
+    pub measured_offset: str
+}
+
+priv fn is_loudnorm_decimal_span(bs: [u8], lo: u64, hi: u64) -> bool {
+    let n = hi - lo
+    if n == 0u64 || n > 32u64 { return false }
+    let i = lo
+    if bs[i] == 45u8 || bs[i] == 43u8 { i += 1u64 }
+    let digits: u64 = 0u64
+    let dots: u64 = 0u64
+    while i < hi {
+        let b = bs[i]
+        if b >= 48u8 && b <= 57u8 {
+            digits += 1u64
+        } else if b == 46u8 {
+            dots += 1u64
+            if dots > 1u64 { return false }
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    digits > 0u64
+}
+
+/// Returns true when `s` is a finite plain decimal string (e.g. `"-27.61"`, `"0.03"`, `"11"`),
+/// rejecting empty strings, whitespace, `-inf`, `nan`, scientific notation, and filter metacharacters.
+pub fn is_loudnorm_decimal(s: str) -> bool {
+    let bs: [u8] = s
+    is_loudnorm_decimal_span(bs, 0u64, bs.len)
+}
+
+/// Returns true when integrated loudness is within `[-15.0, -13.0]` LUFS.
+pub fn is_lufs_in_range(lufs: f64) -> bool {
+    std.f64.is_finite(lufs) && lufs >= MIN_LUFS && lufs <= MAX_LUFS
+}
+
+/// Builds Pass-1 BS.1770 / EBU R128 `loudnorm` measurement filter expression.
+pub fn build_loudnorm_measure_filter(target_lufs: f64, true_peak_dbtp: f64, lra: f64) -> str {
+    "loudnorm=I=${target_lufs}:TP=${true_peak_dbtp}:LRA=${lra}:print_format=json"
+}
+
+/// Builds Pass-2 linear BS.1770 / EBU R128 `loudnorm` application filter expression.
+pub fn build_loudnorm_apply_filter(
+    target_lufs: f64,
+    true_peak_dbtp: f64,
+    lra: f64,
+    report: LoudnessReport,
+) -> str {
+    "loudnorm=I=${target_lufs}:TP=${true_peak_dbtp}:LRA=${lra}:measured_I=${report.input_i}:measured_TP=${report.input_tp}:measured_LRA=${report.input_lra}:measured_thresh=${report.input_thresh}:offset=${report.target_offset}:linear=true"
+}
+
+priv fn validate_loudnorm_text_field(name: str, val: str) -> Result<bool, str> {
+    if !is_loudnorm_decimal(val) {
+        return .Err("invalid loudnorm decimal for ${name}: ${val}")
+    }
+    .Ok(true)
+}
+
+priv const DEFAULT_LOUDNORM_APPLY_PREFIX: str = "loudnorm=I=-14.0:TP=-1.5:LRA=11.0:measured_I="
+
+priv fn push_loudnorm_apply_filter_text_into(
+    mut out: std.bytes.Bytes,
+    target: LoudnessTarget,
+    measured: LoudnormText,
+) -> Result<bool, str> {
+    let is_default = target.target_lufs == TARGET_LUFS
+        && target.true_peak_dbtp == MAX_TRUE_PEAK_DBTP
+        && target.lra == TARGET_LRA
+    if !is_default {
+        let _ = validate_loudnorm_params(target.target_lufs, target.true_peak_dbtp, target.lra)?
+    }
+    let _ = validate_loudnorm_text_field("measured_i", measured.measured_i)?
+    let _ = validate_loudnorm_text_field("measured_tp", measured.measured_tp)?
+    let _ = validate_loudnorm_text_field("measured_lra", measured.measured_lra)?
+    let _ = validate_loudnorm_text_field("measured_thresh", measured.measured_thresh)?
+    let _ = validate_loudnorm_text_field("measured_offset", measured.measured_offset)?
+    if is_default {
+        out.push_bytes(DEFAULT_LOUDNORM_APPLY_PREFIX)
+    } else {
+        out.push_bytes("loudnorm=I=${target.target_lufs}:TP=${target.true_peak_dbtp}:LRA=${target.lra}:measured_I=")
+    }
+    out.push_bytes(measured.measured_i)
+    out.push_bytes(":measured_TP=")
+    out.push_bytes(measured.measured_tp)
+    out.push_bytes(":measured_LRA=")
+    out.push_bytes(measured.measured_lra)
+    out.push_bytes(":measured_thresh=")
+    out.push_bytes(measured.measured_thresh)
+    out.push_bytes(":offset=")
+    out.push_bytes(measured.measured_offset)
+    out.push_bytes(":linear=true")
+    .Ok(true)
+}
+
+/// Builds Pass-2 linear BS.1770 / EBU R128 `loudnorm` filter passing FFmpeg's exact decimal text
+/// verbatim (no `f64` round-trip) after strict validation against non-numeric or hostile strings.
+pub fn build_loudnorm_apply_filter_text(
+    target: LoudnessTarget,
+    measured: LoudnormText,
+) -> Result<str, str> {
+    let cap = 144u64
+        + measured.measured_i.len()
+        + measured.measured_tp.len()
+        + measured.measured_lra.len()
+        + measured.measured_thresh.len()
+        + measured.measured_offset.len()
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let _ = push_loudnorm_apply_filter_text_into(mut out, target, measured)?
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn rfind_input_i(bs: [u8], end: u64) -> Option<u64> {
+    let nlen: u64 = 9u64
+    if end < nlen || end > bs.len { return .None }
+    let pos = end - nlen
+    while true {
+        if bs[pos + 6u64] == 95u8
+            && bs[pos] == 34u8
+            && bs[pos + 8u64] == 34u8
+            && bs[pos + 1u64] == 105u8
+            && bs[pos + 2u64] == 110u8
+            && bs[pos + 3u64] == 112u8
+            && bs[pos + 4u64] == 117u8
+            && bs[pos + 5u64] == 116u8
+            && bs[pos + 7u64] == 105u8
+        {
+            return .Some(pos)
+        }
+        if pos == 0u64 { break }
+        pos -= 1u64
+    }
+    .None
+}
+
+priv fn find_loudnorm_json_slice(stderr: str) -> Option<str> {
+    let bs: [u8] = stderr
+    let end = bs.len
+    while end > 0u64 && bs[end - 1u64] != '}' { end -= 1u64 }
+    if end == 0u64 { return .None }
+    let first_open = end
+    while first_open > 0u64 {
+        first_open -= 1u64
+        if bs[first_open] == '{' {
+            if span_contains_input_i(bs, first_open, end) {
+                return .Some(stderr[first_open..end].clone())
+            }
+            break
+        }
+    }
+    if first_open == 0u64 { return .None }
+    let .Some(hit) = rfind_input_i(bs, first_open) else { return .None }
+    let start = hit
+    while start > 0u64 {
+        start -= 1u64
+        if bs[start] == '{' {
+            return .Some(stderr[start..end].clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_json_str_f64(cur: std.json.Cursor, key: str) -> Result<f64, str> {
+    let raw_res = try cur.str_or(key, "")
+    let .Ok(raw) = raw_res else { return .Err("missing loudnorm field: ${key}") }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Err("empty loudnorm field: ${key}") }
+    let val = try { std.num.parse_f64(trimmed)? } catch { std.Malformed { .. } => return .Err("non-numeric loudnorm field ${key}: ${trimmed}") }
+    if !std.f64.is_finite(val) { return .Err("non-finite loudnorm field ${key}: ${trimmed}") }
+    .Ok(val)
+}
+
+@inline
+priv fn is_json_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn skip_json_ws(bs: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && is_json_ws(bs[i]) { i += 1u64 }
+    i
+}
+
+/// Scans a JSON string starting at `bs[pos] == '"'`, returning `(inner_lo, inner_hi, next_pos)`.
+priv fn scan_json_quoted(bs: [u8], pos: u64, end: u64) -> Option<(u64, u64, u64)> {
+    if pos >= end || bs[pos] != 34u8 { return .None }
+    let lo = pos + 1u64
+    let i = lo
+    while i < end {
+        let b = bs[i]
+        if b == 92u8 {
+            i += 2u64
+            continue
+        }
+        if b == 34u8 {
+            return .Some((lo, i, i + 1u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn span_contains_input_i(bs: [u8], lo: u64, hi: u64) -> bool {
+    let needle: [u8] = "\"input_i\""
+    let nlen = needle.len
+    if hi - lo < nlen { return false }
+    let limit = hi - nlen
+    let i = lo
+    while i <= limit {
+        if bs[i] == 34u8 && std.bytes.eq(bs[i..(i + nlen)], needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn trim_span(bs: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    let a = lo
+    let b = hi
+    while a < b && is_json_ws(bs[a]) { a += 1u64 }
+    while b > a && is_json_ws(bs[b - 1u64]) { b -= 1u64 }
+    (a, b)
+}
+
+priv fn skip_json_non_string_val(bs: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && bs[i] != 44u8 && bs[i] != 125u8 { i += 1u64 }
+    i
+}
+
+@inline
+priv fn match_loudnorm_key(bs: [u8], lo: u64, hi: u64) -> u8 {
+    let klen = hi - lo
+    if klen < 7u64 || klen > 13u64 { return 0u8 }
+    let first = bs[lo]
+    if first == 105u8 {
+        if klen == 7u64 && std.bytes.eq(bs[lo..hi], "input_i") { return 1u8 }
+        if klen == 8u64 && std.bytes.eq(bs[lo..hi], "input_tp") { return 2u8 }
+        if klen == 9u64 && std.bytes.eq(bs[lo..hi], "input_lra") { return 3u8 }
+        if klen == 12u64 && std.bytes.eq(bs[lo..hi], "input_thresh") { return 4u8 }
+        return 0u8
+    }
+    if first == 116u8 && klen == 13u64 && std.bytes.eq(bs[lo..hi], "target_offset") {
+        return 5u8
+    }
+    0u8
+}
+
+priv struct LoudnormSpans {
+    i_lo: u64 = 0u64
+    i_hi: u64 = 0u64
+    tp_lo: u64 = 0u64
+    tp_hi: u64 = 0u64
+    lra_lo: u64 = 0u64
+    lra_hi: u64 = 0u64
+    th_lo: u64 = 0u64
+    th_hi: u64 = 0u64
+    off_lo: u64 = 0u64
+    off_hi: u64 = 0u64
+}
+
+priv fn store_loudnorm_span(mut sp: LoudnormSpans, key_id: u8, lo: u64, hi: u64) -> u8 {
+    if key_id == 1u8 { sp.i_lo = lo; sp.i_hi = hi; return 1u8 }
+    if key_id == 2u8 { sp.tp_lo = lo; sp.tp_hi = hi; return 2u8 }
+    if key_id == 3u8 { sp.lra_lo = lo; sp.lra_hi = hi; return 4u8 }
+    if key_id == 4u8 { sp.th_lo = lo; sp.th_hi = hi; return 8u8 }
+    if key_id == 5u8 { sp.off_lo = lo; sp.off_hi = hi; return 16u8 }
+    0u8
+}
+
+priv fn scan_loudnorm_block_spans(bs: [u8], start: u64, end: u64) -> Result<LoudnormSpans, str> {
+    let sp = LoudnormSpans {}
+    let found_mask: u8 = 0u8
+    let pos = skip_json_ws(bs, start + 1u64, end)
+    while pos < end && bs[pos] != 125u8 {
+        let .Some((k_lo, k_hi, after_k)) = scan_json_quoted(bs, pos, end) else { break }
+        let colon = skip_json_ws(bs, after_k, end)
+        if colon >= end || bs[colon] != 58u8 { break }
+        let v_pos = skip_json_ws(bs, colon + 1u64, end)
+        let key_id = match_loudnorm_key(bs, k_lo, k_hi)
+        if v_pos < end && bs[v_pos] == 34u8 {
+            let .Some((v_lo, v_hi, after_v)) = scan_json_quoted(bs, v_pos, end) else { break }
+            if key_id > 0u8 {
+                let (t_lo, t_hi) = trim_span(bs, v_lo, v_hi)
+                if !is_loudnorm_decimal_span(bs, t_lo, t_hi) {
+                    return .Err("invalid loudnorm decimal value")
+                }
+                found_mask = found_mask | store_loudnorm_span(mut sp, key_id, t_lo, t_hi)
+                if found_mask == 31u8 { return .Ok(sp) }
+            }
+            pos = skip_json_ws(bs, after_v, end)
+        } else {
+            pos = skip_json_ws(bs, skip_json_non_string_val(bs, v_pos, end), end)
+        }
+        if pos < end && bs[pos] == 44u8 {
+            pos = skip_json_ws(bs, pos + 1u64, end)
+        }
+    }
+    if found_mask != 31u8 {
+        return .Err("missing required loudnorm json field")
+    }
+    .Ok(sp)
+}
+
+/// Extracts FFmpeg `loudnorm=print_format=json` measurements from stderr as exact decimal strings
+/// (no `f64` round-trip), rejecting missing, silent (`-inf`), non-finite, or hostile values.
+pub fn parse_loudnorm_text(stderr: str) -> Result<LoudnormText, str> {
+    let bs: [u8] = stderr
+    let end = bs.len
+    while end > 0u64 {
+        while end > 0u64 && bs[end - 1u64] != 125u8 { end -= 1u64 }
+        if end == 0u64 { break }
+        let start = end
+        while start > 0u64 && bs[start - 1u64] != 123u8 { start -= 1u64 }
+        if start == 0u64 { break }
+        let blk_start = start - 1u64
+        match scan_loudnorm_block_spans(bs, blk_start, end) {
+            .Ok(sp) => {
+                return .Ok(LoudnormText {
+                    measured_i: stderr[sp.i_lo..sp.i_hi].clone(),
+                    measured_tp: stderr[sp.tp_lo..sp.tp_hi].clone(),
+                    measured_lra: stderr[sp.lra_lo..sp.lra_hi].clone(),
+                    measured_thresh: stderr[sp.th_lo..sp.th_hi].clone(),
+                    measured_offset: stderr[sp.off_lo..sp.off_hi].clone(),
+                })
+            }
+            .Err(msg) => {
+                if span_contains_input_i(bs, blk_start, end) {
+                    return .Err(msg)
+                }
+            }
+        }
+        end = blk_start
+    }
+    .Err("loudnorm json block not found in ffmpeg stderr")
+}
+
+/// Extracts and parses the JSON measurement block emitted by FFmpeg `loudnorm=print_format=json`.
+pub fn parse_loudnorm_json(stderr: str) -> Result<LoudnessReport, str> {
+    let .Some(json_block) = find_loudnorm_json_slice(stderr) else {
+        return .Err("loudnorm json block not found in ffmpeg stderr")
+    }
+    let raw = std.bytes.of_str(json_block)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let input_i = parse_json_str_f64(cur, "input_i")?
+    let input_tp = parse_json_str_f64(cur, "input_tp")?
+    let input_lra = parse_json_str_f64(cur, "input_lra")?
+    let input_thresh = parse_json_str_f64(cur, "input_thresh")?
+    let target_offset = parse_json_str_f64(cur, "target_offset")?
+    .Ok(LoudnessReport {
+        input_i: input_i,
+        input_tp: input_tp,
+        input_lra: input_lra,
+        input_thresh: input_thresh,
+        target_offset: target_offset,
+        in_range: is_lufs_in_range(input_i),
+    })
+}
+
+priv fn validate_loudnorm_params(target_lufs: f64, true_peak_dbtp: f64, lra: f64) -> Result<bool, str> {
+    if !std.f64.is_finite(target_lufs) || target_lufs < -36.0 || target_lufs > -5.0 {
+        return .Err("target_lufs must be in [-36.0, -5.0]")
+    }
+    if !std.f64.is_finite(true_peak_dbtp) || true_peak_dbtp < -9.0 || true_peak_dbtp > 0.0 {
+        return .Err("true_peak_dbtp must be in [-9.0, 0.0]")
+    }
+    if !std.f64.is_finite(lra) || lra < 1.0 || lra > 20.0 {
+        return .Err("lra must be in [1.0, 20.0]")
+    }
+    .Ok(true)
+}
+
+priv fn measure_loudness_with_target(
+    media_path: str,
+    target_lufs: f64,
+    true_peak_dbtp: f64,
+    lra: f64,
+) -> Result<LoudnessReport, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !is_safe_media_path(media_path) { return .Err("unsafe media_path") }
+    if !fs_path_exists(media_path) { return .Err("media file not found: ${media_path}") }
+    let _ = validate_loudnorm_params(target_lufs, true_peak_dbtp, lra)?
+    let filter = build_loudnorm_measure_filter(target_lufs, true_peak_dbtp, lra)
+    let res = run_ffmpeg_with_script(
+        ["-hide_banner", "-nostats", "-i", media_path.clone(), "-vn"],
+        "-/filter:a",
+        filter,
+        ["-f", "null", "-"],
+        DEFAULT_FFMPEG_TIMEOUT_MS,
+    )
+    if !res.ok {
+        return .Err("ffmpeg loudness measure failed: ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    parse_loudnorm_json(res.stderr)
+}
+
+/// Measures BS.1770 / EBU R128 loudness via sandboxed FFmpeg and returns exact decimal text.
+pub fn measure_loudness_text(
+    media_path: str,
+    target: LoudnessTarget,
+) -> Result<LoudnormText, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !is_safe_media_path(media_path) { return .Err("unsafe media_path") }
+    if !fs_path_exists(media_path) { return .Err("media file not found: ${media_path}") }
+    let _ = validate_loudnorm_params(target.target_lufs, target.true_peak_dbtp, target.lra)?
+    let filter = build_loudnorm_measure_filter(target.target_lufs, target.true_peak_dbtp, target.lra)
+    let res = run_ffmpeg_with_script(
+        ["-hide_banner", "-nostats", "-i", media_path.clone(), "-vn"],
+        "-/filter:a",
+        filter,
+        ["-f", "null", "-"],
+        DEFAULT_FFMPEG_TIMEOUT_MS,
+    )
+    if !res.ok {
+        return .Err("ffmpeg loudness measure failed: ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    parse_loudnorm_text(res.stderr)
+}
+
+/// Measures BS.1770 / EBU R128 integrated loudness, true peak, and LRA via sandboxed FFmpeg.
+pub fn measure_loudness(
+    media_path: str,
+) -> Result<LoudnessReport, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    measure_loudness_with_target(media_path, TARGET_LUFS, MAX_TRUE_PEAK_DBTP, TARGET_LRA)
+}
+
+/// Builds a 2-pass linear `loudnorm` filter when measurement succeeds, or falls back to 1-pass
+/// when audio is silent or too short for BS.1770 integrated measurement.
+pub fn resolve_loudnorm_filter(
+    media_path: str,
+    target_lufs: f64,
+    true_peak_dbtp: f64,
+    lra: f64,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let measured = measure_loudness_with_target(media_path, target_lufs, true_peak_dbtp, lra)
+    if measured is .Ok(rep) {
+        if rep.input_i > -70.0 && rep.input_tp > -90.0 {
+            return build_loudnorm_apply_filter(target_lufs, true_peak_dbtp, lra, rep)
+        }
+    }
+    "loudnorm=I=${target_lufs}:TP=${true_peak_dbtp}:LRA=${lra}"
+}
+
+/// Normalizes audio loudness to `(target_lufs, true_peak_dbtp, lra)` using 2-pass BS.1770
+/// `loudnorm` (with automatic 1-pass fallback for silent/very short clips).
+pub fn normalize_loudness(
+    input_path: str,
+    output_path: str,
+    target_lufs: f64,
+    true_peak_dbtp: f64,
+    lra: f64,
+) -> Result<LoudnessReport, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !is_safe_media_path(input_path) || !is_safe_media_path(output_path) {
+        return .Err("unsafe path in normalize_loudness")
+    }
+    if input_path == output_path { return .Err("output_path must differ from input_path") }
+    if !fs_path_exists(input_path) { return .Err("input file not found: ${input_path}") }
+    let _ = validate_loudnorm_params(target_lufs, true_peak_dbtp, lra)?
+    let apply_filter = resolve_loudnorm_filter(input_path, target_lufs, true_peak_dbtp, lra)
+    let res = run_ffmpeg_with_script(
+        ["-y", "-loglevel", "error", "-i", input_path.clone()],
+        "-/filter:a",
+        apply_filter,
+        ["-c:v", "copy", "-c:a", "aac", "-ar", "48000", "-b:a", "192k", "-movflags", "+faststart", output_path.clone()],
+        DEFAULT_FFMPEG_TIMEOUT_MS,
+    )
+    if !res.ok {
+        return .Err("ffmpeg normalize_loudness failed: ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    match measure_loudness_with_target(output_path, target_lufs, true_peak_dbtp, lra) {
+        .Ok(post) => .Ok(post)
+        .Err(_) => .Ok(LoudnessReport {
+            input_i: target_lufs,
+            input_tp: true_peak_dbtp,
+            input_lra: lra,
+            input_thresh: -70.0,
+            target_offset: 0.0,
+            in_range: is_lufs_in_range(target_lufs),
+        })
+    }
+}

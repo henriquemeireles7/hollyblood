@@ -1,0 +1,451 @@
+namespace hollyblood.edit
+
+pub const TIMELINE_V2_SCHEMA_VERSION: str = "hollyblood.timeline.v2"
+pub const MAX_TIMELINE_V2_TRACKS: u64 = 16u64
+pub const MAX_TIMELINE_V2_CLIPS_PER_TRACK: u64 = 64u64
+pub const MAX_TIMELINE_V2_TOTAL_CLIPS: u64 = 128u64
+pub const MAX_TIMELINE_V2_DIM: u32 = 7680u32
+pub const MAX_TRANSITION_DURATION_MS: u64 = 60_000u64
+
+@derive(std.Json, Eq, Show)
+pub enum MatteMode {
+    None,
+    Luma,
+    Alpha,
+    InvertedLuma,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MatteSpec {
+    pub mode: str = "none"
+    pub source_path: str = ""
+    pub start_ms: u64 = 0u64
+    pub end_ms: u64 = 0u64
+    pub invert: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TransitionSpec {
+    pub kind: str = "none"
+    pub duration_ms: u64 = 0u64
+    pub audio_crossfade: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TrackClip {
+    pub id: str = ""
+    pub source_path: str
+    pub kind: str = "video"
+    pub timeline_start_ms: u64 = 0u64
+    pub source_start_ms: u64 = 0u64
+    pub source_end_ms: u64 = 0u64
+    pub duration_ms: u64 = 0u64
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub opacity: f64 = 1.0
+    pub fit_mode: str = "cover"
+    pub speed: f64 = 1.0
+    pub mute: bool = false
+    pub transition_in: TransitionSpec = TransitionSpec {}
+    pub matte: MatteSpec = MatteSpec {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VideoTrack {
+    pub id: str = ""
+    pub z_index: i32 = 0i32
+    pub clips: Vec<TrackClip> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TimelineV2Spec {
+    pub schema_version: str = "hollyblood.timeline.v2"
+    pub id: str = ""
+    pub title: str = ""
+    pub width: u32 = 1080u32
+    pub height: u32 = 1920u32
+    pub fps: u32 = 30u32
+    pub tracks: Vec<VideoTrack> = []
+    pub audio_layers: Vec<AudioLayer> = []
+    pub captions: CaptionTrackSpec = CaptionTrackSpec {}
+    pub export: ExportSpec
+    pub emit_progress_ndjson: bool = false
+}
+
+/// Parses a matte mode string (`none`, `luma`, `alpha`, `inverted_luma`).
+pub fn parse_matte_mode(raw: str) -> Result<MatteMode, str> {
+    let norm = hollyblood.core.ascii_lower_trim(raw)
+    match norm {
+        "" | "none" => .Ok(.None)
+        "luma" => .Ok(.Luma)
+        "alpha" => .Ok(.Alpha)
+        "inverted_luma" | "invertedluma" | "inverted-luma" => .Ok(.InvertedLuma)
+        _ => .Err("unsupported matte mode: ${raw}")
+    }
+}
+
+/// Normalizes and validates a `TransitionSpec.kind` string.
+pub fn parse_transition_kind(raw: str) -> Result<str, str> {
+    let norm = hollyblood.core.ascii_lower_trim(raw)
+    match norm {
+        "" | "none" => .Ok("none")
+        "fade" => .Ok("fade")
+        "dissolve" => .Ok("dissolve")
+        "wipeleft" => .Ok("wipeleft")
+        "wiperight" => .Ok("wiperight")
+        "slideleft" => .Ok("slideleft")
+        "slideright" => .Ok("slideright")
+        "fadeblack" => .Ok("fadeblack")
+        _ => .Err("unsupported transition kind: ${raw}")
+    }
+}
+
+priv fn is_valid_clip_kind(raw: str) -> bool {
+    let norm = hollyblood.core.ascii_lower_trim(raw)
+    norm == "video" || norm == "image" || norm == "plate"
+}
+
+priv fn is_valid_fit_mode(raw: str) -> bool {
+    let norm = hollyblood.core.ascii_lower_trim(raw)
+    norm == "cover" || norm == "contain" || norm == "fill"
+}
+
+priv fn is_valid_v2_x264_preset(p: str) -> bool {
+    p == "ultrafast" || p == "superfast" || p == "veryfast" || p == "faster"
+        || p == "fast" || p == "medium" || p == "slow" || p == "slower" || p == "veryslow"
+}
+
+/// Returns the known effective duration of a `TrackClip` in milliseconds, or `0` if unspecified.
+pub fn track_clip_known_duration_ms(c: TrackClip) -> u64 {
+    if c.duration_ms > 0u64 {
+        return c.duration_ms
+    }
+    if c.source_end_ms > c.source_start_ms {
+        let raw_dur = c.source_end_ms - c.source_start_ms
+        if c.speed > 0.0 && std.f64.is_finite(c.speed) {
+            let scaled = std.f64.round(raw_dur.to_f64() / c.speed).to_u64()
+            return if scaled == 0u64 { 1u64 } else { scaled }
+        }
+        return raw_dur
+    }
+    0u64
+}
+
+priv fn validate_matte_spec(m: MatteSpec) -> Result<bool, str> {
+    let mode = parse_matte_mode(m.mode)?
+    if mode == .None {
+        return .Ok(true)
+    }
+    if !is_safe_media_path(m.source_path) {
+        return .Err("unsafe matte source_path: ${m.source_path}")
+    }
+    if m.end_ms > 0u64 && m.end_ms <= m.start_ms {
+        return .Err("matte end_ms must exceed start_ms")
+    }
+    .Ok(true)
+}
+
+priv fn validate_transition_spec(tr: TransitionSpec, clip_dur_ms: u64) -> Result<bool, str> {
+    let kind = parse_transition_kind(tr.kind)?
+    if kind == "none" || tr.duration_ms == 0u64 {
+        return .Ok(true)
+    }
+    if tr.duration_ms > MAX_TRANSITION_DURATION_MS {
+        return .Err("transition duration_ms exceeds max cap (${MAX_TRANSITION_DURATION_MS})")
+    }
+    if clip_dur_ms > 0u64 && tr.duration_ms >= clip_dur_ms {
+        return .Err("transition duration_ms (${tr.duration_ms}) must be less than clip duration (${clip_dur_ms})")
+    }
+    .Ok(true)
+}
+
+priv fn validate_track_clip_scalars(c: TrackClip) -> Result<bool, str> {
+    if !is_safe_media_path(c.source_path) {
+        return .Err("unsafe clip source_path: ${c.source_path}")
+    }
+    if !is_valid_clip_kind(c.kind) {
+        return .Err("unsupported clip kind: ${c.kind}")
+    }
+    if !is_valid_fit_mode(c.fit_mode) {
+        return .Err("unsupported clip fit_mode: ${c.fit_mode}")
+    }
+    if c.source_end_ms > 0u64 && c.source_end_ms <= c.source_start_ms {
+        return .Err("clip source_end_ms must exceed source_start_ms")
+    }
+    if c.width > MAX_TIMELINE_V2_DIM || c.height > MAX_TIMELINE_V2_DIM {
+        return .Err("clip dimensions exceed max ${MAX_TIMELINE_V2_DIM}")
+    }
+    .Ok(true)
+}
+
+priv fn validate_track_clip_rates(c: TrackClip) -> Result<bool, str> {
+    if !std.f64.is_finite(c.speed) || c.speed <= 0.0 || c.speed > 8.0 {
+        return .Err("clip speed must be in (0.0, 8.0]")
+    }
+    if !std.f64.is_finite(c.opacity) || c.opacity < 0.0 || c.opacity > 1.0 {
+        return .Err("clip opacity must be finite and in [0.0, 1.0]")
+    }
+    .Ok(true)
+}
+
+priv fn validate_track_clip(c: TrackClip) -> Result<bool, str> {
+    let _ = validate_track_clip_scalars(c)?
+    let _ = validate_track_clip_rates(c)?
+    let known_dur = track_clip_known_duration_ms(c)
+    let _ = validate_transition_spec(c.transition_in, known_dur)?
+    validate_matte_spec(c.matte)
+}
+
+priv fn validate_tracks_v2(tracks: [VideoTrack]) -> Result<bool, str> {
+    if tracks.is_empty() {
+        return .Err("timeline v2 must contain at least one track")
+    }
+    if tracks.len > MAX_TIMELINE_V2_TRACKS {
+        return .Err("track count (${tracks.len}) exceeds max cap (${MAX_TIMELINE_V2_TRACKS})")
+    }
+    let total_clips: u64 = 0u64
+    for t in tracks {
+        if t.clips.len() > MAX_TIMELINE_V2_CLIPS_PER_TRACK {
+            return .Err("track clip count (${t.clips.len()}) exceeds max cap (${MAX_TIMELINE_V2_CLIPS_PER_TRACK})")
+        }
+        total_clips += t.clips.len()
+        if total_clips > MAX_TIMELINE_V2_TOTAL_CLIPS {
+            return .Err("total clip count exceeds max cap (${MAX_TIMELINE_V2_TOTAL_CLIPS})")
+        }
+        for c in t.clips {
+            let _ = validate_track_clip(c)?
+        }
+    }
+    if total_clips == 0u64 {
+        return .Err("timeline v2 must contain at least one clip")
+    }
+    .Ok(true)
+}
+
+priv fn validate_v2_canvas(spec: TimelineV2Spec) -> Result<bool, str> {
+    if spec.schema_version != TIMELINE_V2_SCHEMA_VERSION {
+        return .Err("unsupported timeline v2 schema_version: ${spec.schema_version}")
+    }
+    if spec.width < 2u32 || spec.width > MAX_TIMELINE_V2_DIM || (spec.width % 2u32) != 0u32 {
+        return .Err("timeline v2 width must be even and in [2, ${MAX_TIMELINE_V2_DIM}]")
+    }
+    if spec.height < 2u32 || spec.height > MAX_TIMELINE_V2_DIM || (spec.height % 2u32) != 0u32 {
+        return .Err("timeline v2 height must be even and in [2, ${MAX_TIMELINE_V2_DIM}]")
+    }
+    if spec.fps == 0u32 || spec.fps > 120u32 {
+        return .Err("timeline v2 fps must be in 1..=120")
+    }
+    .Ok(true)
+}
+
+priv fn check_f64_range(v: f64, lo: f64, hi: f64, label: str) -> Result<bool, str> {
+    if !std.f64.is_finite(v) || v < lo || v > hi {
+        return .Err("${label} out of range [${lo}, ${hi}]")
+    }
+    .Ok(true)
+}
+
+priv fn validate_one_v2_audio_layer(layer: AudioLayer) -> Result<bool, str> {
+    if !is_safe_media_path(layer.source_path) {
+        return .Err("unsafe audio layer path: ${layer.source_path}")
+    }
+    check_f64_range(layer.gain_db, -60.0, 24.0, "audio layer gain_db")
+}
+
+priv fn validate_v2_audio_layers(layers: [AudioLayer]) -> Result<bool, str> {
+    if layers.len > MAX_AUDIO_LAYERS {
+        return .Err("audio layer count (${layers.len}) exceeds max cap (${MAX_AUDIO_LAYERS})")
+    }
+    for l in layers {
+        let _ = validate_one_v2_audio_layer(l)?
+    }
+    .Ok(true)
+}
+
+priv fn validate_v2_captions(caps: CaptionTrackSpec) -> Result<bool, str> {
+    if !caps.enabled { return .Ok(true) }
+    let _preset = parse_caption_preset(caps.preset)?
+    if !caps.ass_path.is_empty() && !is_safe_ffmpeg_filter_path(caps.ass_path) {
+        return .Err("unsafe captions ass_path")
+    }
+    if caps.words.len() > MAX_CAPTION_WORDS {
+        return .Err("caption word count exceeds max cap (${MAX_CAPTION_WORDS})")
+    }
+    if caps.ass_path.is_empty() && caps.words.is_empty() {
+        return .Err("enabled captions require either ass_path or non-empty words")
+    }
+    .Ok(true)
+}
+
+priv fn validate_v2_export_loudness(ex: ExportSpec) -> Result<bool, str> {
+    let _ = check_f64_range(ex.target_lufs, -36.0, -5.0, "target_lufs")?
+    let _ = check_f64_range(ex.true_peak_dbtp, -9.0, 0.0, "true_peak_dbtp")?
+    check_f64_range(ex.lra, 1.0, 20.0, "lra")
+}
+
+priv fn validate_v2_export_spec(ex: ExportSpec) -> Result<bool, str> {
+    if !is_safe_media_path(ex.output_path) {
+        return .Err("unsafe export output_path")
+    }
+    if ex.fps == 0u32 || ex.fps > 120u32 {
+        return .Err("export fps must be in 1..=120")
+    }
+    if ex.crf > 51u32 {
+        return .Err("export crf must be in 0..=51")
+    }
+    if !is_valid_v2_x264_preset(ex.preset) {
+        return .Err("unsupported encoder preset: ${ex.preset}")
+    }
+    if !ex.otel_log_path.is_empty() && !is_safe_media_path(ex.otel_log_path) {
+        return .Err("unsafe otel_log_path")
+    }
+    validate_v2_export_loudness(ex)
+}
+
+/// Validates a multi-track `TimelineV2Spec` before serialization or filtergraph compilation.
+pub fn validate_timeline_v2(spec: TimelineV2Spec) -> Result<bool, str> {
+    let _ = validate_v2_canvas(spec)?
+    let _ = validate_tracks_v2(spec.tracks.view_of())?
+    let _ = validate_v2_audio_layers(spec.audio_layers.view_of())?
+    let _ = validate_v2_captions(spec.captions)?
+    validate_v2_export_spec(spec.export)
+}
+
+/// Returns tracks stably sorted by ascending `z_index` (lowest z-index first = base track).
+pub fn sort_tracks_by_z_index(tracks: [VideoTrack]) -> Vec<VideoTrack> {
+    let out: Vec<VideoTrack> = Vec.with_capacity(tracks.len)
+    for t in tracks {
+        out.push(t.clone())
+    }
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = out[i].clone()
+        let j = i
+        while j > 0u64 && out[j - 1u64].z_index > key.z_index {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+/// Losslessly upgrades a `hollyblood.timeline.v1` spec into a single-track `TimelineV2Spec`.
+pub fn upgrade_timeline_v1_to_v2(v1: TimelineSpec) -> TimelineV2Spec {
+    let (w, h) = match ratio_dimensions(v1.export.aspect_ratio) {
+        .Ok(dims) => dims
+        .Err(_) => (1080u32, 1920u32)
+    }
+    let v2_clips: Vec<TrackClip> = Vec.with_capacity(v1.clips.len())
+    let cursor_ms: u64 = 0u64
+    for c in v1.clips {
+        let src_span = if c.end_ms > c.start_ms { c.end_ms - c.start_ms } else { 0u64 }
+        let eff_dur = if src_span > 0u64 && c.speed > 0.0 && std.f64.is_finite(c.speed) {
+            std.f64.round(src_span.to_f64() / c.speed).to_u64()
+        } else {
+            src_span
+        }
+        v2_clips.push(TrackClip {
+            id: c.id.clone(),
+            source_path: c.source_path.clone(),
+            kind: "video",
+            timeline_start_ms: cursor_ms,
+            source_start_ms: c.start_ms,
+            source_end_ms: c.end_ms,
+            duration_ms: eff_dur,
+            x: 0i32,
+            y: 0i32,
+            width: w,
+            height: h,
+            opacity: 1.0,
+            fit_mode: "cover",
+            speed: c.speed,
+            mute: c.mute,
+            transition_in: TransitionSpec {},
+            matte: MatteSpec {},
+        })
+        cursor_ms += eff_dur
+    }
+    let base_track = VideoTrack {
+        id: "base",
+        z_index: 0i32,
+        clips: v2_clips,
+    }
+    TimelineV2Spec {
+        schema_version: TIMELINE_V2_SCHEMA_VERSION,
+        id: v1.id.clone(),
+        title: v1.title.clone(),
+        width: w,
+        height: h,
+        fps: v1.export.fps,
+        tracks: [base_track],
+        audio_layers: v1.audio_layers.clone(),
+        captions: v1.captions.clone(),
+        export: v1.export.clone(),
+        emit_progress_ndjson: false,
+    }
+}
+
+/// Serializes a `TimelineV2Spec` to deterministic canonical JSON.
+pub fn timeline_v2_to_json(spec: TimelineV2Spec) -> str {
+    std.json.encode(spec)
+}
+
+/// Parses a `TimelineV2Spec` strictly from JSON.
+pub fn parse_timeline_v2_json(json: str) -> Result<TimelineV2Spec, str> {
+    let trimmed = json.trim()
+    if trimmed.is_empty() { return .Err("empty timeline v2 json") }
+    match try std.json.decode<TimelineV2Spec>(trimmed) {
+        .Ok(spec) => .Ok(spec)
+        .Err(_) => .Err("invalid timeline v2 json")
+    }
+}
+
+priv fn peek_schema_version_and_tracks(trimmed: str) -> (str, bool) {
+    let raw = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let sv = try { cur.str_or("schema_version", "")? } catch { std.json.Bad { .. } => "" }
+    let has_tracks = try {
+        cur.opt_field("tracks")?.is_some()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    (sv, has_tracks)
+}
+
+/// Returns true when the JSON document declares `hollyblood.timeline.v2` or a `tracks` array.
+pub fn is_timeline_v2_json(json: str) -> bool {
+    let trimmed = json.trim()
+    if trimmed.is_empty() { return false }
+    let (sv, has_tracks) = peek_schema_version_and_tracks(trimmed)
+    sv == TIMELINE_V2_SCHEMA_VERSION || (sv.is_empty() && has_tracks)
+}
+
+/// Parses either a `hollyblood.timeline.v2` JSON or a `hollyblood.timeline.v1` JSON
+/// (automatically upgrading v1 specs losslessly to `TimelineV2Spec`).
+pub fn parse_timeline_v2_or_v1_json(json: str) -> Result<TimelineV2Spec, str> {
+    let trimmed = json.trim()
+    if trimmed.is_empty() { return .Err("empty timeline json") }
+    let (sv, has_tracks) = peek_schema_version_and_tracks(trimmed)
+    if sv == TIMELINE_V2_SCHEMA_VERSION || (sv.is_empty() && has_tracks) {
+        return parse_timeline_v2_json(trimmed)
+    }
+    if sv == TIMELINE_SCHEMA_VERSION || sv.is_empty() {
+        let v1 = parse_timeline_json(trimmed)?
+        return .Ok(upgrade_timeline_v1_to_v2(v1))
+    }
+    .Err("unsupported timeline schema_version: ${sv}")
+}
+
+/// Returns a deterministic SHA-256 hex digest of the canonical `TimelineV2Spec` JSON.
+pub fn canonical_timeline_v2_hash(spec: TimelineV2Spec) -> Result<str, str> {
+    let _ = validate_timeline_v2(spec)?
+    let encoded = timeline_v2_to_json(spec)
+    let bs: [u8] = encoded
+    let digest = std.crypto.sha256(bs)
+    .Ok(bytes_to_hex(digest))
+}

@@ -1,0 +1,158 @@
+/// Bounded, whole-recording SDR inspection. Flash detection is a luminance heuristic,
+/// not a photosensitivity certification. Overlay bounds are supplied by the editor.
+namespace hollyblood.edit
+
+@derive(std.Json, Eq, Show)
+pub struct QaBox {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QaProfile {
+    pub aspect_ratio: str = ""
+    pub boxes: Vec<QaBox> = []
+    pub max_drift_ms: u64 = 80u64
+    pub freeze_ms: u64 = 1000u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UniversalQaReport {
+    pub ok: bool = false
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub frames: u64 = 0u64
+    pub black_frames: u64 = 0u64
+    pub longest_freeze_ms: u64 = 0u64
+    pub flash_transitions_per_second: u64 = 0u64
+    pub audio_state: str = "absent"
+    pub drift_ms: Option<u64> = .None
+    pub loudness: Option<LoudnessReport> = .None
+    pub boxes_checked: u64 = 0u64
+    pub failures: Vec<str> = []
+}
+
+priv fn check_geometry(mut r: UniversalQaReport, p: QaProfile) -> Result<bool, str> {
+    if r.width < 64u32 || r.height < 64u32 { r.failures.push("resolution") }
+    if p.aspect_ratio.is_empty() {
+        if !p.boxes.is_empty() { return .Err("safe-zone checks require aspect_ratio") }
+        return .Ok(true)
+    }
+    let z = platform_safe_zone(p.aspect_ratio)?
+    if r.width != z.width || r.height != z.height { r.failures.push("platform_resolution") }
+    for b in p.boxes {
+        r.boxes_checked += 1u64
+        let x2 = b.x.to_u64() + b.width.to_u64()
+        let y2 = b.y.to_u64() + b.height.to_u64()
+        if b.width == 0u32 || b.height == 0u32 || b.x < z.safe_x || b.y < z.safe_y || x2 > (z.safe_x + z.safe_w).to_u64() || y2 > (z.safe_y + z.safe_h).to_u64() {
+            r.failures.push("safe_zone")
+            break
+        }
+    }
+    .Ok(true)
+}
+
+priv fn inspect_audio(mut r: UniversalQaReport, info: MediaProbeInfo, p: QaProfile, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !info.has_audio { return }
+    let a = info.audio_duration_ms
+    let v = info.video_duration_ms
+    if a == 0u64 || v == 0u64 {
+        r.failures.push("unknown_stream_duration")
+    } else {
+        let drift = if a > v { a - v } else { v - a }
+        r.drift_ms = .Some(drift)
+        if drift > p.max_drift_ms { r.failures.push("av_drift") }
+    }
+    match measure_loudness(path) {
+        .Err(_) => {
+            r.audio_state = "unmeasurable"
+            r.failures.push("unknown_loudness")
+        }
+        .Ok(l) => {
+            r.audio_state = "measured"
+            if !l.in_range { r.failures.push("loudness") }
+            if l.input_tp > MAX_TRUE_PEAK_DBTP { r.failures.push("true_peak") }
+            r.loudness = .Some(l)
+        }
+    }
+}
+
+priv const QA_PIXELS: u64 = 576u64
+priv const QA_MAX_FRAMES: u64 = 108000u64
+
+priv fn frame_stats(data: [u8], offset: u64) -> (f64, u64) {
+    let luma = 0u64
+    let change = 0u64
+    for i in offset..offset + QA_PIXELS {
+        let v = data[i].to_u64()
+        luma += v
+        if offset > 0u64 {
+            let prev = data[i-QA_PIXELS].to_u64()
+            change += if v > prev { v - prev } else { prev - v }
+        }
+    }
+    (luma.to_f64() / (QA_PIXELS.to_f64() * 255.0), change)
+}
+
+/// Track alternating large luminance changes in a sliding one-second window.
+priv fn flash_density(means: [f64], fps: f64) -> u64 {
+    let times: Vec<u64> = []
+    let first = 0u64
+    let peak = 0u64
+    let direction = 0i32
+    for i in 1u64..means.len {
+        let diff = means[i] - means[i-1u64]
+        if diff.abs() < 0.20 || std.num.min<f64>(means[i], means[i-1u64]) >= 0.8 { continue }
+        let sign = if diff > 0.0 { 1i32 } else { -1i32 }
+        if sign == direction { continue }
+        direction = sign
+        times.push(i)
+        while (i - times[first]).to_f64() >= fps { first += 1u64 }
+        peak = std.num.max<u64>(peak, times.len() - first)
+    }
+    peak
+}
+
+pub fn inspect_gray_frames(data: [u8], fps: f64, freeze_ms: u64) -> Result<UniversalQaReport, str> {
+    if !(fps >= 1.0 && fps <= 240.0) { return .Err("invalid video frame rate") }
+    let n = data.len / QA_PIXELS
+    if n == 0u64 || n > QA_MAX_FRAMES || data.len % QA_PIXELS != 0u64 { return .Err("empty, oversized or incomplete frame data") }
+    let r = UniversalQaReport { frames: n }
+    let run = 0u64
+    let longest = 0u64
+    let means: Vec<f64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let (mean, diff) = frame_stats(data, i * QA_PIXELS)
+        means.push(mean)
+        if mean < 0.025 { r.black_frames += 1u64 }
+        run = if i > 0u64 && diff < QA_PIXELS / 8u64 { run + 1u64 } else { 0u64 }
+        longest = std.num.max<u64>(run, longest)
+    }
+    r.longest_freeze_ms = std.f64.round(longest.to_f64() * 1000.0 / fps).to_u64()
+    r.flash_transitions_per_second = flash_density(means.view_of(), fps)
+    if r.black_frames > 0u64 { r.failures.push("black_frame") }
+    if r.longest_freeze_ms >= freeze_ms { r.failures.push("frozen_video") }
+    if r.flash_transitions_per_second > 6u64 { r.failures.push("flash_risk") }
+    r.ok = r.failures.is_empty()
+    .Ok(r)
+}
+
+pub fn universal_qa(path: str, p: QaProfile) -> Result<UniversalQaReport, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if p.boxes.len() > 1024u64 || p.freeze_ms == 0u64 { return .Err("invalid QA profile") }
+    let info = probe_media_info(path)?
+    if !info.has_video || info.fps <= 0.0 { return .Err("video stream with frame rate required") }
+    let tmp = make_temp_file_path("audit", "gray")?
+    defer { cleanup_temp_file(tmp) }
+    let decoded = run_ffmpeg_args(["-y", "-v", "error", "-xerror", "-i", path.clone(), "-map", "0:v:0", "-an", "-vf", "scale=32:18:flags=area", "-fps_mode", "passthrough", "-frames:v", "${QA_MAX_FRAMES+1u64}", "-pix_fmt", "gray", "-f", "rawvideo", tmp.clone()], DEFAULT_FFMPEG_TIMEOUT_MS)
+    if !decoded.ok { return .Err("failed to decode video: ${decoded.stderr} ${decoded.blocked_reason}") }
+    let .Ok(data) = try std.sys.Fs.read(tmp) else { return .Err("failed to read QA samples") }
+    let r = inspect_gray_frames(data.view_of(), info.fps, p.freeze_ms)?
+    r.width = info.width
+    r.height = info.height
+    let _ = check_geometry(mut r, p)?
+    inspect_audio(mut r, info, p, path)
+    r.ok = r.failures.is_empty()
+    .Ok(r)
+}

@@ -1,0 +1,41 @@
+/// Headless custom-mesh scene rendering and picture-health checks.
+namespace hollyblood.cli
+
+priv fn scene_cmd(args: [str], qa: bool) -> Result<(u8, str), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let path = flag_str(args, "--spec", "")
+    if path.is_empty() { return .Err("usage: film scene --spec scene.json --out film.mp4 [--workers 1..4]") }
+    let raw = read_safe_text_file(path, "scene3d")?
+    let parsed = try std.json.decode<hollyblood.motion.Scene3DSpec>(raw)
+    let .Ok(spec) = parsed else { return .Err("invalid Scene3D JSON") }
+    let frames = hollyblood.motion.validate_scene3d(spec)?
+    if qa {
+        let samples = flag_u64(args, "--samples", 5u64)?
+        let report = hollyblood.motion.scene_qa(spec, samples)?
+        let code = if report.passed { 0u8 } else { 1u8 }
+        return .Ok((code, std.json.encode(report)))
+    }
+    if flag_bool(args, "--measure") {
+        let samples = flag_u64(args, "--samples", 24u64)?
+        let metrics = hollyblood.motion.measure_scene3d(spec, samples)?
+        return .Ok((0u8, std.json.encode(metrics)))
+    }
+    let start = flag_u64(args, "--start", 0u64)?
+    let end = flag_u64(args, "--end", frames)?
+    let workers = flag_u64(args, "--workers", 1u64)?
+    let output = flag_str(args, "--out", "")
+    if workers == 0u64 || workers > 4u64 { return .Err("workers must be in 1..4") }
+    let rendered = if start == 0u64 && end == frames {
+        hollyblood.motion.render_scene3d(spec, workers, output)?
+    } else {
+        if workers > 1u64 { return .Err("explicit frame range requires one worker") }
+        hollyblood.motion.render_scene_range(spec, start, end, output)?
+    }
+    .Ok((0u8, std.json.encode(rendered)))
+}
+
+pub fn cmd_scene(args: [str], qa: bool) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match scene_cmd(args, qa) {
+        .Ok(result) => result
+        .Err(reason) => err_json("scene3d_failed", reason)
+    }
+}

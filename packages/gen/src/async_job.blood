@@ -1,0 +1,227 @@
+/// Explicit async submit/poll state machine and response parsers for fal.ai, Runway, Kling, and Google LROs.
+namespace hollyblood.gen
+
+const MAX_BACKOFF_SHIFT: u32 = 16u32
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum AsyncJobState {
+    Queued,
+    InProgress,
+    Completed,
+    Failed,
+    TimedOut,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LiveJobHandle {
+    pub job_id: str
+    pub provider: str
+    pub status_url: str
+    pub response_url: str
+    pub state: str
+    pub attempts: u32
+    pub asset_url: str
+    pub error: str
+}
+
+/// Returns the canonical lowercase string name for an `AsyncJobState`.
+pub fn async_job_state_name(state: AsyncJobState) -> str {
+    match state {
+        .Queued => "queued"
+        .InProgress => "in_progress"
+        .Completed => "completed"
+        .Failed => "failed"
+        .TimedOut => "timed_out"
+    }
+}
+
+priv fn json_get_str(v: std.json.Value, key: str) -> str {
+    let field = try v.get(key)
+    let .Ok(val) = field else { return "" }
+    match val.as_str() {
+        .Some(s) => s.trim().clone()
+        .None => ""
+    }
+}
+
+priv fn json_get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    let field = try v.get(key)
+    let .Ok(val) = field else { return .None }
+    val.as_bool()
+}
+
+priv fn json_first_str(v: std.json.Value, keys: [str]) -> str {
+    for k in keys {
+        let s = json_get_str(v, k)
+        if !s.is_empty() { return s }
+    }
+    ""
+}
+
+priv fn json_nested_url(v: std.json.Value, obj_key: str, url_key: str) -> str {
+    let sub = try v.get(obj_key)
+    let .Ok(obj) = sub else { return "" }
+    json_get_str(obj, url_key)
+}
+
+priv fn json_first_elem_url(v: std.json.Value, list_key: str, url_key: str) -> str {
+    let sub = try v.get(list_key)
+    let .Ok(arr) = sub else { return "" }
+    let first = try arr.at(0u64)
+    let .Ok(elem) = first else { return "" }
+    if elem.as_str() is .Some(direct) {
+        let trimmed = direct.trim()
+        if !trimmed.is_empty() { return trimmed.clone() }
+    }
+    json_get_str(elem, url_key)
+}
+
+priv fn extract_direct_asset_url(v: std.json.Value) -> str {
+    let top = json_first_str(v, ["url", "asset_url", "output_url", "video_url", "image_url", "audio_url"])
+    if !top.is_empty() { return top }
+    let u_img = json_first_elem_url(v, "images", "url")
+    if !u_img.is_empty() { return u_img }
+    let u_vid = json_nested_url(v, "video", "url")
+    if !u_vid.is_empty() { return u_vid }
+    let u_aud = json_nested_url(v, "audio", "url")
+    if !u_aud.is_empty() { return u_aud }
+    let u_af = json_nested_url(v, "audio_file", "url")
+    if !u_af.is_empty() { return u_af }
+    let u_data = json_first_elem_url(v, "data", "url")
+    if !u_data.is_empty() { return u_data }
+    let u_out = json_first_elem_url(v, "output", "url")
+    if !u_out.is_empty() { return u_out }
+    let u_out_obj = json_nested_url(v, "output", "url")
+    if !u_out_obj.is_empty() { return u_out_obj }
+    json_nested_url(v, "result", "sample")
+}
+
+/// Extracts the generated media asset URL from common provider JSON response schemas.
+pub fn extract_asset_url_from_json(v: std.json.Value) -> str {
+    let direct = extract_direct_asset_url(v)
+    if !direct.is_empty() { return direct }
+    if (try v.get("response")) is .Ok(resp) {
+        let from_resp = extract_direct_asset_url(resp)
+        if !from_resp.is_empty() { return from_resp }
+    }
+    if (try v.get("result")) is .Ok(res) {
+        let from_res = extract_direct_asset_url(res)
+        if !from_res.is_empty() { return from_res }
+    }
+    ""
+}
+
+/// Extracts an inline base64-encoded media payload from provider JSON responses (e.g. OpenAI `b64_json`).
+pub fn extract_b64_from_json(v: std.json.Value) -> str {
+    let top = json_first_str(v, ["b64_json", "image_base64", "audio_base64", "bytesBase64Encoded"])
+    if !top.is_empty() { return top }
+    let from_data = json_first_elem_url(v, "data", "b64_json")
+    if !from_data.is_empty() { return from_data }
+    json_first_elem_url(v, "predictions", "bytesBase64Encoded")
+}
+
+priv fn extract_error_msg(v: std.json.Value, fallback: str) -> str {
+    let direct = json_first_str(v, ["error", "detail", "message", "failure", "task_status_msg"])
+    if !direct.is_empty() { return sanitize_output(direct) }
+    let nested = json_nested_url(v, "error", "message")
+    if !nested.is_empty() { return sanitize_output(nested) }
+    fallback.clone()
+}
+
+priv fn classify_status_token(raw: str) -> Option<AsyncJobState> {
+    let norm = hollyblood.core.ascii_lower_trim(raw)
+    if norm.is_empty() { return .None }
+    match norm {
+        "completed" | "succeeded" | "success" | "ready" | "done" => .Some(.Completed)
+        "failed" | "error" | "canceled" | "cancelled" | "rejected" => .Some(.Failed)
+        "in_progress" | "processing" | "running" | "starting" | "submitted" => .Some(.InProgress)
+        "in_queue" | "queued" | "pending" | "waiting" => .Some(.Queued)
+        "timed_out" | "timeout" => .Some(.TimedOut)
+        _ => .None
+    }
+}
+
+priv fn extract_submit_job_id(v: std.json.Value) -> str {
+    let top = json_first_str(v, ["request_id", "task_id", "id", "name", "job_id"])
+    if !top.is_empty() { return top }
+    if (try v.get("data")) is .Ok(d) {
+        return json_first_str(d, ["task_id", "id", "request_id"])
+    }
+    ""
+}
+
+/// Parses an async provider submit response (`fal.ai`, Runway, Kling, Google LRO) into a `LiveJobHandle`.
+pub fn parse_async_submit_response(provider: str, body: str) -> Result<LiveJobHandle, str> {
+    let parsed = try std.json.Value.parse(body)
+    let .Ok(val) = parsed else {
+        return .Err(sanitize_output("invalid async submit JSON from ${provider}"))
+    }
+    let job_id = extract_submit_job_id(val)
+    if job_id.is_empty() {
+        return .Err(sanitize_output("async submit response missing job id for ${provider}"))
+    }
+    let status_url = json_first_str(val, ["status_url", "polling_url"])
+    let response_url = json_first_str(val, ["response_url", "result_url"])
+    let asset_url = extract_asset_url_from_json(val)
+    let status_raw = json_first_str(val, ["status", "state", "task_status"])
+    let st: AsyncJobState = match classify_status_token(status_raw) {
+        .Some(s) => s
+        .None => if !asset_url.is_empty() { AsyncJobState.Completed } else { AsyncJobState.Queued }
+    }
+    .Ok(LiveJobHandle {
+        job_id: job_id,
+        provider: provider.clone(),
+        status_url: status_url,
+        response_url: response_url,
+        state: async_job_state_name(st),
+        attempts: 0u32,
+        asset_url: asset_url,
+        error: "",
+    })
+}
+
+priv fn extract_poll_status_raw(v: std.json.Value) -> str {
+    let top = json_first_str(v, ["status", "state", "task_status"])
+    if !top.is_empty() { return top }
+    json_nested_url(v, "data", "task_status")
+}
+
+/// Parses a provider async status poll response into `(AsyncJobState, asset_url, error_msg)`.
+pub fn parse_async_poll_response(provider: str, body: str) -> (AsyncJobState, str, str) {
+    let parsed = try std.json.Value.parse(body)
+    let .Ok(val) = parsed else {
+        return (.Failed, "", sanitize_output("invalid async poll JSON from ${provider}"))
+    }
+    let asset_url = extract_asset_url_from_json(val)
+    if classify_status_token(extract_poll_status_raw(val)) is .Some(st) {
+        return match st {
+            .Completed => (.Completed, asset_url, "")
+            .Failed => (.Failed, "", extract_error_msg(val, "async job failed for ${provider}"))
+            .TimedOut => (.TimedOut, "", "async job timed out for ${provider}")
+            .Queued => (.Queued, "", "")
+            .InProgress => (.InProgress, "", "")
+        }
+    }
+    if json_get_bool(val, "done") is .Some(true) {
+        let err = extract_error_msg(val, "")
+        if !err.is_empty() { return (.Failed, "", err) }
+        return (.Completed, asset_url, "")
+    }
+    if !asset_url.is_empty() {
+        return (.Completed, asset_url, "")
+    }
+    (.InProgress, "", "")
+}
+
+/// Computes bounded exponential backoff in milliseconds (`base_ms * 2^attempt`, capped at `max_ms`).
+pub fn compute_poll_backoff_ms(attempt: u32, base_ms: u64, max_ms: u64) -> u64 {
+    if base_ms == 0u64 { return 0u64 }
+    let cap = if max_ms < base_ms { base_ms } else { max_ms }
+    let shift = if attempt > MAX_BACKOFF_SHIFT { MAX_BACKOFF_SHIFT } else { attempt }
+    let mult = 1u64 << shift.to_u64()
+    if base_ms > cap / mult {
+        return cap
+    }
+    let delay = base_ms * mult
+    if delay > cap { cap } else { delay }
+}

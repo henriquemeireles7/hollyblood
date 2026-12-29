@@ -1,0 +1,125 @@
+/// Exhaustive 0-ULP and bit-exact parity tests for Round 16 motion optimizations:
+/// - `srgb_u8_to_linear_rgb` 256-entry LUT vs `Transfer.Srgb.decode`
+/// - `film_buffer_luma_stats` vs reference per-pixel `Transfer.Srgb.decode` scan
+/// - `wrap_styled_text` O(N) incremental width & reusable `Bytes` vs reference O(W^2) wrap
+namespace hollyblood.motion
+
+priv fn ref_wrap_styled_text(text: str, style: TextStyle, max_width_px: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    if max_width_px <= 1.0f32 || text.is_empty() {
+        out.push(text.clone())
+        return out
+    }
+    for para in text.split("\n") {
+        let current = ""
+        for word in para.split(" ") {
+            if word.is_empty() { continue }
+            if current.is_empty() {
+                current = word.clone()
+            } else {
+                let candidate = "${current} ${word}"
+                if measure_line_width_f32(candidate, style) <= max_width_px {
+                    current = candidate
+                } else {
+                    out.push(current)
+                    current = word.clone()
+                }
+            }
+        }
+        if !current.is_empty() || out.is_empty() {
+            out.push(current)
+        }
+    }
+    out
+}
+
+test "10WH srgb_u8_to_linear_rgb LUT is 0-ULP bit-identical to Transfer.Srgb.decode for all 0..=255" {
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let u = i.to_u8()
+        let got = srgb_u8_to_linear_rgb(u, (255u64 - i).to_u8(), ((i * 73u64) & 255u64).to_u8())
+        let exp_r = Transfer.Srgb.decode((u.to_f32() / 255.0f32).to_f64()).to_f32()
+        let exp_g = Transfer.Srgb.decode(((255u64 - i).to_u8().to_f32() / 255.0f32).to_f64()).to_f32()
+        let exp_b = Transfer.Srgb.decode((((i * 73u64) & 255u64).to_u8().to_f32() / 255.0f32).to_f64()).to_f32()
+        assert std.f32.to_bits(got.r) == std.f32.to_bits(exp_r)
+        assert std.f32.to_bits(got.g) == std.f32.to_bits(exp_g)
+        assert std.f32.to_bits(got.b) == std.f32.to_bits(exp_b)
+        i += 1u64
+    }
+}
+
+test "10WH film_buffer_luma_stats matches reference Transfer.Srgb.decode bit-for-bit" {
+    let w: u32 = 32u32
+    let h: u32 = 16u32
+    let pixels = w.to_u64() * h.to_u64()
+    let rgba = Vec.zeroed_u8(pixels * 4u64)
+    let p: u64 = 0u64
+    while p < pixels {
+        let off = p * 4u64
+        rgba[off] = ((p * 5u64) & 255u64).to_u8()
+        rgba[off + 1u64] = ((p * 13u64 + 7u64) & 255u64).to_u8()
+        rgba[off + 2u64] = ((p * 29u64 + 19u64) & 255u64).to_u8()
+        rgba[off + 3u64] = 255u8
+        p += 1u64
+    }
+    let fb = FrameBuffer { width: w, height: h, rgba: move rgba }
+    let (mean, peak, lo) = film_buffer_luma_stats(fb.clone())
+
+    let ref_sum: f64 = 0.0
+    let ref_peak: f64 = 0.0
+    let ref_lo: f64 = 1.0
+    p = 0u64
+    while p < pixels {
+        let off = p * 4u64
+        let lin = Transfer.Srgb.decode_rgb(Rgb.new(
+            fb.rgba[off].to_f32() / 255.0f32,
+            fb.rgba[off + 1u64].to_f32() / 255.0f32,
+            fb.rgba[off + 2u64].to_f32() / 255.0f32,
+        ))
+        let y = luma709_f64(lin.r.to_f64(), lin.g.to_f64(), lin.b.to_f64())
+        ref_sum += y
+        if y > ref_peak { ref_peak = y }
+        if y < ref_lo { ref_lo = y }
+        p += 1u64
+    }
+    let ref_mean = ref_sum / pixels.to_f64()
+    assert mean.to_bits() == ref_mean.to_bits()
+    assert peak.to_bits() == ref_peak.to_bits()
+    assert lo.to_bits() == ref_lo.to_bits()
+
+    let empty = FrameBuffer { width: 0u32, height: 0u32, rgba: [] }
+    let (em, ep, el) = film_buffer_luma_stats(empty)
+    assert em == 0.0 && ep == 0.0 && el == 0.0
+}
+
+test "10WH wrap_styled_text O(N) incremental measurement matches reference across kerning, bounds, and edge cases" {
+    let samples: [str; 10] = [
+        "",
+        "   ",
+        "\n",
+        "\n\n",
+        "SingleSuperLongWordExceedingAnySmallBound",
+        "AVATAR To Va LT Wave Typography fi fl rv ry Ko Ke PA FA",
+        "  leading   multiple   spaces   trailing  ",
+        "Paragraph one with AV To Va\n\nParagraph two with Wave LT\nTrailing line\n",
+        "Short\nOne\nTwo Three Four Five Six Seven Eight Nine Ten",
+        "AV VA AW WA AY YA TA AT LT LV LW LY PA FA To Tr Ta Te Tu Ty Va Ve Vo We Wo Yo Ya Ye Fo Po rv ry Ko Ke fi fl",
+    ]
+    let styles: [TextStyle; 5] = [
+        TextStyle { role: .SansBold, font_size_px: 36.0f32, letter_spacing_px: 0.0f32, kerning: true },
+        TextStyle { role: .SerifItalic, font_size_px: 48.0f32, letter_spacing_px: 1.5f32, kerning: true },
+        TextStyle { role: .CondensedDisplay, font_size_px: 28.0f32, letter_spacing_px: -0.75f32, kerning: true },
+        TextStyle { role: .SansRegular, font_size_px: 20.0f32, letter_spacing_px: 0.5f32, kerning: false },
+        TextStyle { role: .Mono, font_size_px: 16.0f32, letter_spacing_px: 0.25f32, kerning: true },
+    ]
+    let widths: [f32; 6] = [0.0f32, 1.0f32, 40.0f32, 180.0f32, 420.0f32, 50000.0f32]
+    for s in samples {
+        for st in styles {
+            for w in widths {
+                let got = wrap_styled_text(s, st, w)
+                let exp = ref_wrap_styled_text(s, st, w)
+                assert got == exp
+            }
+        }
+    }
+}

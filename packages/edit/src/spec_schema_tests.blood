@@ -1,0 +1,113 @@
+namespace hollyblood.edit
+
+priv fn schema_words() -> Vec<WordToken> {
+    [WordToken { text: "Build", start_ms: 0u64, end_ms: 300u64, confidence: 0.99, is_filler: false }]
+}
+
+/// Mirrors the `edit_tests` and `p1_timeline_v2_tests` v1 fixtures, with captions and audio filled in.
+priv fn schema_timeline_fixtures() -> Vec<TimelineSpec> {
+    let tl001 = TimelineSpec {
+        id: "tl-001", title: "Demo Short",
+        clips: [TimelineClip { id: "c1", source_path: "/tmp/in.mp4", start_ms: 0u64, end_ms: 2000u64, speed: 1.0, mute: false }],
+        export: ExportSpec { output_path: "/tmp/out.mp4", aspect_ratio: "9:16", fps: 30u32, crf: 23u32, preset: "veryfast" },
+    }
+    let legacy = TimelineSpec {
+        id: "tl-v1-legacy", title: "Legacy Short",
+        clips: [
+            TimelineClip { id: "c1", source_path: "/tmp/clip1.mp4", start_ms: 0u64, end_ms: 1500u64, speed: 1.0, mute: false },
+            TimelineClip { id: "c2", source_path: "/tmp/clip2.mp4", start_ms: 500u64, end_ms: 2500u64, speed: 2.0, mute: true },
+        ],
+        audio_layers: [AudioLayer { id: "bg", source_path: "/tmp/bed.wav", offset_ms: 100u64, gain_db: -8.0, duck_under_speech: true }],
+        export: ExportSpec { output_path: "/tmp/legacy_out.mp4", aspect_ratio: "16:9", fps: 24u32, preset: "fast" },
+    }
+    let rich = legacy.clone()
+    rich.captions = CaptionTrackSpec { enabled: true, words: schema_words() }
+    [tl001, legacy, rich]
+}
+
+/// Mirrors the `p1_timeline_v2_tests` multi-track fixture (base track, luma-matte PiP).
+priv fn schema_timeline_v2_fixture() -> TimelineV2Spec {
+    let base = VideoTrack {
+        id: "base", z_index: 0i32,
+        clips: [
+            TrackClip { id: "c1", source_path: "/tmp/a.mp4", duration_ms: 2000u64 },
+            TrackClip { id: "c2", source_path: "/tmp/b.mp4", duration_ms: 2000u64, transition_in: TransitionSpec { kind: "dissolve", duration_ms: 400u64, audio_crossfade: true } },
+        ],
+    }
+    let pip = VideoTrack {
+        id: "pip", z_index: 2i32,
+        clips: [TrackClip {
+            id: "ov1", source_path: "/tmp/broll.mp4", timeline_start_ms: 500u64, duration_ms: 1500u64,
+            x: 40i32, y: 60i32, width: 320u32, height: 320u32, opacity: 0.85, fit_mode: "contain",
+            matte: MatteSpec { mode: "luma", source_path: "/tmp/matte.png" },
+        }],
+    }
+    TimelineV2Spec {
+        id: "tl2-valid", title: "Multi-Track Demo", width: 1080u32, height: 1920u32, fps: 30u32,
+        tracks: [base, pip],
+        audio_layers: [AudioLayer { id: "bg", source_path: "/tmp/bed.wav", gain_db: -8.0 }],
+        captions: CaptionTrackSpec { enabled: true, words: schema_words() },
+        export: ExportSpec { output_path: "/tmp/out.mp4", aspect_ratio: "9:16", preset: "ultrafast" },
+    }
+}
+
+/// Mirrors the `wave2_edit_tests` ad-kit job.
+priv fn schema_ad_kit_fixture() -> AdKitSpec {
+    AdKitSpec {
+        input_path: "/tmp/ad_src.mp4", output_dir: "/tmp/deliverables", base_name: "hero_ad",
+        ratios: ["9:16", "1:1", "4:5", "16:9"], words: schema_words(), fps: 6u32, crf: 32u32,
+        preset: "ultrafast", beat_music_path: "/tmp/ad_bed.wav",
+    }
+}
+
+priv fn decodes_timeline(t: str) -> bool { (try std.json.decode<TimelineSpec>(t)).is_ok() }
+priv fn decodes_timeline_v2(t: str) -> bool { (try std.json.decode<TimelineV2Spec>(t)).is_ok() }
+priv fn decodes_ad_kit(t: str) -> bool { (try std.json.decode<AdKitSpec>(t)).is_ok() }
+
+test "timeline schema: test fixtures validate and schema and decoder agree field by field" {
+    let schema = timeline_json_schema()
+    for spec in schema_timeline_fixtures() {
+        let raw = timeline_to_json(spec)
+        assert hollyblood.core.check_spec_json(schema, raw).errors.is_empty()
+        assert check_timeline_spec(raw).is_ok()
+    }
+    let fixtures = schema_timeline_fixtures()
+    let parity = hollyblood.core.spec_schema_parity(schema, timeline_to_json(fixtures[2u64])) { t => decodes_timeline(t) }
+    if !parity.failures.is_empty() { let _ = dbg(parity.failures.clone()) }
+    assert parity.failures.is_empty() && parity.cases > 100u64
+}
+
+test "timeline-v2 schema: test fixtures validate and schema and decoder agree field by field" {
+    let schema = timeline_v2_json_schema()
+    let fixture = timeline_v2_to_json(schema_timeline_v2_fixture())
+    let upgraded = timeline_v2_to_json(upgrade_timeline_v1_to_v2(schema_timeline_fixtures()[1u64]))
+    for raw in [fixture.clone(), upgraded] {
+        assert hollyblood.core.check_spec_json(schema, raw).errors.is_empty()
+        assert check_timeline_v2_spec(raw).is_ok()
+    }
+    let parity = hollyblood.core.spec_schema_parity(schema, fixture) { t => decodes_timeline_v2(t) }
+    if !parity.failures.is_empty() { let _ = dbg(parity.failures.clone()) }
+    assert parity.failures.is_empty() && parity.cases > 150u64
+}
+
+test "ad-kit schema: test fixture validates and schema and decoder agree field by field" {
+    let schema = ad_kit_json_schema()
+    let raw = std.json.encode(schema_ad_kit_fixture())
+    assert hollyblood.core.check_spec_json(schema, raw).errors.is_empty()
+    assert check_ad_kit_spec(raw).is_ok()
+    let parity = hollyblood.core.spec_schema_parity(schema, raw) { t => decodes_ad_kit(t) }
+    if !parity.failures.is_empty() { let _ = dbg(parity.failures.clone()) }
+    assert parity.failures.is_empty() && parity.cases > 50u64
+}
+
+test "edit spec checks name the decoder field and the semantic rule" {
+    let bad_type = r#"{"export":{"output_path":"/tmp/o.mp4","fps":"30"},"tracks":[]}"#
+    let .Err(msg) = check_timeline_v2_spec(bad_type) else { assert false; return }
+    assert msg.contains("field `fps`") && msg.contains("line 1")
+    let .Err(sem) = check_timeline_v2_spec(r#"{"export":{"output_path":"/tmp/o.mp4"},"tracks":[]}"#) else { assert false; return }
+    assert sem.contains("at least one track")
+    let r = hollyblood.core.check_spec_json(timeline_v2_json_schema(), r#"{"tracks":[{"clips":[{"source_path":"a.mp4"},{"source_path":"b.mp4","duration_ms":"2s"}]}]}"#)
+    assert r.errors.len() == 2u64
+    assert r.errors[0u64].pointer == "/tracks/0/clips/1/duration_ms" && r.errors[0u64].message == "expected integer, found string"
+    assert r.errors[1u64].pointer == "/export" && r.errors[1u64].message == "missing required field"
+}

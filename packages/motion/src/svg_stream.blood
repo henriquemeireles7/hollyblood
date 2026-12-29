@@ -1,0 +1,38 @@
+namespace hollyblood.motion
+
+/// FFmpeg's still-image concat clock defaults to 25 Hz. Expand exact multiples of 40 ms
+/// there, then restore the requested timebase. Only fixed relative file names enter the list.
+priv fn render_svg_stream(comp: CompositionSpec, ffmpeg: str, tmp: str, path: str, first: u64, count: u64) -> Result<Option<u64>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let list = std.bytes.Bytes.with_capacity(4096u64)
+    list.push_str("ffconcat version 1.0\n")
+    let frame = 0u64
+    let bytes = 0u64
+    let last = ""
+    let repeats = 0u64
+    let unique = 0u64
+    while frame < count {
+        let svg = frame_svg_validated(comp, first + frame)?
+        if last != svg {
+            if repeats > 0u64 { list.push_str("duration ${repeats * 40000u64}us\n") }
+            bytes += svg.len()
+            if bytes > 268435456u64 { return .Err("animated SVG stream exceeds 256 MiB budget") }
+            let name = "f${pad6_frame(unique)}.svg"
+            let _ = comp_write_temp_file("${tmp}/${name}", std.bytes.of_str(svg))?
+            list.push_str("file ${name}\n")
+            unique += 1u64
+            repeats = 0u64
+            last = move svg
+        }
+        repeats += 1u64
+        frame += 1u64
+    }
+    if unique == 0u64 { return .Err("no SVG frames") }
+    list.push_str("duration ${repeats * 40000u64}us\nfile f${pad6_frame(unique - 1u64)}.svg\n")
+    let _ = comp_write_temp_file("${tmp}/frames.concat", list.view_of())?
+    let args: [str; 31] = ["-y", "-loglevel", "error", "-threads", "1", "-filter_threads", "1", "-f", "concat", "-i", "${tmp}/frames.concat",
+        "-vf", "fps=25,settb=expr=1/${comp.fps},setpts=N", "-r", "${comp.fps}", "-frames:v", "${frame}",
+        "-threads", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18", "-movflags", "+faststart", "-an", path.clone()]
+    let res = bloodkit.proc.run_sandboxed(comp_ffmpeg_policy(ffmpeg), ffmpeg, args)
+    if !res.ok { return .Err("animated composition requires FFmpeg with librsvg: ${res.stderr}") }
+    .Ok(.Some(unique))
+}

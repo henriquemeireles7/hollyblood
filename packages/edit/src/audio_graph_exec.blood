@@ -1,0 +1,280 @@
+/// Ergonomic multi-stage audio graph builders and safe script-based FFmpeg executors
+/// (preserving all `bloodkit.proc` argv safety checks, caller binary overrides, and progress callbacks).
+namespace hollyblood.edit
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AudioLoudnormMode {
+    None,
+    OnePass,
+    MeasureJson,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioEdlGraphSpec {
+    pub input_pad: str = "0:a"
+    pub ranges: Vec<KeepRange> = []
+    pub seek_base_ms: u64 = 0u64
+    pub crossfade_ms: u64 = 30u64
+    pub voice_clean: Option<VoiceCleanPreset> = .None
+    pub loudnorm_mode: AudioLoudnormMode = .None
+    pub loudnorm_target: LoudnessTarget = LoudnessTarget {}
+    pub loudnorm_measured: Option<LoudnormText> = .None
+    pub resample_hz: u32 = 48000u32
+    pub trim_to_kept: bool = true
+    pub output_pad: str = "aout"
+}
+
+/// Builds the canonical two-stage `atrim` + `asetpts` -> `anull` audio graph.
+pub fn build_audio_trim_anull_graph(
+    input_pad: str,
+    start_ms: u64,
+    end_ms: u64,
+    output_pad: str,
+) -> Result<AudioFilterGraph, str> {
+    if !is_external_audio_pad(input_pad) {
+        return .Err("invalid external audio input_pad: ${input_pad}")
+    }
+    if !is_valid_audio_output_pad(output_pad) {
+        return .Err("invalid output_pad: ${output_pad}")
+    }
+    if end_ms <= start_ms || end_ms > MAX_AUDIO_TIME_MS {
+        return .Err("invalid trim range: ${start_ms}..${end_ms}")
+    }
+    let mid = if output_pad == "a0" { "atrim_mid" } else { "a0" }
+    .Ok(AudioFilterGraph {
+        stages: [
+            AudioFilterStage {
+                inputs: [input_pad.clone()],
+                filters: [
+                    .Atrim { start_ms: .Some(start_ms), end_ms: .Some(end_ms), duration_ms: .None },
+                    .AsetptsStart,
+                ],
+                outputs: [mid.clone()],
+            },
+            AudioFilterStage {
+                inputs: [mid],
+                filters: [.Anull],
+                outputs: [output_pad.clone()],
+            },
+        ],
+        output_pad: output_pad.clone(),
+    })
+}
+
+priv fn compute_cut_fade_ms(crossfade_ms: u64, span_ms: u64) -> u64 {
+    let half_cf = crossfade_ms / 2u64
+    let capped = if half_cf > 20u64 { 20u64 } else { half_cf }
+    let half_span = span_ms / 2u64
+    if capped > half_span { half_span } else { capped }
+}
+
+priv fn validate_loudnorm_text_all(m: LoudnormText) -> Result<bool, str> {
+    if !is_loudnorm_decimal(m.measured_i)
+        || !is_loudnorm_decimal(m.measured_tp)
+        || !is_loudnorm_decimal(m.measured_lra)
+        || !is_loudnorm_decimal(m.measured_thresh)
+        || !is_loudnorm_decimal(m.measured_offset)
+    {
+        return .Err("invalid loudnorm measured decimal")
+    }
+    .Ok(true)
+}
+
+priv fn build_edl_post_filters(spec: AudioEdlGraphSpec, kept_ms: u64) -> Result<Vec<AudioFilter>, str> {
+    if spec.loudnorm_mode == .MeasureJson && spec.loudnorm_measured.is_some() {
+        return .Err("cannot set both loudnorm_mode=MeasureJson and loudnorm_measured")
+    }
+    let post: Vec<AudioFilter> = Vec.with_capacity(4u64)
+    if spec.voice_clean is .Some(preset) {
+        post.push(.VoiceClean { preset: preset })
+    }
+    if spec.loudnorm_measured is .Some(m) {
+        let _ = validate_loudnorm_params(spec.loudnorm_target.target_lufs, spec.loudnorm_target.true_peak_dbtp, spec.loudnorm_target.lra)?
+        let _ = validate_loudnorm_text_all(m)?
+        post.push(.LoudnormTwoPass { target: spec.loudnorm_target.clone(), measured: m.clone() })
+    } else if spec.loudnorm_mode == .OnePass {
+        let _ = validate_loudnorm_params(spec.loudnorm_target.target_lufs, spec.loudnorm_target.true_peak_dbtp, spec.loudnorm_target.lra)?
+        post.push(.LoudnormOnePass { target: spec.loudnorm_target.clone() })
+    } else if spec.loudnorm_mode == .MeasureJson {
+        let _ = validate_loudnorm_params(spec.loudnorm_target.target_lufs, spec.loudnorm_target.true_peak_dbtp, spec.loudnorm_target.lra)?
+        post.push(.LoudnormMeasure { target: spec.loudnorm_target.clone() })
+    }
+    if spec.resample_hz > 0u32 {
+        if !is_valid_sample_rate(spec.resample_hz) {
+            return .Err("aresample sample_rate out of bounds")
+        }
+        post.push(.Aresample { sample_rate: spec.resample_hz })
+    }
+    if spec.trim_to_kept && kept_ms > 0u64 {
+        if kept_ms > MAX_AUDIO_TIME_MS { return .Err("kept_ms exceeds max cap") }
+        post.push(.Atrim { start_ms: .None, end_ms: .Some(kept_ms), duration_ms: .None })
+    }
+    if post.is_empty() {
+        post.push(.Anull)
+    }
+    .Ok(post)
+}
+
+priv fn pad_prefix_for_segments(output_pad: str) -> str {
+    let bs: [u8] = output_pad
+    if bs.len >= 2u64 && bs[0u64] == 'a' && is_ascii_digit(bs[1u64]) {
+        return "seg_"
+    }
+    "a"
+}
+
+/// Builds a typed multi-stage EDL audio export graph matching Eddy's `audio_concat_from`,
+/// `loudness_graph`, and export audio chain (per-span `atrim`/`asetpts`/`afade`, `concat`,
+/// optional voice-presence EQ, 1-pass/measure/2-pass `loudnorm`, `aresample`, final `atrim`).
+pub fn build_edl_audio_graph(spec: AudioEdlGraphSpec) -> Result<AudioFilterGraph, str> {
+    let n = spec.ranges.len()
+    if n == 0u64 || n > MAX_AUDIO_CONCAT_SEGMENTS {
+        return .Err("ranges must contain 1..=${MAX_AUDIO_CONCAT_SEGMENTS} spans")
+    }
+    if !is_external_audio_pad(spec.input_pad) {
+        return .Err("invalid external audio input_pad: ${spec.input_pad}")
+    }
+    if !is_valid_audio_output_pad(spec.output_pad) {
+        return .Err("invalid output_pad: ${spec.output_pad}")
+    }
+    let seg_prefix = pad_prefix_for_segments(spec.output_pad)
+    let stages: Vec<AudioFilterStage> = Vec.with_capacity(n + 2u64)
+    let concat_inputs: Vec<str> = Vec.with_capacity(n)
+    let kept_ms: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let r = spec.ranges[i]
+        if r.end_ms <= r.start_ms || r.end_ms > MAX_AUDIO_TIME_MS {
+            return .Err("invalid keep range: ${r.start_ms}..${r.end_ms}")
+        }
+        if r.start_ms < spec.seek_base_ms {
+            return .Err("keep range start_ms (${r.start_ms}) precedes seek_base_ms (${spec.seek_base_ms})")
+        }
+        let span_ms = r.end_ms - r.start_ms
+        kept_ms += span_ms
+        let fade = compute_cut_fade_ms(spec.crossfade_ms, span_ms)
+        let flts: Vec<AudioFilter> = Vec.with_capacity(4u64)
+        flts.push(.Atrim {
+            start_ms: .Some(r.start_ms - spec.seek_base_ms),
+            end_ms: .Some(r.end_ms - spec.seek_base_ms),
+            duration_ms: .None,
+        })
+        flts.push(.AsetptsStart)
+        if fade > 0u64 && i > 0u64 {
+            flts.push(.AfadeIn { start_ms: 0u64, duration_ms: fade })
+        }
+        if fade > 0u64 && i + 1u64 < n {
+            flts.push(.AfadeOut { start_ms: span_ms - fade, duration_ms: fade })
+        }
+        let lbl = "${seg_prefix}${i}"
+        concat_inputs.push(lbl.clone())
+        stages.push(AudioFilterStage {
+            inputs: [spec.input_pad.clone()],
+            filters: flts,
+            outputs: [lbl],
+        })
+        i += 1u64
+    }
+    let concat_lbl = if spec.output_pad == "ac" { "ac_mid" } else { "ac" }
+    stages.push(AudioFilterStage {
+        inputs: concat_inputs,
+        filters: [.Concat { segments: n }],
+        outputs: [concat_lbl.clone()],
+    })
+    let post_filters = build_edl_post_filters(spec, kept_ms)?
+    stages.push(AudioFilterStage {
+        inputs: [concat_lbl],
+        filters: post_filters,
+        outputs: [spec.output_pad.clone()],
+    })
+    .Ok(AudioFilterGraph { stages: stages, output_pad: spec.output_pad.clone() })
+}
+
+// ---------------------------------------------------------------------------
+// Safe Execution via Script File (Preserving Command Safety, Overrides & Progress)
+// ---------------------------------------------------------------------------
+
+priv fn is_conflicting_filter_flag(arg: str) -> bool {
+    arg == "-filter_complex"
+        || arg == "-lavfi"
+        || arg == "-/filter_complex"
+        || arg == "-filter_complex_script"
+        || arg == "-af"
+        || arg == "-filter:a"
+        || arg == "-/filter:a"
+        || arg == "-filter_script:a"
+}
+
+priv fn reject_conflicting_filter_flags(args: [str]) -> Result<bool, str> {
+    for a in args {
+        if is_conflicting_filter_flag(a) {
+            return .Err("caller args must not pass duplicate filter_complex flag: ${a}")
+        }
+    }
+    .Ok(true)
+}
+
+/// Validates, compiles, and executes a typed `AudioFilterGraph` using an explicit FFmpeg binary
+/// (`bin`), passing the compiled graph through a temp filter script (`-/filter_complex` with
+/// automatic `-filter_complex_script` fallback) while keeping all `bloodkit.proc` argv safety
+/// checks, scrubbed env, and timeout caps intact.
+pub fn run_audio_filter_graph_with_bin(
+    bin: str,
+    pre_args: [str],
+    graph: AudioFilterGraph,
+    post_args: [str],
+    timeout_ms: u64,
+) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _ = reject_conflicting_filter_flags(pre_args)?
+    let _ = reject_conflicting_filter_flags(post_args)?
+    let fc = build_audio_filter_graph(graph)?
+    .Ok(run_ffmpeg_with_script_with_bin(bin, pre_args, "-/filter_complex", fc, post_args, timeout_ms))
+}
+
+/// Validates, compiles, and executes a typed `AudioFilterGraph` using the default resolved FFmpeg.
+pub fn run_audio_filter_graph(
+    pre_args: [str],
+    graph: AudioFilterGraph,
+    post_args: [str],
+    timeout_ms: u64,
+) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bin = resolve_binary("ffmpeg", "/usr/bin/ffmpeg")
+    if bin.is_empty() {
+        return .Ok(make_error_cmd("ffmpeg binary not found"))
+    }
+    run_audio_filter_graph_with_bin(bin, pre_args, graph, post_args, timeout_ms)
+}
+
+/// Validates, compiles, and executes a typed `AudioFilterGraph` with an explicit FFmpeg binary
+/// (`bin`) and live `tick(out_time_ms) -> bool` progress/cancel callbacks (`timeout_ms == 0u64`
+/// disables the timeout cap), keeping full `bloodkit.proc.validate_command` argv checks,
+/// scrubbed env, own process group kill-on-cancel, and unconditional script cleanup intact.
+pub fn run_audio_filter_graph_progress_with_bin(
+    bin: str,
+    pre_args: [str],
+    graph: AudioFilterGraph,
+    post_args: [str],
+    timeout_ms: u64,
+    tick: u64 -> bool,
+) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _ = reject_conflicting_filter_flags(pre_args)?
+    let _ = reject_conflicting_filter_flags(post_args)?
+    let fc = build_audio_filter_graph(graph)?
+    .Ok(run_ffmpeg_with_script_progress_with_bin(bin, pre_args, "-/filter_complex", fc, post_args, timeout_ms, tick))
+}
+
+/// Validates, compiles, and executes a typed `AudioFilterGraph` with default resolved FFmpeg
+/// and live `tick(out_time_ms) -> bool` progress/cancel callbacks.
+pub fn run_audio_filter_graph_progress(
+    pre_args: [str],
+    graph: AudioFilterGraph,
+    post_args: [str],
+    timeout_ms: u64,
+    tick: u64 -> bool,
+) -> Result<MediaCmdResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bin = resolve_binary("ffmpeg", "/usr/bin/ffmpeg")
+    if bin.is_empty() {
+        return .Ok(make_error_cmd("ffmpeg binary not found"))
+    }
+    run_audio_filter_graph_progress_with_bin(bin, pre_args, graph, post_args, timeout_ms, tick)
+}

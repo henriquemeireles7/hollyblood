@@ -1,0 +1,124 @@
+namespace hollyblood.edit
+
+priv fn install_probe_fixture(fx: CapsFixture, json: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = std.path.join(fx.home, ".local/bin/ffprobe")
+    let script = "#!/bin/sh\necho probe >> '${fx.log}'\nprintf '%s' '${json}'\n"
+    write_cache_text(path, script) && chmod_path("755", path)
+}
+
+test "stitch refuses audio-only matches before attempting stream copy" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-stitch-av-")?
+        defer { let _ = try td.close() }
+        let .Some(fx) = make_caps_fixture(td.path()) else { assert false; return }
+        let a = std.path.join(td.path(), "a.mp4")
+        let b = std.path.join(td.path(), "b.mp4")
+        let out = std.path.join(td.path(), "out.mp4")
+        assert write_cache_text(a, "a") && write_cache_text(b, "b")
+        assert install_probe_fixture(fx, r#"{"streams":[{"codec_type":"audio","codec_name":"aac","channels":2}]}"#)
+        provide { CapsCacheEnv(fx.home, fx.xdg, "") } {
+            assert stitch_hook_and_body_fast(a, b, out).is_err()
+            assert !read_log(fx).contains("concat")
+            assert !fs_path_exists(out)
+        }
+    }
+}
+
+test "stitch on copy failure reuses both probes for normalized fallback" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-stitch-retry-")?
+        defer { let _ = try td.close() }
+        let .Some(fx) = make_caps_fixture(td.path()) else { assert false; return }
+        let a = std.path.join(td.path(), "a.mp4")
+        let b = std.path.join(td.path(), "b.mp4")
+        let out = std.path.join(td.path(), "out.mp4")
+        assert write_cache_text(a, "a") && write_cache_text(b, "b")
+        assert install_probe_fixture(fx, r#"{"streams":[{"codec_type":"video","codec_name":"h264","width":160,"height":90,"time_base":"1/90000"}]}"#)
+        provide { CapsCacheEnv(fx.home, fx.xdg, "") } {
+            // The test encoder only accepts the libx264 fallback.
+            assert stitch_hook_and_body_fast(a, b, out).is_ok()
+            let log = read_log(fx)
+            assert log.contains("-c copy") && log.contains("libx264")
+            assert log.split("probe\n").len() == 3u64
+            assert fork_count(fx) == 4u64
+        }
+    }
+}
+
+test "stitch rejects output aliases and probes reject special files before launch" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-stitch-path-")?
+        defer { let _ = try td.close() }
+        let .Some(fx) = make_caps_fixture(td.path()) else { assert false; return }
+        let src = std.path.join(td.path(), "a.mp4")
+        let alias = std.path.join(td.path(), "out.mp4")
+        let hard = std.path.join(td.path(), "hard.mp4")
+        assert write_cache_text(src, "keep")
+        assert symlink_path(src, alias)
+        let ln = resolve_binary("ln", "/bin/ln")
+        assert bloodkit.proc.run_sandboxed(make_media_proc_policy(ln, 10_000u64), ln, [src.clone(), hard.clone()]).ok
+        assert install_probe_fixture(fx, "{}")
+        provide { CapsCacheEnv(fx.home, fx.xdg, "") } {
+            assert stitch_hook_and_body_fast(src, src, alias).is_err()
+            assert stitch_hook_and_body_fast(src, src, hard).is_err()
+            assert probe_media_info("/dev/null").is_err()
+            assert probe_duration_ms(td.path()).is_err()
+            assert fork_count(fx) == 0u64
+        }
+    }
+}
+
+priv fn fixture_signature(text: str) -> Vec<StreamSignature> fails { std.json.Bad } {
+    let raw = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let (_, sig) = parse_probe_json_cursor(cur, 123u64, .Stitch)?
+    sig
+}
+
+test "stitch compares time bases and every stream, excluding duration" {
+    let json = r#"{"streams":[{"codec_type":"video","codec_name":"h264","width":160,"height":90,"duration":"1.0","time_base":"1/90000"},{"codec_type":"audio","codec_name":"aac","channels":2}]}"#
+    let sig = fixture_signature(json)?
+    assert sig.len() == 2u64
+    assert sig == fixture_signature(json.replace("1.0", "2.0"))?
+    assert sig != fixture_signature(json.replace("1/90000", "1/15360"))?
+    assert sig != fixture_signature(json.replace("aac", "mp3"))?
+    assert sig != fixture_signature(json.replace("160", "320"))?
+}
+
+test "cl-b6e5: cover art cannot hide a later video or make stream-copy signatures match" {
+    let json = r#"{"streams":[{"codec_type":"video","codec_name":"mjpeg","width":600,"height":600,"r_frame_rate":"90000/1","disposition":{"attached_pic":1}},{"codec_type":"video","codec_name":"h264","width":1280,"height":720,"avg_frame_rate":"30000/1001"},{"codec_type":"audio","codec_name":"aac"},{"codec_type":"audio","codec_name":"opus"}]}"#
+    let raw = std.bytes.of_str(json)
+    let (info, sig) = parse_probe_json_cursor(std.json.Cursor.new(raw.view_of()), 123u64, .Stitch)?
+    assert info.has_video && info.width == 1280u32 && info.height == 720u32
+    assert info.fps_milli == 29970u64 && info.vcodec == "h264"
+    assert info.has_audio && info.acodec == "aac"
+    assert sig.len() == 4u64
+    assert sig != fixture_signature(json.replace("attached_pic\":1", "attached_pic\":0"))?
+}
+
+test "cl-b6e5: live FFprobe ignores MP3 artwork and preserves MP4 codecs and milli-fps" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-probe-codecs-")?
+        defer { let _ = try td.close() }
+        let audio = std.path.join(td.path(), "cover.mp3")
+        let video = std.path.join(td.path(), "ntsc.mp4")
+        let bin = resolve_binary_env("ffprobe", "EDDY_FFPROBE", "/usr/bin/ffprobe")
+        assert run_ffmpeg_args([
+            "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=1",
+            "-f", "lavfi", "-i", "color=red:s=64x64:d=0.1", "-map", "0:a", "-map", "1:v",
+            "-frames:v", "1", "-c:a", "libmp3lame", "-c:v", "mjpeg", "-disposition:v", "attached_pic", audio.clone(),
+        ], 30_000u64).ok
+        let .Ok(a) = probe_media_info_with_bin(bin, audio) else { assert false; return }
+        assert a.has_audio && a.acodec == "mp3"
+        assert !a.has_video && a.vcodec.is_empty() && a.fps_milli == 0u64
+        assert a.width == 0u32 && a.height == 0u32 && a.video_duration_ms == 0u64
+        assert run_ffmpeg_args([
+            "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=1",
+            "-f", "lavfi", "-i", "color=red:s=64x64:r=30000/1001:d=1", "-map", "0:a", "-map", "1:v",
+            "-c:a", "aac", "-c:v", "libx264", video.clone(),
+        ], 30_000u64).ok
+        let .Ok(v) = probe_media_info_with_bin(bin, video) else { assert false; return }
+        assert v.has_audio && v.acodec == "aac"
+        assert v.has_video && v.vcodec == "h264" && v.fps_milli == 29970u64
+    }
+}

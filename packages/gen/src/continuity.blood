@@ -1,0 +1,208 @@
+/// Offline director. Plans are data only and cannot authorize provider requests.
+namespace hollyblood.gen
+
+@derive(std.Json, Eq, Show)
+pub struct ReferenceSheet {
+    pub character: str = ""
+    pub product: str = ""
+    pub style: str = ""
+    pub seed: i64 = 42i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CameraMotionSpec {
+    pub kind: str = "static"
+    pub amount: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StartEndKeyframes {
+    pub start: str = ""
+    pub end: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StoryboardShotSpec {
+    pub kind: str
+    pub duration_ms: u64
+    pub prompt: str = ""
+    pub media: str = ""
+    pub template: str = "openpbr_product"
+    pub camera: CameraMotionSpec = CameraMotionSpec {}
+    pub keyframes: StartEndKeyframes = StartEndKeyframes {}
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StoryboardSpec {
+    pub references: ReferenceSheet = ReferenceSheet {}
+    pub shots: Vec<StoryboardShotSpec>
+    pub dialogue_path: str = ""
+    pub quality: str = "draft_turbo"
+    pub draft_provider: str = "runway"
+    pub final_provider: str = "google"
+    pub aspect_ratio: str = "16:9"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ShotPlan {
+    pub index: u64
+    pub kind: str
+    pub seed: i64
+    pub keyframes: StartEndKeyframes
+    pub camera: CameraMotionSpec
+    pub camera_samples: Vec<f64>
+    pub conditioning: str
+    pub draft_cents: i64 = 0i64
+    pub final_cents: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StoryboardPlan {
+    pub references: ReferenceSheet
+    pub quality: str
+    pub shots: Vec<ShotPlan> = []
+    pub draft_cents: i64 = 0i64
+    pub final_cents: i64 = 0i64
+    pub selected_cents: i64 = 0i64
+    pub cost_delta_cents: i64 = 0i64
+    pub spent_cents: i64 = 0i64
+    pub duration_ms: u64 = 0u64
+    pub mode: str = "dry_run"
+    pub output: str = ""
+}
+
+priv fn check_ref(path: str) -> Result<bool, str> {
+    if path.is_empty() { return .Ok(true) }
+    if path.len() > 1024u64 || path.contains(":") || path.trim() != path { return .Err("expected local asset reference") }
+    validate_safe_file_path(path, "asset")
+}
+
+/// The samples are equally spaced along a cubic ease-in/ease-out trajectory.
+pub fn camera_samples(c: CameraMotionSpec) -> Result<Vec<f64>, str> {
+    if !std.f64.is_finite(c.amount) || c.amount.abs() > 360.0 { return .Err("invalid camera amount") }
+    match c.kind {
+        "pan" | "tilt" | "orbit" => {}
+        "zoom" | "dolly" => if c.amount.abs() > 4.0 { return .Err("camera scale out of range") }
+        "static" => if c.amount != 0.0 { return .Err("static camera cannot move") }
+        _ => return .Err("unsupported camera motion")
+    }
+    let out: Vec<f64> = []
+    for i in 0u64..5u64 {
+        let t = i.to_f64() / 4.0
+        out.push(c.amount * t * t * (3.0 - 2.0 * t))
+    }
+    .Ok(out)
+}
+
+priv fn story_adapter(name: str) -> Result<Option<ProviderAdapterSpec>, str> {
+    match name {
+        "comfyui" => .Ok(.None)
+        "runway" | "kling" | "google" => .Ok(.Some(resolve_adapter(.Video, name, "")?))
+        _ => .Err("unsupported storyboard provider")
+    }
+}
+
+priv fn storyboard_price(adapter: Option<ProviderAdapterSpec>, shot: StoryboardShotSpec) -> Result<i64, str> {
+    let .Some(a) = adapter else { return .Ok(0i64) }
+    let secs = ceil_positive_sec(shot.duration_ms.to_f64() / 1000.0, MAX_VIDEO_SEC)?
+    if secs > a.max_units { return .Err("video exceeds provider duration limit") }
+    safe_mul_cents(secs, a.unit_cost_cents)
+}
+
+/// Local asset identifiers remain in this manifest until an authorized adapter resolves them.
+priv fn video_conditioning(provider: str, shot: StoryboardShotSpec, refs: ReferenceSheet, bridge: StartEndKeyframes) -> Result<str, str> {
+    let motion = "${shot.camera.kind} ${shot.camera.amount}"
+    let prompt = sanitize_output("${shot.prompt.trim()} | camera: ${motion}")
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_str("provider", provider)
+    w.field_i64("seed", refs.seed)
+    w.field_i64("duration_ms", shot.duration_ms.to_i64())
+    w.field_str("character", refs.character)
+    w.field_str("style", refs.style)
+    w.field_str("product", refs.product)
+    match provider {
+        "runway" => {
+            w.field_str("promptText", prompt)
+            w.field_str("promptImage", bridge.start)
+            w.field_str("end_reference", bridge.end)
+        }
+        "kling" => {
+            w.field_str("prompt", prompt)
+            w.field_str("image", bridge.start)
+            w.field_str("image_tail", bridge.end)
+        }
+        "google" => {
+            w.field_str("prompt", prompt)
+            w.field_str("image", bridge.start)
+            w.field_str("lastFrame", bridge.end)
+        }
+        "comfyui" => {
+            w.field_str("positive", prompt)
+            w.field_str("start_image", bridge.start)
+            w.field_str("end_image", bridge.end)
+        }
+        _ => return .Err("unsupported storyboard provider")
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+priv fn plan_shot(s: StoryboardSpec, index: u64, previous: str, draft: Option<ProviderAdapterSpec>, final_rate: Option<ProviderAdapterSpec>) -> Result<ShotPlan, str> {
+    let shot = s.shots[index]
+    if shot.duration_ms < 100u64 || shot.duration_ms > 60000u64 { return .Err("expected 100..60000 ms per shot") }
+    let _ = check_ref(shot.media)?
+    let _ = check_ref(shot.keyframes.start)?
+    let _ = check_ref(shot.keyframes.end)?
+    let bridge = shot.keyframes.clone()
+    if bridge.start.is_empty() { bridge.start = previous.clone() }
+    let samples = camera_samples(shot.camera)?
+    let plan = ShotPlan { index: index, kind: shot.kind.clone(), seed: s.references.seed, keyframes: bridge.clone(), camera: shot.camera.clone(), camera_samples: samples, conditioning: "" }
+    match shot.kind {
+        "film" | "plate" => {}
+        "clip" => if shot.media.is_empty() { return .Err("clip requires local media") }
+        "ai" => {
+            let _ = validate_prompt_text(shot.prompt, "")?
+            plan.draft_cents = storyboard_price(draft, shot)?
+            plan.final_cents = storyboard_price(final_rate, shot)?
+            let provider = if s.quality == "draft_turbo" { s.draft_provider.clone() } else { s.final_provider.clone() }
+            plan.conditioning = video_conditioning(provider, shot, s.references, bridge)?
+        }
+        _ => return .Err("expected film, plate, ai or clip")
+    }
+    .Ok(plan)
+}
+
+pub fn plan_storyboard(s: StoryboardSpec) -> Result<StoryboardPlan, str> {
+    if s.shots.is_empty() || s.shots.len() > 64u64 { return .Err("expected 1..64 shots") }
+    if s.quality != "draft_turbo" && s.quality != "final_master" { return .Err("invalid quality profile") }
+    if s.references.seed <= 0i64 { return .Err("positive locked seed required") }
+    let _ = check_ref(s.references.character)?
+    let _ = check_ref(s.references.style)?
+    let _ = check_ref(s.references.product)?
+    let _ = check_ref(s.dialogue_path)?
+    match s.aspect_ratio {
+        "16:9" | "9:16" | "4:5" | "1:1" => {}
+        _ => return .Err("unsupported aspect ratio")
+    }
+    build_story_plan(s)
+}
+
+priv fn build_story_plan(s: StoryboardSpec) -> Result<StoryboardPlan, str> {
+    let draft = story_adapter(s.draft_provider)?
+    let final_rate = story_adapter(s.final_provider)?
+    let p = StoryboardPlan { references: s.references.clone(), quality: s.quality.clone() }
+    let previous = ""
+    for i in 0u64..s.shots.len() {
+        let shot = plan_shot(s, i, previous, draft, final_rate)?
+        previous = shot.keyframes.end.clone()
+        p.draft_cents += shot.draft_cents
+        p.final_cents += shot.final_cents
+        p.duration_ms += s.shots[i].duration_ms
+        if p.duration_ms > 600000u64 { return .Err("storyboard exceeds ten minutes") }
+        p.shots.push(move shot)
+    }
+    p.cost_delta_cents = p.final_cents - p.draft_cents
+    p.selected_cents = if s.quality == "draft_turbo" { p.draft_cents } else { p.final_cents }
+    .Ok(p)
+}

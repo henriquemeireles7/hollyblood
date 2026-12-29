@@ -1,0 +1,6 @@
+namespace hollyblood.core
+
+test "bootstrap package_name and version" {
+    assert package_name() == "hollyblood.core"
+    assert version() == "0.1.0"
+}

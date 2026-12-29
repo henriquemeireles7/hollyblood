@@ -1,0 +1,13 @@
+namespace hollyblood.cli
+
+/// Stage next to the destination so publication is a single filesystem rename.
+priv fn pending_mp4(output: str) -> str needs { std.sys.Random, std.sys.Clock } {
+    "${output}.${hollyblood.edit.random_hex(12u64)}.part.mp4"
+}
+
+priv fn publish_video(source: str, output: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if hollyblood.edit.fs_path_exists(output) { return .Err("output already exists") }
+    if hollyblood.edit.fs_file_size(source) == 0u64 { return .Err("missing staged video") }
+    if (try std.sys.Fs.rename(source, output)) is .Err(_) { return .Err("could not publish verified video") }
+    .Ok(true)
+}

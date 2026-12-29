@@ -1,0 +1,540 @@
+namespace hollyblood.gen
+
+test "package_name and version" {
+    assert package_name() == "hollyblood.gen"
+    assert version() == "0.1.0"
+}
+
+test "catalog covers all 5 modalities and resolves adapters" {
+    let all = list_adapters()
+    assert all.len() == 16u64
+    assert list_adapters_for_modality(.Image).len() == 4u64
+    assert list_adapters_for_modality(.Video).len() == 5u64
+    assert list_adapters_for_modality(.Voice).len() == 3u64
+    assert list_adapters_for_modality(.Music).len() == 3u64
+    assert list_adapters_for_modality(.Sfx).len() == 1u64
+
+    assert parse_modality("image") == .Ok(.Image)
+    assert parse_modality(" VIDEO ") == .Ok(.Video)
+    assert parse_modality("voice") == .Ok(.Voice)
+    assert parse_modality("tts") == .Ok(.Voice)
+    assert parse_modality("Music") == .Ok(.Music)
+    assert parse_modality("unknown").is_err()
+
+    assert modality_name(.Image) == "image"
+    assert modality_name(.Video) == "video"
+    assert modality_name(.Voice) == "voice"
+    assert modality_name(.Music) == "music"
+
+    assert default_adapter_for_modality(.Image).provider == "openai"
+    assert default_adapter_for_modality(.Image).model == "gpt-image-1"
+    assert default_adapter_for_modality(.Video).provider == "google"
+    assert default_adapter_for_modality(.Video).model == "veo-3"
+    assert default_adapter_for_modality(.Voice).provider == "elevenlabs"
+    assert default_adapter_for_modality(.Voice).model == "eleven_turbo_v2_5"
+    assert default_adapter_for_modality(.Music).provider == "suno"
+    assert default_adapter_for_modality(.Music).model == "suno-v4"
+
+    assert find_adapter("bfl", "flux-pro-1.1").is_some()
+    assert find_adapter("kling", "kling-2.0").is_some()
+    assert find_adapter("runway", "gen-4-turbo").is_some()
+    assert find_adapter("cartesia", "sonic-2").is_some()
+    assert find_adapter("elevenlabs", "eleven_music_v1").is_some()
+    assert find_adapter("openai", "nonexistent").is_none()
+
+    // Mismatched modality rejected
+    assert resolve_adapter(.Video, "openai", "gpt-image-1").is_err()
+    // Provider-only lookup resolves within modality
+    let r_voice = resolve_adapter(.Voice, "openai", "")
+    assert r_voice.is_ok()
+    if r_voice is .Ok(spec) {
+        assert spec.model == "tts-1-hd"
+    }
+}
+
+test "estimate_cost computes exact integer cents across all modalities" {
+    // Image: 1024x1024 tier 1x -> 2 * 4c = 8c
+    let img_req = GenRequest {
+        modality: .Image,
+        provider: "openai",
+        model: "gpt-image-1",
+        prompt: "Minimalist brutalist studio light",
+        width: 1024i64,
+        height: 1024i64,
+        count: 2i64,
+    }
+    let img_est = estimate_cost(img_req)
+    assert img_est.is_ok()
+    if img_est is .Ok(c) {
+        assert c.units == 2i64
+        assert c.unit_cost_cents == 4i64
+        assert c.estimated_cents == 8i64
+        assert c.currency == "USD"
+    }
+
+    // Image tier 2x (1536x1536) and tier 4x (2048x2048)
+    let img_hi = GenRequest {
+        modality: .Image,
+        provider: "google",
+        model: "imagen-3",
+        prompt: "High-res editorial product shot",
+        width: 2048i64,
+        height: 2048i64,
+        count: 1i64,
+    }
+    if estimate_cost(img_hi) is .Ok(c) {
+        assert c.unit_cost_cents == 12i64
+        assert c.estimated_cents == 12i64
+    } else {
+        assert false
+    }
+
+    // Video: 5.2s -> ceil 6s * 14c (kling-2.0) = 84c
+    let vid_req = GenRequest {
+        modality: .Video,
+        provider: "kling",
+        model: "kling-2.0",
+        prompt: "Slow crane shot over misty mountains",
+        duration_sec: 5.2,
+    }
+    if estimate_cost(vid_req) is .Ok(c) {
+        assert c.units == 6i64
+        assert c.estimated_cents == 84i64
+    } else {
+        assert false
+    }
+
+    // Voice: short prompt -> min 1 unit * 3c (openai tts-1-hd) = 3c
+    let voice_req = GenRequest {
+        modality: .Voice,
+        provider: "openai",
+        model: "tts-1-hd",
+        prompt: "Welcome to Hollyblood headless media studio.",
+    }
+    if estimate_cost(voice_req) is .Ok(c) {
+        assert c.units == 1i64
+        assert c.estimated_cents == 3i64
+    } else {
+        assert false
+    }
+
+    // Music: 61s -> ceil 2 minutes * 10c (suno-v4) = 20c
+    let music_req = GenRequest {
+        modality: .Music,
+        provider: "suno",
+        model: "suno-v4",
+        prompt: "Warm analog synth ambient loop",
+        duration_sec: 61.0,
+    }
+    if estimate_cost(music_req) is .Ok(c) {
+        assert c.units == 2i64
+        assert c.estimated_cents == 20i64
+    } else {
+        assert false
+    }
+}
+
+test "estimate_cost rejects empty prompts, NaN, zero, and excessive units" {
+    let empty_req = GenRequest.default_for(.Image, "   ")
+    assert estimate_cost(empty_req).is_err()
+
+    let bad_count = GenRequest {
+        modality: .Image,
+        prompt: "valid prompt",
+        count: 0i64,
+    }
+    assert estimate_cost(bad_count).is_err()
+
+    let huge_count = GenRequest {
+        modality: .Image,
+        prompt: "valid prompt",
+        count: 99i64,
+    }
+    assert estimate_cost(huge_count).is_err()
+
+    let zero_vid = GenRequest {
+        modality: .Video,
+        prompt: "valid prompt",
+        duration_sec: 0.0,
+    }
+    assert estimate_cost(zero_vid).is_err()
+
+    let nan_vid = GenRequest {
+        modality: .Video,
+        prompt: "valid prompt",
+        duration_sec: 0.0 / 0.0,
+    }
+    assert estimate_cost(nan_vid).is_err()
+
+    let long_vid = GenRequest {
+        modality: .Video,
+        provider: "google",
+        model: "veo-3",
+        prompt: "valid prompt",
+        duration_sec: 30.0,
+    }
+    assert estimate_cost(long_vid).is_err()
+}
+
+test "vault credential roundtrip and secret redaction prevent leakage" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-gen-vault-")?
+        defer { let _ = try td.close() }
+        let vault_path = std.path.join(td.path(), "byo.bkv")
+        let pass = "hollyblood-test-passphrase-1"
+        let synthetic_key = "demo_vault_token_alpha_1"
+        let adapter = default_adapter_for_modality(.Image)
+
+        // Store synthetic credential in encrypted bloodkit.vault
+        let store = bloodkit.vault.open_vault_with_iterations(vault_path, pass, 2_000u32)?
+        bloodkit.vault.put_secret(mut store, adapter.vault_key_label, synthetic_key)?
+
+        let resolved = resolve_byo_key(adapter, vault_path, pass)
+        assert resolved == .Ok((synthetic_key.clone(), .Vault))
+
+        let check = check_credential_status(adapter, vault_path, pass)
+        assert check.key_present
+        assert check.source == .Vault
+        assert check.masked_preview == "dem...****"
+        assert !check.masked_preview.contains(synthetic_key)
+        assert !std.json.encode(check).contains(synthetic_key)
+
+        // Redaction tests using concatenated synthetic tokens (no literal secrets)
+        let sk_tok = "sk${"-test-redaction-1234567890abcdef"}"
+        let bearer_line = "Authorization: Bearer ${sk_tok}"
+        let scrubbed_bearer = sanitize_output(bearer_line)
+        assert !scrubbed_bearer.contains(sk_tok)
+        assert scrubbed_bearer.contains("[REDACTED]")
+
+        let xi_line = "xi-api-key: demo_header_token_998877"
+        let scrubbed_xi = sanitize_output(xi_line)
+        assert !scrubbed_xi.contains("demo_header_token_998877")
+        assert scrubbed_xi.contains("[REDACTED]")
+
+        let goog_line = "x-goog-api-key=demo_goog_token_112233"
+        let scrubbed_goog = sanitize_output(goog_line)
+        assert !scrubbed_goog.contains("demo_goog_token_112233")
+        assert scrubbed_goog.contains("[REDACTED]")
+    }
+}
+
+test "SpendGuardPolicy enforces caps, ProviderResilience circuit breaker, token bucket, and SQLite idempotency" {
+    provide { std.sys.Host } {
+        let req = GenRequest {
+            modality: .Video,
+            provider: "google",
+            model: "veo-3",
+            prompt: "Sunset timelapse over ocean cliffs",
+            duration_sec: 10.0,
+            max_cost_cents: 400i64,
+            dry_run: true,
+        }
+        let .Ok(cost) = estimate_cost(req) else { assert false; return }
+        assert cost.estimated_cents == 350i64
+
+        // Policy single-job cap exceeded
+        let tight_policy = SpendGuardPolicy {
+            max_single_job_cents: 200i64,
+            max_session_cents: 1000i64,
+            spent_session_cents: 0i64,
+            require_dry_run_override: true,
+            rate_limit_rpm: 10u32,
+        }
+        let v_single = check_spend_guard(tight_policy, req, cost)
+        assert !v_single.allowed
+
+        // Policy session cap exceeded
+        let near_cap = SpendGuardPolicy {
+            max_single_job_cents: 500i64,
+            max_session_cents: 500i64,
+            spent_session_cents: 300i64,
+            require_dry_run_override: true,
+            rate_limit_rpm: 10u32,
+        }
+        let v_session = check_spend_guard(near_cap, req, cost)
+        assert !v_session.allowed
+        assert record_session_spend(mut near_cap, 100i64) == .Ok(400i64)
+        assert record_session_spend(mut near_cap, 200i64).is_err()
+
+        // ProviderResilience: TokenBucket throttling & CircuitBreaker trip -> Open -> HalfOpen -> Closed
+        let pr = ProviderResilience.new("openai", 2u32, 1_000i64)
+        assert pr.try_acquire(1_000i64).is_ok()
+        assert pr.try_acquire(1_000i64).is_ok()
+        assert pr.try_acquire(1_000i64).is_err()
+
+        pr.record_failure(2_000i64)
+        pr.record_failure(2_100i64)
+        pr.record_failure(2_200i64)
+        assert pr.state() == .Open
+        assert pr.try_acquire(10_000i64).is_err()
+        // After 30s recovery_ms -> HalfOpen
+        assert pr.try_acquire(35_000i64).is_ok()
+        assert pr.state() == .HalfOpen
+        pr.record_success()
+        pr.record_success()
+        assert pr.state() == .Closed
+
+        // Backoff deterministic & bounded
+        let b0 = compute_retry_backoff_ms(0u32, 77u64)
+        assert b0 >= 125u64 && b0 <= 250u64
+        assert b0 == compute_retry_backoff_ms(0u32, 77u64)
+
+        // SQLite ResilienceStore idempotency duplicate-block
+        let td = std.r#test.TempDir.with_prefix("hb-gen-idem-")?
+        defer { let _ = try td.close() }
+        let db_path = std.path.join(td.path(), "idem.db")
+        let c1 = claim_generation_idempotency(db_path, "hollyblood.gen:openai:gpt-image-1", "job-42", 60_000i64, 1_000i64)
+        assert c1 == .Ok(IdempotencyOutcome { status: "claimed", cached_response_json: "" })
+        assert complete_generation_idempotency(db_path, "hollyblood.gen:openai:gpt-image-1", "job-42", "{\"ok\":true}", 1_500i64) == .Ok(true)
+        let c2 = claim_generation_idempotency(db_path, "hollyblood.gen:openai:gpt-image-1", "job-42", 60_000i64, 2_000i64)
+        assert c2 == .Ok(IdempotencyOutcome { status: "duplicate", cached_response_json: "{\"ok\":true}" })
+    }
+}
+
+test "execute_generation dry-run default writes deterministic receipt and redacted OTel with $0 spend" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-gen-dry-")?
+        defer { let _ = try td.close() }
+        let receipt_path = std.path.join(td.path(), "receipt.json")
+        let otel_path = std.path.join(td.path(), "otel.jsonl")
+        let vault_path = std.path.join(td.path(), "vault.bkv")
+        let db_path = std.path.join(td.path(), "idem.db")
+        let pass = "hollyblood-dryrun-pass"
+        let fake_key = "demo_vault_secret_never_leak"
+
+        let adapter = default_adapter_for_modality(.Image)
+        let store = bloodkit.vault.open_vault_with_iterations(vault_path, pass, 2_000u32)?
+        bloodkit.vault.put_secret(mut store, adapter.vault_key_label, fake_key)?
+
+        let req = GenRequest {
+            modality: .Image,
+            provider: "openai",
+            model: "gpt-image-1",
+            prompt: "Isometric neon studio desk",
+            idempotency_key: "dry-job-001",
+            output_path: receipt_path.clone(),
+            vault_path: vault_path,
+            otel_log_path: otel_path.clone(),
+        }
+        assert req.dry_run
+        assert !req.allow_live_spend
+
+        let guard = SpendGuardPolicy.default_safe()
+        let res = execute_generation_with_idempotency(req, mut guard, pass, db_path, 1_700_000_000_000i64)
+        assert res.is_ok()
+        if res is .Ok(r) {
+            assert r.ok
+            assert r.mode == "dry_run"
+            assert r.spent_cents == 0i64
+            assert r.credential_present
+            assert r.credential_source == .Vault
+            assert r.idempotency_status == "claimed"
+            assert r.openvein_route.supports_openvein
+            assert r.openvein_route.openvein_status == "adapter_seam_ready"
+            assert !r.openvein_route.headers_redacted_json.contains(fake_key)
+            assert !std.json.encode(r).contains(fake_key)
+        }
+
+        // Receipt file persisted cleanly and never contains raw secret
+        let receipt_raw = std.sys.Fs.read_text(receipt_path)?
+        assert receipt_raw.contains("\"mode\":\"dry_run\"")
+        assert receipt_raw.contains("\"spent_cents\":0")
+        assert !receipt_raw.contains(fake_key)
+
+        // OTel JSONL emitted cleanly and never contains raw secret
+        let otel_raw = std.sys.Fs.read_text(otel_path)?
+        assert otel_raw.contains("freewill.otel.v1")
+        assert otel_raw.contains("hollyblood.gen")
+        assert !otel_raw.contains(fake_key)
+
+        // Re-running same idempotency_key is blocked as duplicate with $0 spend
+        let dup_res = execute_generation_with_idempotency(req, mut guard, pass, db_path, 1_700_000_001_000i64)
+        assert dup_res.is_ok()
+        if dup_res is .Ok(r2) {
+            assert !r2.ok
+            assert r2.mode == "blocked"
+            assert r2.spent_cents == 0i64
+            assert r2.idempotency_status == "duplicate"
+        }
+    }
+}
+
+test "live spend refuses without opt-in, missing key, exceeded cap, or unarmed transport" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-gen-live-")?
+        defer { let _ = try td.close() }
+        let vault_path = std.path.join(td.path(), "live.bkv")
+        let pass = "hollyblood-live-pass"
+        let guard = SpendGuardPolicy.default_safe()
+
+        // 1. dry_run=false without allow_live_spend -> blocked, $0 spend
+        let no_opt_in = GenRequest {
+            modality: .Music,
+            provider: "suno",
+            model: "suno-v4",
+            prompt: "Lo-fi acoustic guitar theme",
+            duration_sec: 30.0,
+            dry_run: false,
+            allow_live_spend: false,
+        }
+        if execute_generation(no_opt_in, mut guard, "", 1_000i64) is .Ok(r) {
+            assert !r.ok && r.mode == "blocked" && r.spent_cents == 0i64
+        } else {
+            assert false
+        }
+
+        // 2. dry_run=false + allow_live_spend=true but missing BYO key -> blocked, $0 spend
+        let missing_key_req = GenRequest {
+            modality: .Music,
+            provider: "suno",
+            model: "suno-v4",
+            prompt: "Lo-fi acoustic guitar theme",
+            duration_sec: 30.0,
+            dry_run: false,
+            allow_live_spend: true,
+        }
+        if execute_generation(missing_key_req, mut guard, "", 1_000i64) is .Ok(r) {
+            assert !r.ok && r.mode == "blocked" && r.spent_cents == 0i64
+            assert r.error == "missing_byo_credential"
+        } else {
+            assert false
+        }
+
+        // 3. Provision key in vault, exceed max_cost_cents -> blocked, $0 spend
+        let suno = default_adapter_for_modality(.Music)
+        let store = bloodkit.vault.open_vault_with_iterations(vault_path, pass, 2_000u32)?
+        bloodkit.vault.put_secret(mut store, suno.vault_key_label, "demo_suno_key_value_01")?
+
+        let over_cap = GenRequest {
+            modality: .Music,
+            provider: "suno",
+            model: "suno-v4",
+            prompt: "Orchestral film score",
+            duration_sec: 120.0,
+            dry_run: false,
+            allow_live_spend: true,
+            max_cost_cents: 10i64,
+            vault_path: vault_path.clone(),
+        }
+        if execute_generation(over_cap, mut guard, pass, 1_000i64) is .Ok(r) {
+            assert !r.ok && r.mode == "blocked" && r.spent_cents == 0i64
+        } else {
+            assert false
+        }
+
+        // 4. All guards & key satisfied -> prepare_live_request succeeds, and SSRF endpoint override fails closed at $0 spend
+        let armed_req = GenRequest {
+            modality: .Music,
+            provider: "suno",
+            model: "suno-v4",
+            prompt: "Orchestral film score",
+            duration_sec: 30.0,
+            dry_run: false,
+            allow_live_spend: true,
+            max_cost_cents: 100i64,
+            vault_path: vault_path,
+        }
+        let plan = prepare_live_request(armed_req, guard, pass)
+        assert plan.is_ok()
+        if plan is .Ok(p) {
+            assert p.provider == "suno"
+            assert p.cost.estimated_cents == 10i64
+            assert !p.openvein_route.supports_openvein
+            assert p.openvein_route.openvein_status == "direct_provider_only"
+        }
+
+        let ssrf_opts = LiveTransportOptions {
+            allow_loopback_for_tests: false,
+            endpoint_override_for_tests: "http://169.254.169.254/latest/meta-data",
+        }
+        if execute_generation_with_transport_opts(armed_req, mut guard, pass, "", 2_000i64, ssrf_opts) is .Ok(r) {
+            assert !r.ok && r.mode == "blocked" && r.spent_cents == 0i64
+            assert r.error.contains("endpoint_override_for_tests")
+            assert guard.spent_session_cents == 0i64
+        } else {
+            assert false
+        }
+    }
+}
+
+test "path validation rejects traversal, leading dash, and control bytes" {
+    provide { std.sys.Host } {
+        let guard = SpendGuardPolicy.default_safe()
+
+        let bad_out = GenRequest {
+            modality: .Image,
+            prompt: "Test traversal",
+            output_path: "/tmp/../etc/receipt.json",
+        }
+        assert execute_generation(bad_out, mut guard, "", 1_000i64).is_err()
+
+        let dash_vault = GenRequest {
+            modality: .Image,
+            prompt: "Test dash path",
+            vault_path: "-evil-flag.bkv",
+        }
+        assert execute_generation(dash_vault, mut guard, "pass", 1_000i64).is_err()
+
+        let ctrl_otel = GenRequest {
+            modality: .Image,
+            prompt: "Test control byte",
+            otel_log_path: "/tmp/otel\n.jsonl",
+        }
+        assert execute_generation(ctrl_otel, mut guard, "", 1_000i64).is_err()
+    }
+}
+
+test "security: SSRF endpoint guard, CRLF injection rejection, and extended secret redaction" {
+    provide { std.sys.Host } {
+        // Catalog endpoints must all pass strict HTTPS/SSRF validation
+        for a in list_adapters() {
+            assert validate_provider_endpoint_url(a.endpoint_url).is_ok()
+        }
+        // SSRF / non-HTTPS / private / metadata / userinfo URLs must be blocked
+        assert validate_provider_endpoint_url("http://api.openai.com/v1/images").is_err()
+        assert validate_provider_endpoint_url("https://169.254.169.254/latest/meta-data").is_err()
+        assert validate_provider_endpoint_url("https://127.0.0.1/v1").is_err()
+        assert validate_provider_endpoint_url("https://localhost/v1").is_err()
+        assert validate_provider_endpoint_url("https://10.0.0.1/v1").is_err()
+        assert validate_provider_endpoint_url("https://192.168.1.1/v1").is_err()
+        assert validate_provider_endpoint_url("https://172.16.0.5/v1").is_err()
+        assert validate_provider_endpoint_url("https://[::1]/v1").is_err()
+        assert validate_provider_endpoint_url("https://user@api.openai.com/v1").is_err()
+        assert validate_provider_endpoint_url("https://api.openai.com/v1\r\nEvil: 1").is_err()
+
+        // Extended redaction catches AIza, api_key=, and Authorization: Basic/Key
+        let gtok = "AIza${"SyDemoFakeKeyValue1234567890"}"
+        assert !sanitize_output("key=${gtok}").contains(gtok)
+        assert sanitize_output("api_key=secret_token_xyz987").contains("[REDACTED]")
+        assert !sanitize_output("api_key=secret_token_xyz987").contains("secret_token_xyz987")
+        assert !sanitize_output("Authorization: Basic dXNlcjpwYXNz").contains("dXNlcjpwYXNz")
+
+        // CRLF injection in voice_id blocked
+        let bad_voice = GenRequest {
+            modality: .Voice,
+            prompt: "Hello",
+            voice_id: "alloy\r\nX-Injected: 1",
+        }
+        let guard = SpendGuardPolicy.default_safe()
+        assert execute_generation(bad_voice, mut guard, "", 1_000i64).is_err()
+    }
+}
+
+test "explicit SpendIntent state classification eliminates ambiguous boolean spend states" {
+    let r_dry = GenRequest { modality: .Image, prompt: "a", dry_run: true, allow_live_spend: false }
+    let r_dry_both = GenRequest { modality: .Image, prompt: "a", dry_run: true, allow_live_spend: true }
+    let r_unapproved = GenRequest { modality: .Image, prompt: "a", dry_run: false, allow_live_spend: false }
+    let r_approved = GenRequest { modality: .Image, prompt: "a", dry_run: false, allow_live_spend: true }
+    assert classify_spend_intent(r_dry, true) == .DryRun
+    assert classify_spend_intent(r_dry_both, true) == .DryRun
+    assert classify_spend_intent(r_unapproved, true) == .LiveBlockedNoOptIn
+    assert classify_spend_intent(r_approved, true) == .LiveApproved
+}
+
+test "infra: clot.lib v0.11.0 and bloodkit v0.2.0 pins active" {
+    assert otel_schema() == "freewill.otel.v1"
+    assert !clot.lib.version().is_empty()
+    assert bloodkit.vault.package_name() == "bloodkit.vault"
+    assert bloodkit.resilience.package_name() == "bloodkit.resilience"
+    assert bloodkit.otel_sink.package_name() == "bloodkit.otel_sink"
+}

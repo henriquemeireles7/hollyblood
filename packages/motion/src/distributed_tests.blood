@@ -1,0 +1,278 @@
+/// Offline tests for deterministic frame-range shard planning, security hygiene,
+/// bit-exact determinism, `bloodserver` worker probing, and real split -> render -> stitch MP4s.
+namespace hollyblood.motion
+
+priv fn assert_partition_invariants(plan: DistributedRenderPlan, expected_total: u64, expected_shards: u64) {
+    assert plan.total_frames == expected_total
+    assert plan.shard_count == expected_shards
+    assert plan.shards.len() == expected_shards
+    let cursor: u64 = 0u64
+    let sum: u64 = 0u64
+    let min_cnt: u64 = expected_total + 1u64
+    let max_cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < plan.shards.len() {
+        let s = plan.shards[i]
+        assert s.shard_idx == i
+        assert s.total_shards == expected_shards
+        assert s.start_frame == cursor
+        assert s.end_frame > s.start_frame
+        assert s.frame_count == (s.end_frame - s.start_frame)
+        assert s.hollyblood_args.len() >= 10u64
+        assert s.bloodserver_args.len() == s.hollyblood_args.len() + 2u64
+        assert s.bloodserver_args[0u64] == "balance"
+        assert s.bloodserver_args[1u64] == "hollyblood"
+        assert plan.concat_manifest.contains("file '${s.output_path}'\n")
+        cursor = s.end_frame
+        sum += s.frame_count
+        if s.frame_count < min_cnt { min_cnt = s.frame_count }
+        if s.frame_count > max_cnt { max_cnt = s.frame_count }
+        i += 1u64
+    }
+    assert cursor == expected_total
+    assert sum == expected_total
+    assert (max_cnt - min_cnt) <= 1u64
+}
+
+test "distributed shard planner enforces exact partition invariants across prime, odd, even, and clamped counts" {
+    // Prime total (17) across 5 shards -> [4, 4, 3, 3, 3]
+    let p_prime = plan_frame_shards("motion", "product_reveal_3d", 320u32, 180u32, 30u32, 17u64, 5u64, "/tmp/out.mp4", "/tmp/shards")
+    assert p_prime is .Ok(_)
+    if p_prime is .Ok(plan) {
+        assert_partition_invariants(plan, 17u64, 5u64)
+        assert plan.shards[0u64].frame_count == 4u64
+        assert plan.shards[1u64].frame_count == 4u64
+        assert plan.shards[2u64].frame_count == 3u64
+        assert plan.shards[4u64].end_frame == 17u64
+        assert !plan.job_id.is_empty()
+        // Determinism: identical inputs produce identical job_id and manifest
+        let p_again = plan_frame_shards("motion", "product_reveal_3d", 320u32, 180u32, 30u32, 17u64, 5u64, "/tmp/out.mp4", "/tmp/shards/")
+        assert p_again is .Ok(_)
+        if p_again is .Ok(plan2) {
+            assert plan.job_id == plan2.job_id
+            assert plan.concat_manifest == plan2.concat_manifest
+        }
+    }
+
+    // Even total (12) across 4 shards -> [3, 3, 3, 3]
+    let p_even = plan_frame_shards("film", "liquid_splash", 320u32, 180u32, 24u32, 12u64, 4u64, "/tmp/f.mp4", "/tmp/fshards")
+    assert p_even is .Ok(_)
+    if p_even is .Ok(plan) {
+        assert_partition_invariants(plan, 12u64, 4u64)
+        assert plan.pipeline == "film"
+    }
+
+    // Odd total (9) across 2 shards -> [5, 4]
+    let p_odd = plan_frame_shards("motion", "animated_title", 160u32, 90u32, 10u32, 9u64, 2u64, "/tmp/o.mp4", "/tmp/oshards")
+    assert p_odd is .Ok(_)
+    if p_odd is .Ok(plan) {
+        assert_partition_invariants(plan, 9u64, 2u64)
+        assert plan.shards[0u64].frame_count == 5u64
+        assert plan.shards[1u64].frame_count == 4u64
+    }
+
+    // Clamping: shard_count (12) > total_frames (5) -> clamped to 5 shards of 1 frame each
+    let p_clamp = plan_frame_shards("film", "openpbr_product", 160u32, 90u32, 10u32, 5u64, 12u64, "/tmp/c.mp4", "/tmp/cshards")
+    assert p_clamp is .Ok(_)
+    if p_clamp is .Ok(plan) {
+        assert_partition_invariants(plan, 5u64, 5u64)
+    }
+
+    // Single frame edge case
+    let p_one = plan_frame_shards("motion", "trailer", 160u32, 90u32, 10u32, 1u64, 1u64, "/tmp/one.mp4", "/tmp/one_s")
+    assert p_one is .Ok(_)
+    if p_one is .Ok(plan) {
+        assert_partition_invariants(plan, 1u64, 1u64)
+    }
+}
+
+test "distributed planner and stitcher reject invalid caps, modes, and injection paths" {
+    // Exec mode parsing
+    assert parse_shard_exec_mode("plan_only") == .Ok(ShardExecMode.PlanOnly)
+    assert parse_shard_exec_mode("local-direct") == .Ok(ShardExecMode.LocalDirect)
+    assert parse_shard_exec_mode("bloodserver_balance") == .Ok(ShardExecMode.BloodserverBalance)
+    assert parse_shard_exec_mode("invalid_mode").is_err()
+    assert shard_exec_mode_name(ShardExecMode.PlanOnly) == "plan_only"
+    assert shard_exec_mode_name(ShardExecMode.LocalDirect) == "local_direct"
+    assert shard_exec_mode_name(ShardExecMode.BloodserverBalance) == "bloodserver_balance"
+
+    // Shard cap and frame cap rejection
+    assert plan_frame_shards("motion", "animated_title", 160u32, 90u32, 10u32, 10u64, 0u64, "/tmp/a.mp4", "/tmp/s").is_err()
+    assert plan_frame_shards("motion", "animated_title", 160u32, 90u32, 10u32, 10u64, 65u64, "/tmp/a.mp4", "/tmp/s").is_err()
+    assert plan_frame_shards("motion", "animated_title", 160u32, 90u32, 10u32, 0u64, 2u64, "/tmp/a.mp4", "/tmp/s").is_err()
+    assert plan_frame_shards("motion", "animated_title", 160u32, 90u32, 10u32, 4000u64, 2u64, "/tmp/a.mp4", "/tmp/s").is_err()
+
+    // Path injection rejection (traversal, leading dash, protocol colon, single quote, shell metachar)
+    assert plan_frame_shards("motion", "animated_title", 160u32, 90u32, 10u32, 10u64, 2u64, "../evil.mp4", "/tmp/s").is_err()
+    assert plan_frame_shards("motion", "animated_title", 160u32, 90u32, 10u32, 10u64, 2u64, "-y", "/tmp/s").is_err()
+    assert plan_frame_shards("motion", "animated_title", 160u32, 90u32, 10u32, 10u64, 2u64, "http://evil/a.mp4", "/tmp/s").is_err()
+    assert plan_frame_shards("motion", "animated_title", 160u32, 90u32, 10u32, 10u64, 2u64, "/tmp/a.mp4", "/tmp/bad'dir").is_err()
+    assert plan_frame_shards("motion", "animated_title", 160u32, 90u32, 10u32, 10u64, 2u64, "/tmp/a.mp4", "/tmp/s;rm").is_err()
+    assert plan_frame_shards("unknown", "animated_title", 160u32, 90u32, 10u32, 10u64, 2u64, "/tmp/a.mp4", "/tmp/s").is_err()
+
+    provide { std.sys.Host } {
+        let empty: [str; 0] = []
+        assert stitch_shard_mp4s(empty, "/tmp/out.mp4").is_err()
+        assert stitch_shard_mp4s(["../evil.mp4"], "/tmp/out.mp4").is_err()
+        assert stitch_shard_mp4s(["/tmp/nonexistent_hb_shard_999.mp4"], "/tmp/out.mp4").is_err()
+    }
+}
+
+test "bit-exact determinism: sharded frame rendering matches full-scene frame RGBA bytes identically" {
+    // MotionSceneSpec: frame k rendered via shard range context matches render_frame_rgba(spec, k)
+    let m_spec = MotionSceneSpec {
+        template: "product_reveal_3d",
+        title: "HOLLYBLOOD",
+        subtitle: "SHARD EXACT",
+        badge: "A5",
+        width: 160u32,
+        height: 90u32,
+        fps: 10u32,
+        duration_ms: 900u64,
+        seed: 77u64,
+    }
+    let m_total = motion_total_frames(m_spec)
+    assert m_total == 9u64
+    let .Ok(m_plan) = plan_frame_shards("motion", m_spec.template, m_spec.width, m_spec.height, m_spec.fps, m_total, 3u64, "/tmp/m.mp4", "/tmp/ms") else {
+        assert false
+        return
+    }
+    let .Ok(tmpl) = parse_motion_template(m_spec.template) else { assert false; return }
+    let si: u64 = 0u64
+    while si < m_plan.shards.len() {
+        let s = m_plan.shards[si]
+        let f = s.start_frame
+        while f < s.end_frame {
+            let .Ok(full_fb) = render_frame_rgba(m_spec, f) else { assert false; return }
+            let shard_fb = render_template_frame(m_spec, tmpl, f, m_plan.total_frames)
+            assert shard_fb.rgba == full_fb.rgba
+            f += 1u64
+        }
+        si += 1u64
+    }
+
+    // FilmSpec (liquid_splash): frame k in shard matches full render_cinema3d_frame_resolved
+    let f_spec = FilmSpec {
+        template: "liquid_splash",
+        width: 160u32,
+        height: 90u32,
+        fps: 10u32,
+        duration_ms: 900u64,
+        seed: 99u64,
+        params: [FilmParam { key: "glaze", value: "0.8" }],
+    }
+    let .Ok(resolved) = validate_film_spec(f_spec) else { assert false; return }
+    let f_total = film_total_frames(f_spec)
+    let .Ok(f_plan) = plan_frame_shards("film", f_spec.template, f_spec.width, f_spec.height, f_spec.fps, f_total, 3u64, "/tmp/f.mp4", "/tmp/fs") else {
+        assert false
+        return
+    }
+    let fj: u64 = 0u64
+    while fj < f_plan.shards.len() {
+        let s = f_plan.shards[fj]
+        let f = s.start_frame
+        while f < s.end_frame {
+            let full_fb = render_cinema3d_frame_resolved(f_spec, resolved, f, f_total)
+            let shard_fb = render_cinema3d_frame_resolved(f_spec, resolved, f, f_plan.total_frames)
+            assert shard_fb.rgba == full_fb.rgba
+            f += 1u64
+        }
+        fj += 1u64
+    }
+}
+
+test "probe_bloodserver_workers runs safely and reports accurate artifact_locality_note" {
+    provide { std.sys.Host } {
+        let w = probe_bloodserver_workers()
+        assert !w.artifact_locality_note.is_empty()
+        assert w.artifact_locality_note.contains("local_shared") || w.artifact_locality_note.contains("remote_pull_required")
+        if w.available {
+            assert !w.binary_path.is_empty()
+            assert !w.raw_status_json.is_empty()
+        }
+    }
+}
+
+test "end-to-end distributed split, 3-shard render, and concat stream-copy stitch for MotionSceneSpec and FilmSpec" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("hb-dist-")?
+        defer { let _ = try td.close() }
+
+        // 1. MotionSceneSpec: PlanOnly + LocalDirect (3 shards -> stitched MP4)
+        let m_spec = MotionSceneSpec {
+            template: "animated_title",
+            title: "HOLLYBLOOD",
+            subtitle: "DISTRIBUTED 3 SHARDS",
+            badge: "WAVE2",
+            width: 160u32,
+            height: 90u32,
+            fps: 10u32,
+            duration_ms: 900u64,
+            seed: 42u64,
+        }
+        let m_out = std.path.join(td.path(), "motion_stitched.mp4")
+        let m_sdir = std.path.join(td.path(), "motion_shards")
+
+        let m_plan_res = execute_distributed_motion_render(m_spec, 3u64, ShardExecMode.PlanOnly, m_out, m_sdir)
+        assert m_plan_res is .Ok(_)
+        if m_plan_res is .Ok(pr) {
+            assert pr.ok
+            assert pr.mode == "plan_only"
+            assert pr.plan.shard_count == 3u64
+            assert pr.shard_results.is_empty()
+            assert pr.stitched_bytes == 0u64
+        }
+
+        let m_exec = execute_distributed_motion_render(m_spec, 3u64, ShardExecMode.LocalDirect, m_out, m_sdir)
+        assert m_exec is .Ok(_)
+        if m_exec is .Ok(res) {
+            assert res.ok
+            assert res.mode == "local_direct"
+            assert res.plan.artifact_locality == "local_shared"
+            assert res.shard_results.len() == 3u64
+            assert res.shard_results[0u64].bytes_written > 0u64
+            assert res.shard_results[1u64].bytes_written > 0u64
+            assert res.shard_results[2u64].bytes_written > 0u64
+            assert res.stitched_output_path == m_out
+            assert res.stitched_bytes > 500u64
+            let st_m = try std.sys.Fs.stat(m_out)
+            assert st_m is .Ok(_)
+        }
+
+        // Invalid range guard on direct range renderer
+        assert render_motion_frame_range_mp4(m_spec, 5u64, 5u64, std.path.join(td.path(), "bad1.mp4")).is_err()
+        assert render_motion_frame_range_mp4(m_spec, 0u64, 99u64, std.path.join(td.path(), "bad2.mp4")).is_err()
+
+        // 2. FilmSpec (liquid_splash): LocalDirect (3 shards -> stitched MP4)
+        let f_spec = FilmSpec {
+            template: "liquid_splash",
+            width: 160u32,
+            height: 90u32,
+            fps: 10u32,
+            duration_ms: 900u64,
+            seed: 55u64,
+            grade: "agx",
+            params: [FilmParam { key: "splash_height", value: "1.15" }],
+        }
+        let f_out = std.path.join(td.path(), "film_stitched.mp4")
+        let f_sdir = std.path.join(td.path(), "film_shards")
+
+        let f_exec = execute_distributed_film_render(f_spec, 3u64, ShardExecMode.LocalDirect, f_out, f_sdir)
+        assert f_exec is .Ok(_)
+        if f_exec is .Ok(res) {
+            assert res.ok
+            assert res.mode == "local_direct"
+            assert res.shard_results.len() == 3u64
+            assert res.shard_results[0u64].frame_count == 3u64
+            assert res.shard_results[1u64].frame_count == 3u64
+            assert res.shard_results[2u64].frame_count == 3u64
+            assert res.shard_results[0u64].bytes_written > 0u64
+            assert res.stitched_output_path == f_out
+            assert res.stitched_bytes > 500u64
+            let st_f = try std.sys.Fs.stat(f_out)
+            assert st_f is .Ok(_)
+        }
+
+        assert render_film_frame_range_mp4(f_spec, 4u64, 2u64, std.path.join(td.path(), "fbad.mp4")).is_err()
+    }
+}

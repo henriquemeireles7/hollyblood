@@ -1,0 +1,48 @@
+namespace hollyblood.edit
+
+/// Audio-only twin of `build_timeline_v2_filtergraph` for the loudnorm measure pass, returning
+/// `(pre_input_args, filtergraph, audio_label)`: every input is opened with `-vn`, no video filter
+/// is emitted, and the log level is `info` so FFmpeg prints the `loudnorm` JSON report. The audio
+/// statements match the final graph's, so pass 2 normalizes exactly what was measured. The label is
+/// empty when the timeline has no audio.
+pub fn build_timeline_v2_loudness_graph(
+    spec: TimelineV2Spec,
+    media_meta: [ResolvedMediaMeta],
+    measure_filter: str,
+) -> Result<(Vec<str>, str, str), str> {
+    let pre: Vec<str> = ["-y", "-hide_banner", "-nostats", "-loglevel", "info"]
+    let st = new_v2_state(pre, "", true)
+    let _ = compile_v2_tracks(mut st, spec, media_meta)?
+    compile_audio_layers_v2(mut st, spec.audio_layers.view_of())
+    let a_lbl = finalize_v2_audio_chain(mut st, measure_filter)
+    .Ok((st.pre, st.fc, a_lbl))
+}
+
+/// Pass 1 of two-pass loudnorm on the audio-only graph, returning `(filter, two_pass)`: the linear
+/// pass-2 filter when measurement succeeds, else one-pass `loudnorm` (silent or too-short audio).
+priv fn resolve_v2_loudnorm_filter(
+    spec: TimelineV2Spec,
+    meta: [ResolvedMediaMeta],
+) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !spec.export.normalize_loudness { return ("", false) }
+    let measure_f = build_loudnorm_measure_filter(spec.export.target_lufs, spec.export.true_peak_dbtp, spec.export.lra)
+    if build_timeline_v2_loudness_graph(spec, meta, measure_f) is .Ok((pre, fc, a_lbl)) {
+        if !a_lbl.is_empty() {
+            let res = run_ffmpeg_with_script(
+                pre.view_of(),
+                "-/filter_complex",
+                fc,
+                ["-map", a_lbl.clone(), "-f", "null", "-"],
+                DEFAULT_FFMPEG_TIMEOUT_MS,
+            )
+            if res.ok {
+                if parse_loudnorm_json(res.stderr) is .Ok(rep) {
+                    if rep.input_i > -70.0 && rep.input_tp > -90.0 {
+                        return (build_loudnorm_apply_filter(spec.export.target_lufs, spec.export.true_peak_dbtp, spec.export.lra, rep), true)
+                    }
+                }
+            }
+        }
+    }
+    ("loudnorm=I=${spec.export.target_lufs}:TP=${spec.export.true_peak_dbtp}:LRA=${spec.export.lra}", false)
+}

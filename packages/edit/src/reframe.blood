@@ -1,0 +1,168 @@
+/// Active-speaker reframing. Input boxes are normalized to the source frame,
+/// one timestamped active subject per sample, plus an optional second track.
+namespace hollyblood.edit
+
+@derive(std.Json, Eq, Show)
+pub struct SubjectBox {
+    pub at_ms: u64
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub speaker_id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReframeTrack {
+    pub active: Vec<SubjectBox>
+    pub secondary: Vec<SubjectBox> = []
+    pub cuts_ms: Vec<u64> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReframeKeyframe {
+    pub at_ms: u64
+    pub x: u64
+    pub y: u64
+    pub snap: bool
+    pub speaker_id: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReframePlan {
+    pub width: u64
+    pub height: u64
+    pub primary: Vec<ReframeKeyframe>
+    pub secondary: Vec<ReframeKeyframe>
+}
+
+priv fn check_subjects(boxes: [SubjectBox], duration: u64) -> Result<bool, str> {
+    if boxes.len == 0u64 || boxes.len > 20_000u64 || boxes[0u64].at_ms != 0u64 {
+        return .Err("expected 1..20000 subjects starting at zero")
+    }
+    let i = 0u64
+    for b in boxes {
+        if i > 0u64 && b.at_ms <= boxes[i - 1u64].at_ms { return .Err("subject times must increase") }
+        if b.at_ms >= duration || b.speaker_id.len() > 128u64 { return .Err("invalid subject timestamp or id") }
+        if !(b.x >= 0.0 && b.width > 0.0 && b.x + b.width <= 1.0) { return .Err("invalid normalized horizontal bounds") }
+        if !(b.y >= 0.0 && b.height > 0.0 && b.y + b.height <= 1.0) { return .Err("invalid normalized vertical bounds") }
+        i += 1u64
+    }
+    .Ok(true)
+}
+
+priv fn crop_origin(center: f64, source: u64, crop: u64) -> f64 {
+    // Quantize the target before easing so pans settle on the same chroma pair as cuts.
+    let last = (source - crop) / 2u64 * 2u64
+    let x = std.num.clamp<f64>(center * source.to_f64() - crop.to_f64() / 2.0, 0.0, last.to_f64())
+    pixel_pair(x).to_f64()
+}
+
+priv fn pixel_pair(x: f64) -> u64 {
+    std.f64.round(x / 2.0).to_u64() * 2u64
+}
+
+priv fn pan_track(boxes: [SubjectBox], cuts: [u64], info: MediaProbeInfo, w: u64, h: u64) -> Result<Vec<ReframeKeyframe>, str> {
+    let _ = check_subjects(boxes, info.duration_ms)?
+    let keys: Vec<ReframeKeyframe> = []
+    let bi = 0u64
+    let ci = 0u64
+    let f = 0u64
+    let ox = 0.0
+    let oy = 0.0
+    let from_x = 0.0
+    let from_y = 0.0
+    let since = 0u64
+    let at = 0u64
+    while at < info.duration_ms {
+        let changed = false
+        while bi + 1u64 < boxes.len && boxes[bi + 1u64].at_ms <= at {
+            bi += 1u64
+            changed = true
+        }
+        let snap = f == 0u64
+        while ci < cuts.len && cuts[ci] <= at {
+            ci += 1u64
+            snap = true
+        }
+        let b = boxes[bi]
+        let tx = crop_origin(b.x + b.width * 0.5, info.width.to_u64(), w)
+        let ty = crop_origin(b.y + b.height * 0.5, info.height.to_u64(), h)
+        if changed || snap {
+            from_x = if snap { tx } else { ox }
+            from_y = if snap { ty } else { oy }
+            since = at
+        }
+        let u = spring_progress((at - since).to_f64() / 1000.0 + 1.0 / info.fps, 196.0, 28.0)
+        ox = from_x + (tx - from_x) * u
+        oy = from_y + (ty - from_y) * u
+        let x = pixel_pair(ox)
+        let y = pixel_pair(oy)
+        let n = keys.len()
+        if snap || changed || x != keys[n - 1u64].x || y != keys[n - 1u64].y {
+            keys.push(ReframeKeyframe { at_ms: at, x: x, y: y, snap: snap, speaker_id: b.speaker_id.clone() })
+            if keys.len() > 10_000u64 { return .Err("too many crop commands, divide input into shorter clips") }
+        }
+        f += 1u64
+        at = std.f64.round(f.to_f64() * 1000.0 / info.fps).to_u64()
+    }
+    .Ok(keys)
+}
+
+/// Largest exact 9:16 crop without upscaling. A second track stacks two 9:8 views.
+pub fn plan_reframe(info: MediaProbeInfo, track: ReframeTrack) -> Result<ReframePlan, str> {
+    if !info.has_video || !(info.fps > 0.0 && info.fps <= 240.0) || info.duration_ms == 0u64 || info.duration_ms > 3_600_000u64 {
+        return .Err("expected a video of at most one hour with 0 < fps <= 240")
+    }
+    let prev = 0u64
+    for cut in track.cuts_ms {
+        if cut <= prev || cut >= info.duration_ms { return .Err("shot cuts must increase strictly inside the video") }
+        prev = cut
+    }
+    let rows = if track.secondary.is_empty() { 16u64 } else { 8u64 }
+    let units = std.num.min<u64>(info.width.to_u64() / 9u64, info.height.to_u64() / rows) / 2u64 * 2u64
+    if units == 0u64 { return .Err("source too small for 9:16") }
+    let w = 9u64 * units
+    let h = rows * units
+    let first = pan_track(track.active.view_of(), track.cuts_ms.view_of(), info, w, h)?
+    let second = if track.secondary.is_empty() { [] } else {
+        pan_track(track.secondary.view_of(), track.cuts_ms.view_of(), info, w, h)?
+    }
+    .Ok(ReframePlan { width: w, height: units * 16u64, primary: first, secondary: second })
+}
+
+// Only bounded numeric coordinates enter the command stream, never speaker text.
+// Schedule 1 ms early to tolerate fractional-frame timestamp rounding.
+priv fn crop_chain(keys: [ReframeKeyframe], w: u64, h: u64, id: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(keys.len * 40u64)
+    buf.push_str("sendcmd=c='")
+    for key in keys {
+        let t = if key.at_ms > 0u64 { key.at_ms - 1u64 } else { 0u64 }
+        buf.push_str("${format_ms_seconds(t)} crop@${id} x ${key.x}, crop@${id} y ${key.y};")
+    }
+    buf.push_str("',crop@${id}=${w}:${h}:${keys[0u64].x}:${keys[0u64].y},setsar=1")
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+priv fn reframe_graph(plan: ReframePlan) -> str {
+    if plan.secondary.is_empty() {
+        let chain = crop_chain(plan.primary.view_of(), plan.width, plan.height, "a")
+        return "[0:v]${chain}[v]"
+    }
+    let a = crop_chain(plan.primary.view_of(), plan.width, plan.height / 2u64, "a")
+    let b = crop_chain(plan.secondary.view_of(), plan.width, plan.height / 2u64, "b")
+    "[0:v]split=2[a][b];[a]${a}[top];[b]${b}[bottom];[top][bottom]vstack=inputs=2[v]"
+}
+
+pub fn render_reframe(input: str, output: str, track: ReframeTrack) -> Result<ReframePlan, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !is_safe_media_path(input) || !is_safe_media_path(output) || input == output || !output.ends_with(".mp4") {
+        return .Err("expected safe, distinct input and .mp4 output paths")
+    }
+    let info = probe_media_info(input)?
+    let plan = plan_reframe(info, track)?
+    let res = run_ffmpeg_with_script(["-n", "-loglevel", "error", "-i", input.clone()], "-/filter_complex", reframe_graph(plan),
+        ["-map", "[v]", "-map", "0:a?", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-c:a", "aac", "-movflags", "+faststart", output.clone()],
+        DEFAULT_FFMPEG_TIMEOUT_MS)
+    if !res.ok { return .Err("reframe failed: ${res.stderr.trim()} ${res.blocked_reason}") }
+    .Ok(plan)
+}

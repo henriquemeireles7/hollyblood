@@ -1,0 +1,309 @@
+/// TransitionSeries: an ordered list of scenes joined by transitions, plus free-placed media
+/// layers (picture-in-picture video, image stickers, audio beds). A series compiles to a
+/// `hollyblood.timeline.v2` spec and renders through the v2 export graph, so scenes can mix
+/// rendered motion compositions, video files and stills.
+namespace hollyblood.cli
+
+pub const SERIES_SCHEMA_VERSION: str = "hollyblood.series.v1"
+pub const MAX_SERIES_SCENES: u64 = 48u64
+pub const MAX_SERIES_VISUAL_LAYERS: u64 = 15u64
+pub const MAX_SERIES_AUDIO_LAYERS: u64 = 8u64
+
+@derive(std.Json, Eq, Show)
+pub struct SeriesScene {
+    pub id: str = ""
+    pub kind: str = "video"
+    pub source_path: str = ""
+    pub source_start_ms: u64 = 0u64
+    pub duration_ms: u64 = 0u64
+    pub transition_in: hollyblood.edit.TransitionSpec = hollyblood.edit.TransitionSpec {}
+    pub mute: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MediaLayer {
+    pub id: str = ""
+    pub kind: str = "image"
+    pub source_path: str = ""
+    pub start_ms: u64 = 0u64
+    pub duration_ms: u64 = 0u64
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub opacity: f64 = 1.0
+    pub fit_mode: str = "contain"
+    pub gain_db: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TransitionSeriesSpec {
+    pub schema_version: str = "hollyblood.series.v1"
+    pub id: str = ""
+    pub title: str = ""
+    pub width: u32 = 1920u32
+    pub height: u32 = 1080u32
+    pub fps: u32 = 30u32
+    pub scenes: Vec<SeriesScene> = []
+    pub layers: Vec<MediaLayer> = []
+    pub export: hollyblood.edit.ExportSpec
+    pub work_dir: str = ""
+    pub emit_progress_ndjson: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SeriesRenderResult {
+    pub ok: bool = true
+    pub scene_count: u64 = 0u64
+    pub layer_count: u64 = 0u64
+    pub compositions_rendered: u64 = 0u64
+    pub timeline_tracks: u64 = 0u64
+    pub export: hollyblood.edit.ExportResult
+}
+
+priv fn series_kind(raw: str) -> str {
+    hollyblood.core.ascii_lower_trim(raw)
+}
+
+priv fn validate_series_scene(sc: SeriesScene, idx: u64) -> Result<bool, str> {
+    let kind = series_kind(sc.kind)
+    if kind != "video" && kind != "image" && kind != "composition" {
+        return .Err("scene ${idx}: unsupported kind ${sc.kind} (expected video|image|composition)")
+    }
+    if !hollyblood.edit.is_safe_media_path(sc.source_path) {
+        return .Err("scene ${idx}: unsafe or empty source_path")
+    }
+    if kind == "image" && sc.duration_ms == 0u64 {
+        return .Err("scene ${idx}: image scenes need duration_ms")
+    }
+    let _ = hollyblood.edit.parse_transition_kind(sc.transition_in.kind)?
+    .Ok(true)
+}
+
+priv fn validate_series_layer(l: MediaLayer, idx: u64) -> Result<bool, str> {
+    let kind = series_kind(l.kind)
+    if kind != "video" && kind != "image" && kind != "audio" {
+        return .Err("layer ${idx}: unsupported kind ${l.kind} (expected video|image|audio)")
+    }
+    if !hollyblood.edit.is_safe_media_path(l.source_path) {
+        return .Err("layer ${idx}: unsafe or empty source_path")
+    }
+    if kind == "image" && l.duration_ms == 0u64 {
+        return .Err("layer ${idx}: image layers need duration_ms")
+    }
+    .Ok(true)
+}
+
+priv fn count_audio_layers(layers: [MediaLayer]) -> u64 {
+    let n: u64 = 0u64
+    for l in layers {
+        if series_kind(l.kind) == "audio" { n += 1u64 }
+    }
+    n
+}
+
+/// Validates the series envelope, scenes and layers (the compiled timeline is validated again).
+pub fn validate_transition_series(spec: TransitionSeriesSpec) -> Result<bool, str> {
+    if spec.schema_version != SERIES_SCHEMA_VERSION {
+        return .Err("unsupported series schema_version: ${spec.schema_version}")
+    }
+    if spec.scenes.is_empty() { return .Err("series needs at least one scene") }
+    if spec.scenes.len() > MAX_SERIES_SCENES {
+        return .Err("scene count (${spec.scenes.len()}) exceeds ${MAX_SERIES_SCENES}")
+    }
+    let audio = count_audio_layers(spec.layers.view_of())
+    if audio > MAX_SERIES_AUDIO_LAYERS { return .Err("audio layer count exceeds ${MAX_SERIES_AUDIO_LAYERS}") }
+    if spec.layers.len() - audio > MAX_SERIES_VISUAL_LAYERS {
+        return .Err("visual layer count exceeds ${MAX_SERIES_VISUAL_LAYERS}")
+    }
+    let i: u64 = 0u64
+    while i < spec.scenes.len() {
+        let _ = validate_series_scene(spec.scenes[i], i)?
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < spec.layers.len() {
+        let _ = validate_series_layer(spec.layers[j], j)?
+        j += 1u64
+    }
+    if !spec.work_dir.is_empty() && !hollyblood.edit.is_safe_media_path(spec.work_dir) {
+        return .Err("unsafe series work_dir")
+    }
+    .Ok(true)
+}
+
+/// Directory for rendered composition scenes (`work_dir`, else `<output>.work`).
+pub fn series_work_dir(spec: TransitionSeriesSpec) -> str {
+    if !spec.work_dir.is_empty() { spec.work_dir.clone() } else { "${spec.export.output_path}.work" }
+}
+
+/// Where scene `idx` lands after resolution: composition scenes render to the work dir,
+/// media scenes keep their own path.
+pub fn series_scene_output_path(spec: TransitionSeriesSpec, idx: u64) -> str {
+    let sc = spec.scenes[idx]
+    if series_kind(sc.kind) == "composition" { "${series_work_dir(spec)}/scene_${idx}.mp4" } else { sc.source_path.clone() }
+}
+
+priv fn series_base_clip(spec: TransitionSeriesSpec, sc: SeriesScene, idx: u64, path: str) -> hollyblood.edit.TrackClip {
+    let kind = if series_kind(sc.kind) == "image" { "image" } else { "video" }
+    let tr = if idx == 0u64 { hollyblood.edit.TransitionSpec {} } else { sc.transition_in.clone() }
+    hollyblood.edit.TrackClip {
+        id: if sc.id.is_empty() { "scene-${idx}" } else { sc.id.clone() },
+        source_path: path.clone(),
+        kind,
+        source_start_ms: sc.source_start_ms,
+        duration_ms: sc.duration_ms,
+        width: spec.width,
+        height: spec.height,
+        fit_mode: "cover",
+        mute: sc.mute,
+        transition_in: tr,
+    }
+}
+
+priv fn series_layer_track(l: MediaLayer, idx: u64, z: i32) -> hollyblood.edit.VideoTrack {
+    let clip = hollyblood.edit.TrackClip {
+        id: if l.id.is_empty() { "layer-${idx}" } else { l.id.clone() },
+        source_path: l.source_path.clone(),
+        kind: series_kind(l.kind),
+        timeline_start_ms: l.start_ms,
+        duration_ms: l.duration_ms,
+        x: l.x,
+        y: l.y,
+        width: l.width,
+        height: l.height,
+        opacity: l.opacity,
+        fit_mode: l.fit_mode.clone(),
+        mute: true,
+    }
+    hollyblood.edit.VideoTrack { id: "layer-track-${idx}", z_index: z, clips: [clip] }
+}
+
+/// Pure compiler: series + resolved per-scene source paths -> `TimelineV2Spec`.
+/// Scenes become the base track (transitions overlap neighbours); each visual layer gets its
+/// own overlay track in declaration order; audio layers become timeline audio layers.
+pub fn compile_series_to_timeline(spec: TransitionSeriesSpec, scene_paths: [str]) -> Result<hollyblood.edit.TimelineV2Spec, str> {
+    let _ = validate_transition_series(spec)?
+    if scene_paths.len != spec.scenes.len() {
+        return .Err("scene path count (${scene_paths.len}) does not match scene count (${spec.scenes.len()})")
+    }
+    let base: Vec<hollyblood.edit.TrackClip> = Vec.with_capacity(spec.scenes.len())
+    let i: u64 = 0u64
+    while i < spec.scenes.len() {
+        base.push(series_base_clip(spec, spec.scenes[i], i, scene_paths[i]))
+        i += 1u64
+    }
+    let tracks: Vec<hollyblood.edit.VideoTrack> = Vec.with_capacity(spec.layers.len() + 1u64)
+    tracks.push(hollyblood.edit.VideoTrack { id: "series-base", z_index: 0i32, clips: base })
+    let audio: Vec<hollyblood.edit.AudioLayer> = Vec.with_capacity(spec.layers.len())
+    let z: i32 = 1i32
+    let j: u64 = 0u64
+    while j < spec.layers.len() {
+        let l = spec.layers[j]
+        if series_kind(l.kind) == "audio" {
+            audio.push(hollyblood.edit.AudioLayer {
+                id: if l.id.is_empty() { "audio-${j}" } else { l.id.clone() },
+                source_path: l.source_path.clone(), offset_ms: l.start_ms, gain_db: l.gain_db,
+            })
+        } else {
+            tracks.push(series_layer_track(l, j, z))
+            z += 1i32
+        }
+        j += 1u64
+    }
+    let tl = hollyblood.edit.TimelineV2Spec {
+        schema_version: hollyblood.edit.TIMELINE_V2_SCHEMA_VERSION,
+        id: spec.id.clone(),
+        title: spec.title.clone(),
+        width: spec.width,
+        height: spec.height,
+        fps: spec.fps,
+        tracks,
+        audio_layers: audio,
+        export: spec.export.clone(),
+        emit_progress_ndjson: spec.emit_progress_ndjson,
+    }
+    let _ = hollyblood.edit.validate_timeline_v2(tl)?
+    .Ok(tl)
+}
+
+/// Planned scene paths without rendering anything (composition scenes point at the work dir).
+pub fn planned_series_scene_paths(spec: TransitionSeriesSpec) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(spec.scenes.len())
+    let i: u64 = 0u64
+    while i < spec.scenes.len() {
+        out.push(series_scene_output_path(spec, i))
+        i += 1u64
+    }
+    out
+}
+
+priv fn render_series_compositions(spec: TransitionSeriesSpec) -> Result<u64, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let rendered: u64 = 0u64
+    let i: u64 = 0u64
+    while i < spec.scenes.len() {
+        let sc = spec.scenes[i]
+        if series_kind(sc.kind) == "composition" {
+            let raw = read_safe_text_file(sc.source_path, "scene composition")?
+            let comp = hollyblood.motion.parse_composition_json(raw)?
+            let out = series_scene_output_path(spec, i)
+            let _ = hollyblood.motion.render_composition_mp4(comp, out)?
+            rendered += 1u64
+        }
+        i += 1u64
+    }
+    .Ok(rendered)
+}
+
+/// Renders composition scenes, compiles the series to a v2 timeline and exports it.
+pub fn render_transition_series(spec: TransitionSeriesSpec) -> Result<SeriesRenderResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let paths = planned_series_scene_paths(spec)
+    let tl = compile_series_to_timeline(spec, paths.view_of())?
+    let comps = render_series_compositions(spec)?
+    let tracks = tl.tracks.len()
+    let export = hollyblood.edit.render_timeline_v2(tl)?
+    .Ok(SeriesRenderResult {
+        ok: true, scene_count: spec.scenes.len(), layer_count: spec.layers.len(),
+        compositions_rendered: comps, timeline_tracks: tracks, export,
+    })
+}
+
+pub fn parse_transition_series_json(raw: str) -> Result<TransitionSeriesSpec, str> {
+    let dec = try std.json.decode<TransitionSeriesSpec>(raw)
+    match dec {
+        .Ok(s) => .Ok(s)
+        .Err(std.json.Bad { at, .. }) => .Err("invalid series JSON at byte ${at}")
+    }
+}
+
+/// `hollyblood series <plan|render> --spec <series.json>`.
+pub fn cmd_series(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let usage = "usage: hollyblood series <plan|render> --spec <series.json>"
+    if args.is_empty() { return err_json("missing_subcommand", usage) }
+    let action = hollyblood.core.ascii_lower_trim(args[0u64])
+    let rest = slice_args(args, 1u64)
+    let spec_path = flag_str(rest.view_of(), "--spec", "")
+    if spec_path.is_empty() { return err_json("missing_spec", usage) }
+    let raw = match read_safe_text_file(spec_path, "series_spec") {
+        .Ok(r) => r
+        .Err(e) => return err_json("bad_series_spec", e)
+    }
+    let spec = match parse_transition_series_json(raw) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_series_spec", e)
+    }
+    match action {
+        "plan" => {
+            let paths = planned_series_scene_paths(spec)
+            match compile_series_to_timeline(spec, paths.view_of()) {
+                .Ok(tl) => (0u8, hollyblood.edit.timeline_v2_to_json(tl))
+                .Err(e) => err_json("series_plan_failed", e)
+            }
+        }
+        "render" => match render_transition_series(spec) {
+            .Ok(res) => (0u8, std.json.encode(res))
+            .Err(e) => err_json("series_render_failed", e)
+        }
+        _ => err_json("unknown_subcommand", "unknown series action: ${args[0u64]} (expected plan|render)")
+    }
+}

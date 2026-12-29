@@ -1,0 +1,161 @@
+/// Headless JSON CLI for Phase 8 motion editing: `edit captions-kinetic`, `edit speed-ramp`,
+/// `edit beats`, and `edit beat-cut`.
+namespace hollyblood.cli
+
+pub const MAX_CLI_RAMP_POINTS: u64 = 64u64
+
+priv fn load_kinetic_transcript(path: str) -> Result<(Vec<hollyblood.edit.WordToken>, Vec<hollyblood.edit.SpeakerSegment>), str> needs { std.sys.Fs } {
+    let raw = read_safe_text_file(path, "transcript")?
+    let doc: Option<hollyblood.edit.TranscriptDoc> = try std.json.decode<hollyblood.edit.TranscriptDoc>(raw)
+    if doc is .Some(d) {
+        if !d.words.is_empty() { return .Ok((d.words, d.speaker_segments)) }
+    }
+    let arr: Option<Vec<hollyblood.edit.WordToken>> = try std.json.decode<Vec<hollyblood.edit.WordToken>>(raw)
+    match arr {
+        .Some(w) => .Ok((w, []))
+        .None => .Err("transcript must be a TranscriptDoc or a WordToken array")
+    }
+}
+
+/// Resolves a caption style from `--style` JSON, then `--brand` kit tokens, then flag overrides.
+pub fn resolve_kinetic_style(args: [str]) -> Result<hollyblood.edit.CaptionStyleSpec, str> needs { std.sys.Fs } {
+    let style_path = flag_str(args, "--style", "")
+    let base = if style_path.is_empty() { hollyblood.edit.CaptionStyleSpec {} } else {
+        let raw = read_safe_text_file(style_path, "style")?
+        let s: Option<hollyblood.edit.CaptionStyleSpec> = try std.json.decode<hollyblood.edit.CaptionStyleSpec>(raw)
+        let .Some(v) = s else { return .Err("invalid CaptionStyleSpec JSON") }
+        v
+    }
+    let brand_path = flag_str(args, "--brand", "")
+    let styled = if brand_path.is_empty() { base } else {
+        let raw = read_safe_text_file(brand_path, "brand kit")?
+        let k: Option<hollyblood.core.BrandKitSpec> = try std.json.decode<hollyblood.core.BrandKitSpec>(raw)
+        let .Some(kit) = k else { return .Err("invalid BrandKitSpec JSON") }
+        hollyblood.edit.caption_style_from_brand_kit(kit, base)
+    }
+    let mode = flag_str(args, "--mode", "")
+    if !mode.is_empty() { styled.mode = hollyblood.edit.parse_kinetic_mode(mode)? }
+    let font_file = flag_str(args, "--font-file", "")
+    if !font_file.is_empty() { styled.font_file = font_file }
+    let _ = hollyblood.edit.validate_caption_style(styled)?
+    .Ok(styled)
+}
+
+priv fn cmd_edit_captions_kinetic(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let input = flag_str(args, "--in", "")
+    let tpath = flag_str(args, "--transcript", "")
+    let out = flag_str(args, "--out", "")
+    let ass_out = flag_str(args, "--ass-out", "")
+    if tpath.is_empty() || (out.is_empty() && ass_out.is_empty()) || (!out.is_empty() && input.is_empty()) {
+        return err_json("missing_args", "usage: hollyblood edit captions-kinetic --transcript doc.json (--in in.mp4 --out out.mp4 | --ass-out k.ass [--width 1080 --height 1920]) [--style style.json] [--brand brand.json] [--mode pill|karaoke|pop] [--font-file F.ttf]")
+    }
+    let style = match resolve_kinetic_style(args) {
+        .Ok(s) => s
+        .Err(e) => return err_json("bad_style", e)
+    }
+    let (words, speakers) = match load_kinetic_transcript(tpath) {
+        .Ok(t) => t
+        .Err(e) => return err_json("bad_transcript", e)
+    }
+    if !out.is_empty() {
+        return match hollyblood.edit.burn_kinetic_captions(input, words.view_of(), speakers.view_of(), style, out) {
+            .Ok(lay) => (0u8, std.json.encode(lay))
+            .Err(e) => err_json("kinetic_burn_failed", e)
+        }
+    }
+    let .Ok(w) = flag_u32(args, "--width", 1080u32) else { return err_json("bad_flag", "invalid --width value") }
+    let .Ok(h) = flag_u32(args, "--height", 1920u32) else { return err_json("bad_flag", "invalid --height value") }
+    if !hollyblood.edit.is_safe_media_path(ass_out) { return err_json("bad_flag", "unsafe --ass-out path") }
+    match hollyblood.edit.build_kinetic_captions(words.view_of(), speakers.view_of(), style, w, h) {
+        .Ok(sc) => match try std.sys.Fs.write_atomic(ass_out, std.bytes.of_str(sc.ass).view_of()) {
+            .Ok(_) => (0u8, std.json.encode(sc.layout))
+            .Err(_) => err_json("write_failed", "failed writing ${ass_out}")
+        }
+        .Err(e) => err_json("kinetic_build_failed", e)
+    }
+}
+
+/// Parses `--points` such as `0:1,2000:2.5,4000:0.5` (source ms : speed).
+pub fn parse_ramp_points(raw: str) -> Result<Vec<hollyblood.edit.SpeedRampPoint>, str> {
+    let out: Vec<hollyblood.edit.SpeedRampPoint> = []
+    for tok in raw.split(",") {
+        let t = tok.trim()
+        if t.is_empty() { continue }
+        let parts = t.split(":")
+        if parts.len() != 2u64 { return .Err("ramp point must be at_ms:speed, got ${t}") }
+        let at: Option<u64> = try std.num.parse_u64(parts[0u64].trim())
+        let sp: Option<f64> = try std.num.parse_f64(parts[1u64].trim())
+        let .Some(a) = at else { return .Err("invalid ramp at_ms: ${t}") }
+        let .Some(s) = sp else { return .Err("invalid ramp speed: ${t}") }
+        out.push(hollyblood.edit.SpeedRampPoint { at_ms: a, speed: s })
+        if out.len() > MAX_CLI_RAMP_POINTS { return .Err("too many ramp points") }
+    }
+    .Ok(out)
+}
+
+priv fn cmd_edit_speed_ramp(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let input = flag_str(args, "--in", "")
+    let out = flag_str(args, "--out", "")
+    let raw_points = flag_str(args, "--points", "")
+    if input.is_empty() || out.is_empty() || raw_points.is_empty() {
+        return err_json("missing_args", "usage: hollyblood edit speed-ramp --in in.mp4 --out out.mp4 --points 0:1,2000:2.5,4000:0.5 [--step-ms 250] [--curve smooth|linear] [--crf 20]")
+    }
+    let points = match parse_ramp_points(raw_points) {
+        .Ok(p) => p
+        .Err(e) => return err_json("bad_flag", e)
+    }
+    let .Ok(step) = flag_u64(args, "--step-ms", 250u64) else { return err_json("bad_flag", "invalid --step-ms value") }
+    let .Ok(crf) = flag_u32(args, "--crf", 20u32) else { return err_json("bad_flag", "invalid --crf value") }
+    let spec = hollyblood.edit.SpeedRampSpec { points: points, step_ms: step, curve: flag_str(args, "--curve", "smooth") }
+    match hollyblood.edit.apply_speed_ramp(input, spec, out, crf) {
+        .Ok(r) => (0u8, std.json.encode(r))
+        .Err(e) => err_json("speed_ramp_failed", e)
+    }
+}
+
+priv fn cmd_edit_beats(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let target = if args.len > 0u64 && !args[0u64].starts_with("-") { args[0u64].clone() } else { flag_str(args, "--in", "") }
+    if target.is_empty() { return err_json("missing_input", "usage: hollyblood edit beats <audio_or_video>") }
+    match hollyblood.edit.detect_audio_beats(target) {
+        .Ok(g) => (0u8, std.json.encode(g))
+        .Err(e) => err_json("beats_failed", e)
+    }
+}
+
+priv fn cmd_edit_beat_cut(args: [str]) -> (u8, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let music = flag_str(args, "--music", "")
+    let raw_clips = flag_str(args, "--clips", "")
+    let out = flag_str(args, "--out", "")
+    if music.is_empty() || raw_clips.is_empty() || out.is_empty() {
+        return err_json("missing_args", "usage: hollyblood edit beat-cut --music track.wav --clips a.mp4,b.mp4 --out out.mp4 [--beats-per-cut 1] [--skip-beats 0] [--max-cuts 16] [--width 1080] [--height 1920] [--fps 30]")
+    }
+    let clips: Vec<str> = []
+    for c in raw_clips.split(",") {
+        let t = c.trim()
+        if !t.is_empty() { clips.push(t.clone()) }
+    }
+    let .Ok(bpc) = flag_u32(args, "--beats-per-cut", 1u32) else { return err_json("bad_flag", "invalid --beats-per-cut value") }
+    let .Ok(skip) = flag_u32(args, "--skip-beats", 0u32) else { return err_json("bad_flag", "invalid --skip-beats value") }
+    let .Ok(max_cuts) = flag_u32(args, "--max-cuts", 16u32) else { return err_json("bad_flag", "invalid --max-cuts value") }
+    let .Ok(w) = flag_u32(args, "--width", 1080u32) else { return err_json("bad_flag", "invalid --width value") }
+    let .Ok(h) = flag_u32(args, "--height", 1920u32) else { return err_json("bad_flag", "invalid --height value") }
+    let .Ok(fps) = flag_u32(args, "--fps", 30u32) else { return err_json("bad_flag", "invalid --fps value") }
+    let spec = hollyblood.edit.BeatCutSpec {
+        clips: clips, music_path: music, output_path: out, beats_per_cut: bpc, skip_beats: skip,
+        max_cuts: max_cuts, width: w, height: h, fps: fps,
+    }
+    match hollyblood.edit.render_beat_cut(spec) {
+        .Ok((plan, res)) => (0u8, "{\"ok\":true,\"plan\":${std.json.encode(plan)},\"export\":${std.json.encode(res)}}")
+        .Err(e) => err_json("beat_cut_failed", e)
+    }
+}
+
+pub fn dispatch_kinetic_edit(sub: str, rest: [str]) -> Option<(u8, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    match sub {
+        "captions-kinetic" | "captions_kinetic" => .Some(cmd_edit_captions_kinetic(rest))
+        "speed-ramp" | "speed_ramp" => .Some(cmd_edit_speed_ramp(rest))
+        "beats" => .Some(cmd_edit_beats(rest))
+        "beat-cut" | "beat_cut" => .Some(cmd_edit_beat_cut(rest))
+        _ => .None
+    }
+}

@@ -1,0 +1,408 @@
+namespace hollyblood.edit
+
+/// Analysis sample rate for onset detection (mono s16le decode target).
+pub const ONSET_SAMPLE_RATE: u32 = 11025u32
+/// Hop between energy frames, in samples (about 5.8 ms at 11025 Hz).
+pub const ONSET_HOP: u64 = 64u64
+/// Trailing energy window, in samples (about 23 ms at 11025 Hz).
+pub const ONSET_WINDOW: u64 = 256u64
+pub const MIN_DETECT_BPM: f64 = 60.0
+pub const MAX_DETECT_BPM: f64 = 200.0
+/// Longest audio analysed for beats (10 minutes).
+pub const MAX_ONSET_AUDIO_MS: u64 = 600_000u64
+pub const MAX_BEAT_CUT_CLIPS: u64 = 400u64
+
+@derive(std.Json, Eq, Show)
+pub struct AudioOnsetGrid {
+    pub sample_rate: u32
+    pub hop: u64
+    pub duration_ms: u64
+    pub onsets_ms: Vec<u64>
+    pub bpm: f64
+    pub beat_period_ms: f64
+    pub beats_ms: Vec<u64>
+    pub grid_fit_onsets: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BeatCutSpec {
+    pub clips: Vec<str> = []
+    pub music_path: str
+    pub output_path: str
+    /// Cut every N beats (1 = every beat).
+    pub beats_per_cut: u32 = 1u32
+    /// Beats to skip before the first cut (lets an intro breathe).
+    pub skip_beats: u32 = 0u32
+    pub max_cuts: u32 = 16u32
+    pub width: u32 = 1080u32
+    pub height: u32 = 1920u32
+    pub fps: u32 = 30u32
+    pub crf: u32 = 23u32
+    pub preset: str = "veryfast"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BeatCutSlot {
+    pub clip_path: str
+    pub timeline_start_ms: u64
+    pub duration_ms: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BeatCutPlan {
+    pub grid: AudioOnsetGrid
+    pub audio_start_ms: u64
+    pub slots: Vec<BeatCutSlot>
+    pub total_ms: u64
+}
+
+@inline
+priv fn s16le_signed_norm(b: [u8], idx: u64) -> f64 {
+    let off = idx * 2u64
+    let u = b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32)
+    let f = u.to_f64()
+    let v = if u >= 32768u32 { f - 65536.0 } else { f }
+    v / 32768.0
+}
+
+/// Trailing-window mean-square energy per hop frame from mono s16le PCM.
+pub fn pcm_frame_energy(pcm: [u8], hop: u64, window: u64) -> Vec<f64> {
+    let n = pcm.len() / 2u64
+    let out: Vec<f64> = []
+    if n == 0u64 || hop == 0u64 || window == 0u64 { return out }
+    let prefix: Vec<f64> = Vec.with_capacity(n + 1u64)
+    prefix.push(0.0)
+    let acc = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        let s = s16le_signed_norm(pcm, i)
+        acc += s * s
+        prefix.push(acc)
+        i += 1u64
+    }
+    let frames = n / hop
+    let f: u64 = 1u64
+    out.push(0.0)
+    while f <= frames {
+        let end = f * hop
+        let start = if end > window { end - window } else { 0u64 }
+        out.push((prefix[end] - prefix[start]) / window.to_f64())
+        f += 1u64
+    }
+    out
+}
+
+/// Half-wave rectified log-energy flux, gated below -40 dB of the loudest frame.
+pub fn energy_novelty(energy: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let max_e = 0.0
+    for e in energy { if e > max_e { max_e = e } }
+    if max_e <= 0.0 {
+        for _e in energy { out.push(0.0) }
+        return out
+    }
+    let eps = max_e * 1e-6
+    let gate = max_e * 1e-4
+    let i: u64 = 0u64
+    while i < energy.len() {
+        if i == 0u64 || energy[i] < gate {
+            out.push(0.0)
+        } else {
+            let d = std.f64.ln(energy[i] + eps) - std.f64.ln(energy[i - 1u64] + eps)
+            out.push(if d > 0.0 { d } else { 0.0 })
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Local adaptive threshold (mean + 1.5 sd over +-43 frames, ~250 ms) around frame `i`.
+priv fn local_onset_threshold(nov: [f64], i: u64) -> f64 {
+    let half: u64 = 43u64
+    let n = nov.len()
+    let lo = if i > half { i - half } else { 0u64 }
+    let hi = std.num.min<u64>(n, i + half + 1u64)
+    let sum = 0.0
+    let sq = 0.0
+    let j = lo
+    while j < hi { sum += nov[j]; sq += nov[j] * nov[j]; j += 1u64 }
+    let cnt = (hi - lo).to_f64()
+    let mean = sum / cnt
+    let var = sq / cnt - mean * mean
+    mean + 1.5 * (if var > 0.0 { std.f64.sqrt(var) } else { 0.0 })
+}
+
+priv fn is_onset_peak(nov: [f64], i: u64, floor: f64) -> bool {
+    let v = nov[i]
+    v > floor && v >= nov[i - 1u64] && v > nov[i + 1u64] && v > local_onset_threshold(nov, i)
+}
+
+/// Adaptive-threshold peak picking over a novelty curve. Returns frame indices.
+pub fn pick_onset_frames(nov: [f64], frame_ms: f64, min_gap_ms: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = nov.len()
+    if n < 3u64 { return out }
+    let max_n = 0.0
+    for v in nov { if v > max_n { max_n = v } }
+    if max_n <= 0.0 { return out }
+    let min_gap_frames = std.num.max<u64>(1u64, std.f64.round(min_gap_ms / frame_ms).to_u64())
+    let i: u64 = 1u64
+    while i + 1u64 < n {
+        if is_onset_peak(nov, i, 0.15 * max_n) {
+            let li = out.len()
+            if li == 0u64 || i - out[li - 1u64] >= min_gap_frames {
+                out.push(i)
+            } else if nov[i] > nov[out[li - 1u64]] {
+                out[li - 1u64] = i
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Coarse tempo period (in frames) from the biased novelty autocorrelation.
+pub fn autocorr_period_frames(nov: [f64], frame_ms: f64) -> u64 {
+    let n = nov.len()
+    let min_lag = std.num.max<u64>(2u64, std.f64.round(60_000.0 / MAX_DETECT_BPM / frame_ms).to_u64())
+    let max_lag = std.f64.round(60_000.0 / MIN_DETECT_BPM / frame_ms).to_u64()
+    if n <= min_lag + 1u64 { return 0u64 }
+    let best_lag: u64 = 0u64
+    let best = 0.0
+    let lag = min_lag
+    while lag <= max_lag && lag < n {
+        let s = 0.0
+        let i: u64 = 0u64
+        while i + lag < n { s += nov[i] * nov[i + lag]; i += 1u64 }
+        if s > best * 1.0001 { best = s; best_lag = lag }
+        lag += 1u64
+    }
+    best_lag
+}
+
+/// Least-squares beat grid `t = phase + k * period` over onsets near a coarse grid.
+/// Returns `(period_ms, phase_ms, fitted_onsets)`.
+pub fn fit_beat_grid(onsets_ms: [u64], coarse_period_ms: f64) -> (f64, f64, u64) {
+    if onsets_ms.len() == 0u64 || coarse_period_ms <= 0.0 {
+        return (coarse_period_ms, 0.0, 0u64)
+    }
+    let anchor = onsets_ms[0u64].to_f64()
+    let period = coarse_period_ms
+    let phase = anchor
+    let fitted: u64 = 0u64
+    let spans: [f64] = [8.0, 32.0, 1e9]
+    for span in spans {
+        let sx: f64 = 0.0
+        let sy: f64 = 0.0
+        let sxx: f64 = 0.0
+        let sxy: f64 = 0.0
+        let cnt: f64 = 0.0
+        for o in onsets_ms {
+            let t = o.to_f64()
+            let k = std.f64.round((t - phase) / period)
+            if k < 0.0 || k > span { continue }
+            let err = t - (phase + k * period)
+            if err < 0.0 - 0.2 * period || err > 0.2 * period { continue }
+            sx += k
+            sy += t
+            sxx += k * k
+            sxy += k * t
+            cnt += 1.0
+        }
+        let den = cnt * sxx - sx * sx
+        if cnt >= 2.0 && den > 0.0 {
+            let p = (cnt * sxy - sx * sy) / den
+            if p > 0.0 {
+                period = p
+                phase = (sy - p * sx) / cnt
+                fitted = cnt.to_u64()
+            }
+        }
+    }
+    (period, phase, fitted)
+}
+
+/// Builds an onset/beat grid from decoded mono s16le PCM at `sample_rate`.
+pub fn analyze_pcm_onsets(pcm: [u8], sample_rate: u32) -> Result<AudioOnsetGrid, str> {
+    if sample_rate < 4000u32 || sample_rate > 96000u32 { return .Err("sample_rate must be in 4000..=96000") }
+    let n = pcm.len() / 2u64
+    if n < ONSET_WINDOW * 4u64 { return .Err("audio too short for onset detection") }
+    let sr = sample_rate.to_f64()
+    let frame_ms = ONSET_HOP.to_f64() * 1000.0 / sr
+    let energy = pcm_frame_energy(pcm, ONSET_HOP, ONSET_WINDOW)
+    let nov = energy_novelty(energy.view_of())
+    let frames = pick_onset_frames(nov.view_of(), frame_ms, 90.0)
+    let onsets: Vec<u64> = []
+    for f in frames {
+        // frame f closes the window at f*hop; the onset lies in the preceding hop.
+        let t = (f.to_f64() - 0.5) * frame_ms
+        onsets.push(if t > 0.0 { std.f64.round(t).to_u64() } else { 0u64 })
+    }
+    let duration_ms = (n * 1000u64) / sample_rate.to_u64()
+    let lag = autocorr_period_frames(nov.view_of(), frame_ms)
+    if lag == 0u64 || onsets.len() < 2u64 {
+        return .Ok(AudioOnsetGrid {
+            sample_rate: sample_rate, hop: ONSET_HOP, duration_ms: duration_ms,
+            onsets_ms: onsets, bpm: 0.0, beat_period_ms: 0.0, beats_ms: [], grid_fit_onsets: 0u64,
+        })
+    }
+    let (period, phase0, fitted) = fit_beat_grid(onsets.view_of(), lag.to_f64() * frame_ms)
+    let phase = phase0
+    while phase - period >= 0.0 { phase -= period }
+    while phase < 0.0 { phase += period }
+    let beats: Vec<u64> = []
+    let t = phase
+    while t < duration_ms.to_f64() {
+        beats.push(std.f64.round(t).to_u64())
+        t += period
+    }
+    .Ok(AudioOnsetGrid {
+        sample_rate: sample_rate,
+        hop: ONSET_HOP,
+        duration_ms: duration_ms,
+        onsets_ms: onsets,
+        bpm: 60_000.0 / period,
+        beat_period_ms: period,
+        beats_ms: beats,
+        grid_fit_onsets: fitted,
+    })
+}
+
+/// Decodes `media_path` to mono PCM via sandboxed FFmpeg and detects onsets, BPM and beat grid.
+pub fn detect_audio_beats(media_path: str) -> Result<AudioOnsetGrid, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !is_safe_media_path(media_path) { return .Err("unsafe media_path") }
+    if !fs_path_exists(media_path) { return .Err("media file not found: ${media_path}") }
+    let tmp_pcm = make_temp_file_path("onset", "raw")?
+    let max_s = MAX_ONSET_AUDIO_MS / 1000u64
+    let res = run_ffmpeg_args([
+        "-y", "-loglevel", "error", "-i", media_path.clone(), "-t", "${max_s}",
+        "-vn", "-sn", "-dn", "-ac", "1", "-ar", "${ONSET_SAMPLE_RATE}",
+        "-f", "s16le", "-acodec", "pcm_s16le", tmp_pcm.clone(),
+    ], DEFAULT_FFMPEG_TIMEOUT_MS)
+    if !res.ok {
+        cleanup_temp_file(tmp_pcm)
+        return .Err("ffmpeg onset decode failed: ${res.stderr.trim()} ${res.blocked_reason}")
+    }
+    let bytes = try { std.sys.Fs.read(tmp_pcm)? } catch {
+        std.sys.IoError { .. } => {
+            cleanup_temp_file(tmp_pcm)
+            return .Err("failed reading decoded pcm temp file")
+        }
+    }
+    cleanup_temp_file(tmp_pcm)
+    analyze_pcm_onsets(bytes.view_of(), ONSET_SAMPLE_RATE)
+}
+
+/// Snaps `ms` to the nearest frame boundary at `fps`.
+pub fn snap_ms_to_frame(ms: u64, fps: u32) -> u64 {
+    if fps == 0u32 { return ms }
+    let f = fps.to_f64()
+    let frame = std.f64.round(ms.to_f64() * f / 1000.0)
+    std.f64.round(frame * 1000.0 / f).to_u64()
+}
+
+/// Plans frame-snapped cut slots on the beat grid, cycling through `spec.clips`.
+pub fn plan_beat_cuts(grid: AudioOnsetGrid, spec: BeatCutSpec) -> Result<BeatCutPlan, str> {
+    if spec.clips.len() == 0u64 { return .Err("beat-cut needs at least one clip") }
+    if spec.clips.len() > MAX_BEAT_CUT_CLIPS { return .Err("too many clips (max ${MAX_BEAT_CUT_CLIPS})") }
+    if spec.beats_per_cut == 0u32 { return .Err("beats_per_cut must be >= 1") }
+    if spec.max_cuts == 0u32 || spec.max_cuts.to_u64() > MAX_BEAT_CUT_CLIPS { return .Err("max_cuts must be in 1..=${MAX_BEAT_CUT_CLIPS}") }
+    if spec.fps == 0u32 || spec.fps > 120u32 { return .Err("fps must be in 1..=120") }
+    let step = spec.beats_per_cut.to_u64()
+    let first = spec.skip_beats.to_u64()
+    if grid.beats_ms.len() < first + step + 1u64 { return .Err("not enough detected beats for the requested cuts") }
+    let audio_start = snap_ms_to_frame(grid.beats_ms[first], spec.fps)
+    let slots: Vec<BeatCutSlot> = []
+    let b = first
+    let ci: u64 = 0u64
+    while b + step < grid.beats_ms.len() && slots.len() < spec.max_cuts.to_u64() {
+        let s = snap_ms_to_frame(grid.beats_ms[b], spec.fps) - audio_start
+        let e = snap_ms_to_frame(grid.beats_ms[b + step], spec.fps) - audio_start
+        if e > s {
+            slots.push(BeatCutSlot {
+                clip_path: spec.clips[ci % spec.clips.len()].clone(),
+                timeline_start_ms: s,
+                duration_ms: e - s,
+            })
+            ci += 1u64
+        }
+        b += step
+    }
+    let total = if slots.len() == 0u64 { 0u64 } else {
+        let l = slots.len() - 1u64
+        slots[l].timeline_start_ms + slots[l].duration_ms
+    }
+    .Ok(BeatCutPlan { grid: grid.clone(), audio_start_ms: audio_start, slots: slots, total_ms: total })
+}
+
+/// Turns a beat-cut plan into a timeline-v2 spec: one muted base-track clip per slot and the music trimmed to the first cut beat.
+pub fn beat_cut_to_timeline_v2(plan: BeatCutPlan, spec: BeatCutSpec, music_trim_path: str) -> TimelineV2Spec {
+    let clips: Vec<TrackClip> = []
+    let i: u64 = 0u64
+    for s in plan.slots {
+        clips.push(TrackClip {
+            id: "beat${i}",
+            source_path: s.clip_path.clone(),
+            kind: "video",
+            source_start_ms: 0u64,
+            source_end_ms: s.duration_ms,
+            duration_ms: s.duration_ms,
+            fit_mode: "cover",
+            mute: true,
+        })
+        i += 1u64
+    }
+    TimelineV2Spec {
+        id: "beat-cut",
+        title: "beat-cut",
+        width: spec.width,
+        height: spec.height,
+        fps: spec.fps,
+        tracks: [VideoTrack { id: "base", z_index: 0i32, clips: clips }],
+        audio_layers: [AudioLayer { id: "music", source_path: music_trim_path.clone() }],
+        export: ExportSpec {
+            output_path: spec.output_path.clone(),
+            aspect_ratio: ratio_label_for(spec.width, spec.height),
+            fps: spec.fps,
+            crf: spec.crf,
+            preset: spec.preset.clone(),
+            normalize_loudness: false,
+        },
+    }
+}
+
+priv fn ratio_label_for(w: u32, h: u32) -> str {
+    if w * 16u32 == h * 9u32 { return "9:16" }
+    if w * 9u32 == h * 16u32 { return "16:9" }
+    if w == h { return "1:1" }
+    if w * 5u32 == h * 4u32 { return "4:5" }
+    "9:16"
+}
+
+/// Detects beats in the music, plans cuts and renders the montage through the timeline-v2 exporter.
+pub fn render_beat_cut(spec: BeatCutSpec) -> Result<(BeatCutPlan, ExportResult), str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !is_safe_media_path(spec.output_path) { return .Err("unsafe output_path") }
+    for c in spec.clips {
+        if !is_safe_media_path(c) { return .Err("unsafe clip path") }
+        if !fs_path_exists(c) { return .Err("clip not found: ${c}") }
+    }
+    let grid = detect_audio_beats(spec.music_path)?
+    let plan = plan_beat_cuts(grid, spec)?
+    let trim_path = make_temp_file_path("beatmusic", "m4a")?
+    let trim = run_ffmpeg_args([
+        "-y", "-loglevel", "error", "-ss", format_ms_seconds(plan.audio_start_ms),
+        "-i", spec.music_path.clone(), "-t", format_ms_seconds(plan.total_ms),
+        "-vn", "-c:a", "aac", "-b:a", "160k", trim_path.clone(),
+    ], DEFAULT_FFMPEG_TIMEOUT_MS)
+    if !trim.ok {
+        cleanup_temp_file(trim_path)
+        return .Err("ffmpeg music trim failed: ${trim.stderr.trim()} ${trim.blocked_reason}")
+    }
+    let tl = beat_cut_to_timeline_v2(plan, spec, trim_path)
+    let res = render_timeline_v2(tl)
+    cleanup_temp_file(trim_path)
+    match res {
+        .Ok(r) => .Ok((plan, r))
+        .Err(e) => .Err(e)
+    }
+}

@@ -1,0 +1,728 @@
+namespace hollyblood.edit
+
+pub const PROGRESS_SCHEMA_VERSION: str = "hollyblood.progress.v1"
+pub const PROGRESS_POLL_NS: u64 = 100_000_000u64
+pub const PROGRESS_POLL_MS: u64 = 100u64
+pub const PROGRESS_MAX_LINE_BYTES: u64 = 4096u64
+
+@derive(std.Json, Eq, Show)
+pub struct ProgressEvent {
+    pub schema: str = "hollyblood.progress.v1"
+    pub stage: str = "encode"
+    pub pct: f64 = 0.0
+    pub out_time_ms: u64 = 0u64
+    pub total_ms: u64 = 0u64
+    pub frame: u64 = 0u64
+    pub speed: str = ""
+}
+
+/// Formats a `ProgressEvent` as a single canonical NDJSON line (no embedded newlines).
+pub fn format_progress_ndjson(ev: ProgressEvent) -> str {
+    std.json.encode(ev)
+}
+
+/// Writes one NDJSON `ProgressEvent` line to `stderr` (`std.sys.Stdio.write_err_bytes`),
+/// never polluting `stdout`.
+pub fn emit_progress_stderr(ev: ProgressEvent) needs { std.sys.Stdio } {
+    let line = "${format_progress_ndjson(ev)}\n"
+    let _ = try std.sys.Stdio.write_err_bytes(line)
+}
+
+/// Writes one NDJSON `ProgressEvent` line directly to `/dev/stderr` via `std.sys.Fs`
+/// so callers without `std.sys.Stdio` in their capability signature still emit stderr progress.
+pub fn emit_progress_stderr_fs(ev: ProgressEvent) needs { std.sys.Fs } {
+    let line = "${format_progress_ndjson(ev)}\n"
+    let fd_res = try std.sys.Fs.open("/dev/stderr", .Append)
+    let .Ok(fd) = fd_res else { return }
+    let bs: [u8] = line
+    let _wr = try std.sys.Fs.write_all(fd, bs)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Computes a clamped percentage in `[0.0, 100.0]` rounded to two decimal places.
+pub fn compute_progress_pct(out_time_ms: u64, total_ms: u64) -> f64 {
+    if total_ms == 0u64 { return 0.0 }
+    if out_time_ms >= total_ms { return 100.0 }
+    let raw = (out_time_ms.to_f64() / total_ms.to_f64()) * 100.0
+    let rounded = std.f64.round(raw * 100.0) / 100.0
+    if rounded < 0.0 {
+        0.0
+    } else if rounded > 100.0 {
+        100.0
+    } else {
+        rounded
+    }
+}
+
+priv fn parse_ascii_u64_span(bs: [u8], s: u64, e: u64) -> Option<u64> {
+    let i = s
+    while i < e && bs[i] <= 32u8 { i += 1u64 }
+    let end = e
+    while end > i && bs[end - 1u64] <= 32u8 { end -= 1u64 }
+    if i >= end { return .None }
+    let acc: u64 = 0u64
+    while i < end {
+        let ch = bs[i]
+        if ch < '0' || ch > '9' { return .None }
+        let d = (ch - '0').to_u64()
+        if acc > (18_446_744_073_709_551_615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn parse_frac_ms_span(bs: [u8], s: u64, e: u64) -> u64 {
+    let n = e - s
+    if n == 0u64 { return 0u64 }
+    let d0: u64 = if bs[s] >= '0' && bs[s] <= '9' { (bs[s] - '0').to_u64() } else { 0u64 }
+    let d1: u64 = if n > 1u64 && bs[s + 1u64] >= '0' && bs[s + 1u64] <= '9' { (bs[s + 1u64] - '0').to_u64() } else { 0u64 }
+    let d2: u64 = if n > 2u64 && bs[s + 2u64] >= '0' && bs[s + 2u64] <= '9' { (bs[s + 2u64] - '0').to_u64() } else { 0u64 }
+    d0 * 100u64 + d1 * 10u64 + d2
+}
+
+priv fn parse_hms_time_ms_span(bs: [u8], s: u64, e: u64) -> Option<u64> {
+    let l = s
+    while l < e && bs[l] <= 32u8 { l += 1u64 }
+    let r = e
+    while r > l && bs[r - 1u64] <= 32u8 { r -= 1u64 }
+    if r - l < 5u64 || bs[l] == '-' { return .None }
+    let c1 = std.bytes.find_byte(bs, l, r, ':')
+    if c1 >= r { return .None }
+    let c2 = std.bytes.find_byte(bs, c1 + 1u64, r, ':')
+    if c2 >= r { return .None }
+    if std.bytes.find_byte(bs, c2 + 1u64, r, ':') < r { return .None }
+    let .Some(hh) = parse_ascii_u64_span(bs, l, c1) else { return .None }
+    let .Some(mm) = parse_ascii_u64_span(bs, c1 + 1u64, c2) else { return .None }
+    let dot = std.bytes.find_byte(bs, c2 + 1u64, r, '.')
+    let .Some(ss) = parse_ascii_u64_span(bs, c2 + 1u64, dot) else { return .None }
+    let frac_ms = if dot < r { parse_frac_ms_span(bs, dot + 1u64, r) } else { 0u64 }
+    if hh > 1_000_000u64 || mm > 1_000_000u64 || ss > 1_000_000u64 { return .None }
+    .Some(((hh * 3600u64 + mm * 60u64 + ss) * 1000u64) + frac_ms)
+}
+
+@inline
+priv fn span_starts_with(bs: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    e - s >= lb.len && std.bytes.eq(bs[s..s + lb.len], lb)
+}
+
+priv fn find_subslice(bs: [u8], s: u64, e: u64, needle: str) -> u64 {
+    let nb: [u8] = needle
+    let nlen = nb.len
+    if nlen == 0u64 || e - s < nlen { return e }
+    let limit = e - nlen + 1u64
+    let pos = s
+    while pos < limit {
+        let hit = std.bytes.find_byte(bs, pos, limit, nb[0u64])
+        if hit >= limit { return e }
+        if std.bytes.eq(bs[hit..hit + nlen], nb) { return hit }
+        pos = hit + 1u64
+    }
+    e
+}
+
+priv fn token_end_ws(bs: [u8], s: u64, e: u64) -> u64 {
+    let i = s
+    while i < e && bs[i] > 32u8 { i += 1u64 }
+    i
+}
+
+priv fn parse_line_time_ms_span(bs: [u8], s: u64, e: u64) -> Option<u64> {
+    if s >= e { return .None }
+    let c0 = bs[s]
+    if c0 == 'o' {
+        if span_starts_with(bs, s, e, "out_time_us=") || span_starts_with(bs, s, e, "out_time_ms=") {
+            if parse_ascii_u64_span(bs, s + 12u64, e) is .Some(us) {
+                return .Some(us / 1000u64)
+            }
+            return .None
+        }
+        if span_starts_with(bs, s, e, "out_time=") {
+            return parse_hms_time_ms_span(bs, s + 9u64, e)
+        }
+    }
+    let hit = find_subslice(bs, s, e, "time=")
+    if hit < e {
+        let vs = hit + 5u64
+        while vs < e && bs[vs] <= 32u8 { vs += 1u64 }
+        let ve = token_end_ws(bs, vs, e)
+        return parse_hms_time_ms_span(bs, vs, ve)
+    }
+    .None
+}
+
+@inline
+priv fn trim_ascii_span(bs: [u8], s: u64, e: u64) -> (u64, u64) {
+    let l = s
+    let r = e
+    while l < r && bs[l] <= 32u8 { l += 1u64 }
+    while r > l && bs[r - 1u64] <= 32u8 { r -= 1u64 }
+    (l, r)
+}
+
+priv fn parse_line_time_ms(line: str) -> Option<u64> {
+    let bs: [u8] = line
+    let (l, r) = trim_ascii_span(bs, 0u64, bs.len)
+    parse_line_time_ms_span(bs, l, r)
+}
+
+priv fn push_monotonic_ms(mut out: Vec<u64>, ms: u64) {
+    let n = out.len()
+    if n == 0u64 || ms > out[n - 1u64] {
+        out.push(ms)
+    }
+}
+
+priv fn next_line_break(bs: [u8], pos: u64, n: u64) -> u64 {
+    let nl = std.bytes.find_byte(bs, pos, n, '\n')
+    std.bytes.find_byte(bs, pos, nl, '\r')
+}
+
+/// Parses FFmpeg `-progress pipe:2` (`out_time_us=`, `out_time_ms=`, `out_time=`) and
+/// classic stderr (`time=HH:MM:SS.xx`) output into a strictly monotonic list of timestamps (ms).
+pub fn parse_ffmpeg_progress_time_ms(stderr_or_progress: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let bs: [u8] = stderr_or_progress
+    let n = bs.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let br = next_line_break(bs, pos, n)
+        let (l, r) = trim_ascii_span(bs, pos, br)
+        if parse_line_time_ms_span(bs, l, r) is .Some(ms) {
+            push_monotonic_ms(mut out, ms)
+        }
+        pos = br + 1u64
+    }
+    out
+}
+
+priv fn parse_frame_from_span(bs: [u8], l: u64, r: u64, has_space: bool) -> Option<u64> {
+    if l >= r { return .None }
+    if bs[l] == 'f' && span_starts_with(bs, l, r, "frame=") {
+        let vs = l + 6u64
+        while vs < r && bs[vs] <= 32u8 { vs += 1u64 }
+        let ve = token_end_ws(bs, vs, r)
+        return parse_ascii_u64_span(bs, vs, ve)
+    }
+    if !has_space { return .None }
+    let hit = find_subslice(bs, l, r, "frame=")
+    if hit < r {
+        let vs = hit + 6u64
+        while vs < r && bs[vs] <= 32u8 { vs += 1u64 }
+        let ve = token_end_ws(bs, vs, r)
+        return parse_ascii_u64_span(bs, vs, ve)
+    }
+    .None
+}
+
+priv fn span_is_na(bs: [u8], s: u64, e: u64) -> bool {
+    e - s == 3u64 && bs[s] == 'N' && bs[s + 1u64] == '/' && bs[s + 2u64] == 'A'
+}
+
+priv fn parse_speed_from_span(bs: [u8], l: u64, r: u64, has_space: bool) -> Option<str> {
+    if l >= r { return .None }
+    if bs[l] == 's' && span_starts_with(bs, l, r, "speed=") {
+        let vs = l + 6u64
+        while vs < r && bs[vs] <= 32u8 { vs += 1u64 }
+        if vs < r && !span_is_na(bs, vs, r) {
+            return .Some(std.text.from_utf8_lossy(bs[vs..r]))
+        }
+        return .None
+    }
+    if !has_space { return .None }
+    let hit = find_subslice(bs, l, r, "speed=")
+    if hit < r {
+        let vs = hit + 6u64
+        while vs < r && bs[vs] <= 32u8 { vs += 1u64 }
+        let ve = token_end_ws(bs, vs, r)
+        if vs < ve && !span_is_na(bs, vs, ve) {
+            return .Some(std.text.from_utf8_lossy(bs[vs..ve]))
+        }
+    }
+    .None
+}
+
+priv fn append_monotonic_event(
+    mut events: Vec<ProgressEvent>,
+    stage: str,
+    ms: u64,
+    total_ms: u64,
+    frame: u64,
+    speed: str,
+) {
+    let clamped = if total_ms > 0u64 && ms > total_ms { total_ms } else { ms }
+    let n = events.len()
+    if n > 0u64 && clamped <= events[n - 1u64].out_time_ms {
+        return
+    }
+    events.push(ProgressEvent {
+        schema: PROGRESS_SCHEMA_VERSION,
+        stage: stage.clone(),
+        pct: compute_progress_pct(clamped, total_ms),
+        out_time_ms: clamped,
+        total_ms: total_ms,
+        frame: frame,
+        speed: speed.clone(),
+    })
+}
+
+/// Parses FFmpeg `-progress` / stderr output into monotonic `[0..100%]` `ProgressEvent`s.
+pub fn parse_ffmpeg_progress_events(
+    stderr_or_progress: str,
+    total_ms: u64,
+    stage: str,
+) -> Vec<ProgressEvent> {
+    let events: Vec<ProgressEvent> = []
+    let bs: [u8] = stderr_or_progress
+    let n = bs.len
+    let cur_frame: u64 = 0u64
+    let cur_speed = ""
+    let pos: u64 = 0u64
+    while pos < n {
+        let br = next_line_break(bs, pos, n)
+        let (l, r) = trim_ascii_span(bs, pos, br)
+        if l < r {
+            let has_space = std.bytes.find_byte(bs, l, r, ' ') < r
+            if parse_frame_from_span(bs, l, r, has_space) is .Some(fr) { cur_frame = fr }
+            if parse_speed_from_span(bs, l, r, has_space) is .Some(sp) { cur_speed = sp }
+            if has_space || bs[l] == 'o' || bs[l] == 't' {
+                if parse_line_time_ms_span(bs, l, r) is .Some(ms) {
+                    append_monotonic_event(mut events, stage, ms, total_ms, cur_frame, cur_speed)
+                }
+            }
+        }
+        pos = br + 1u64
+    }
+    events
+}
+
+/// Replays FFmpeg `-progress` output from a finished timeline v2 encode as NDJSON events, then `done`.
+priv fn emit_v2_progress_from_stderr(stderr: str, total_ms: u64) needs { std.sys.Fs } {
+    let events = parse_ffmpeg_progress_events(stderr, total_ms, "encode")
+    for ev in events {
+        emit_progress_stderr_fs(ev)
+    }
+    emit_progress_stderr_fs(ProgressEvent {
+        schema: PROGRESS_SCHEMA_VERSION,
+        stage: "done",
+        pct: 100.0,
+        out_time_ms: total_ms,
+        total_ms: total_ms,
+        frame: 0u64,
+        speed: "",
+    })
+}
+
+/// Running state of a streaming FFmpeg `-progress pipe:1` report.
+@derive(Eq, Show)
+pub struct ProgressStream {
+    pub done_ms: u64 = 0u64
+    pub blocks: u64 = 0u64
+    pub rest: str = ""
+}
+
+/// Parses one FFmpeg `-progress` or stderr line into milliseconds, or `.None`.
+pub fn parse_progress_line_ms(line: str) -> Option<u64> {
+    parse_line_time_ms(line)
+}
+
+priv fn apply_progress_line(mut st: ProgressStream, bs: [u8], l: u64, r: u64) -> u64 {
+    if l >= r { return 0u64 }
+    let c0 = bs[l]
+    if c0 == 'p' && span_starts_with(bs, l, r, "progress=") { return 1u64 }
+    if c0 != 'o' { return 0u64 }
+    let parsed: Option<u64> = if span_starts_with(bs, l, r, "out_time_us=") || span_starts_with(bs, l, r, "out_time_ms=") {
+        match parse_ascii_u64_span(bs, l + 12u64, r) {
+            .Some(us) => .Some(us / 1000u64)
+            .None => .None
+        }
+    } else if span_starts_with(bs, l, r, "out_time=") {
+        parse_hms_time_ms_span(bs, l + 9u64, r)
+    } else {
+        .None
+    }
+    if parsed is .Some(ms) && ms > st.done_ms { st.done_ms = ms }
+    0u64
+}
+
+priv fn feed_progress_bytes_direct(mut st: ProgressStream, bs: [u8]) -> u64 {
+    let n = bs.len
+    let closed: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(bs, pos, n, '\n')
+        if nl >= n { break }
+        let (l, r) = trim_ascii_span(bs, pos, nl)
+        closed += apply_progress_line(mut st, bs, l, r)
+        pos = nl + 1u64
+    }
+    let rem = n - pos
+    st.rest = if rem == 0u64 || rem > PROGRESS_MAX_LINE_BYTES {
+        ""
+    } else {
+        std.text.from_utf8_lossy(bs[pos..n])
+    }
+    st.blocks += closed
+    closed
+}
+
+/// Feeds a raw stdout chunk from FFmpeg `-progress pipe:1` into `st`, updating `st.done_ms`
+/// monotonically and returning the number of completed `progress=` blocks in this chunk.
+/// Runaway partial lines longer than `PROGRESS_MAX_LINE_BYTES` are dropped rather than buffered.
+pub fn feed_progress_chunk(mut st: ProgressStream, chunk: str) -> u64 {
+    if st.rest.is_empty() {
+        let bs: [u8] = chunk
+        return feed_progress_bytes_direct(mut st, bs)
+    }
+    let text = "${st.rest}${chunk}"
+    let bs: [u8] = text
+    feed_progress_bytes_direct(mut st, bs)
+}
+
+priv fn feed_progress_raw_bytes(mut st: ProgressStream, chunk: [u8]) -> u64 {
+    if st.rest.is_empty() {
+        return feed_progress_bytes_direct(mut st, chunk)
+    }
+    let text = "${st.rest}${std.text.from_utf8_lossy(chunk)}"
+    let bs: [u8] = text
+    feed_progress_bytes_direct(mut st, bs)
+}
+
+@derive(Eq, Show)
+priv enum ProgressReadChunk {
+    Bytes(u64),
+    TimedOut,
+    Eof,
+    Error,
+}
+
+@derive(Eq, Show)
+priv enum ProgressPumpOutcome {
+    Done,
+    Cancelled,
+    TimedOut,
+    PipeError,
+}
+
+priv fn validate_progress_args(args: [str]) -> Result<bool, str> {
+    for a in args {
+        if hollyblood.core.has_nul_byte(a) {
+            return .Err("NUL byte in ffmpeg argument")
+        }
+    }
+    .Ok(true)
+}
+
+priv fn build_progress_command(clean_bin: str, args: [str], timeout_ms: u64) -> std.sys.Command needs { std.sys.Env } {
+    let argv: Vec<str> = Vec.with_capacity(args.len + 4u64)
+    argv.push(clean_bin.clone())
+    argv.push("-progress")
+    argv.push("pipe:1")
+    argv.push("-nostats")
+    for a in args { argv.push(a.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    bloodkit.proc.scrub_child_env(mut cmd)
+    cmd.timeout_ns = if timeout_ms > 0u64 && timeout_ms <= 18_000_000_000u64 {
+        timeout_ms * 1_000_000u64
+    } else {
+        0u64
+    }
+    cmd
+}
+
+priv fn read_progress_chunk(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, wait_ns: u64) -> ProgressReadChunk {
+    buf.clear()
+    match try std.sys.IoChild.read_stdout_within(mut child, mut buf, wait_ns) {
+        .Ok(n) => if n > 0u64 { .Bytes(n) } else { .Eof }
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind is .TimedOut || kind is .WouldBlock { .TimedOut } else { .Error }
+        }
+    }
+}
+
+priv fn next_poll_wait_ms(timeout_ms: u64, waited_ms: u64) -> u64 {
+    if timeout_ms == 0u64 { return PROGRESS_POLL_MS }
+    if waited_ms >= timeout_ms { return 1u64 }
+    let rem = timeout_ms - waited_ms
+    if rem < PROGRESS_POLL_MS { rem } else { PROGRESS_POLL_MS }
+}
+
+@derive(Eq, Show)
+priv enum EofStep {
+    Exited,
+    Waiting,
+    Error,
+}
+
+priv fn wait_child_step(mut child: std.sys.IoChild, step_ms: u64) -> EofStep {
+    match try std.sys.IoChild.wait_within(mut child, step_ms * 1_000_000u64) {
+        .Ok(.Some(_)) => .Exited
+        .Ok(.None) => .Waiting
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind is .TimedOut || kind is .WouldBlock { .Waiting } else { .Error }
+        }
+    }
+}
+
+priv fn wait_after_eof(
+    mut child: std.sys.IoChild,
+    done_ms: u64,
+    timeout_ms: u64,
+    start_waited_ms: u64,
+    tick: u64 -> bool,
+) -> ProgressPumpOutcome {
+    let waited_ms = start_waited_ms
+    loop {
+        if timeout_ms > 0u64 && waited_ms >= timeout_ms { return .TimedOut }
+        let step_ms = next_poll_wait_ms(timeout_ms, waited_ms)
+        match wait_child_step(mut child, step_ms) {
+            .Exited => return .Done
+            .Error => return .PipeError
+            .Waiting => {
+                waited_ms += step_ms
+                if timeout_ms > 0u64 && waited_ms >= timeout_ms { return .TimedOut }
+                if !tick(done_ms) { return .Cancelled }
+            }
+        }
+    }
+}
+
+priv fn check_child_exited_on_poll(mut child: std.sys.IoChild) -> EofStep {
+    match try std.sys.IoChild.try_wait(mut child) {
+        .Ok(.Some(_)) => .Exited
+        .Ok(.None) => .Waiting
+        .Err(_) => .Error
+    }
+}
+
+priv fn poll_timeout_tick(
+    mut child: std.sys.IoChild,
+    done_ms: u64,
+    timeout_ms: u64,
+    waited_ms: u64,
+    tick: u64 -> bool,
+) -> Option<ProgressPumpOutcome> {
+    if timeout_ms > 0u64 && waited_ms >= timeout_ms { return .Some(.TimedOut) }
+    if !tick(done_ms) { return .Some(.Cancelled) }
+    match check_child_exited_on_poll(mut child) {
+        .Exited => .Some(.Done)
+        .Error => .Some(.PipeError)
+        .Waiting => .None
+    }
+}
+
+priv fn pump_ffmpeg_progress(
+    mut child: std.sys.IoChild,
+    timeout_ms: u64,
+    tick: u64 -> bool,
+) -> ProgressPumpOutcome {
+    let st = ProgressStream {}
+    let buf = std.bytes.Bytes.with_capacity(PROGRESS_MAX_LINE_BYTES)
+    let waited_ms: u64 = 0u64
+    loop {
+        if timeout_ms > 0u64 && waited_ms >= timeout_ms { return .TimedOut }
+        let step_ms = next_poll_wait_ms(timeout_ms, waited_ms)
+        match read_progress_chunk(mut child, mut buf, step_ms * 1_000_000u64) {
+            .Bytes(_) => {
+                if feed_progress_raw_bytes(mut st, buf.view_of()) > 0u64 && !tick(st.done_ms) {
+                    return .Cancelled
+                }
+            }
+            .TimedOut => {
+                waited_ms += step_ms
+                if poll_timeout_tick(mut child, st.done_ms, timeout_ms, waited_ms, tick) is .Some(out) {
+                    return out
+                }
+            }
+            .Eof => {
+                if !st.rest.is_empty() { let _ = feed_progress_chunk(mut st, "\n") }
+                if !tick(st.done_ms) { return .Cancelled }
+                return wait_after_eof(mut child, st.done_ms, timeout_ms, waited_ms, tick)
+            }
+            .Error => return .PipeError
+        }
+    }
+}
+
+priv fn finish_progress_child(
+    move child: std.sys.IoChild,
+    outcome: ProgressPumpOutcome,
+    timeout_ms: u64,
+) -> MediaCmdResult needs { std.sys.Process } {
+    match outcome {
+        .Cancelled => {
+            std.sys.IoChild.abort(move child)
+            return MediaCmdResult {
+                ok: false,
+                exit_code: -9i32,
+                stdout: "",
+                stderr: "cancelled",
+                timed_out: false,
+                elapsed_ms: 0u64,
+                blocked_reason: "cancelled",
+            }
+        }
+        .TimedOut => {
+            std.sys.IoChild.abort(move child)
+            return MediaCmdResult {
+                ok: false,
+                exit_code: -1i32,
+                stdout: "",
+                stderr: "ffmpeg timed out after ${timeout_ms}ms",
+                timed_out: true,
+                elapsed_ms: timeout_ms,
+                blocked_reason: "timeout",
+            }
+        }
+        .PipeError => {
+            std.sys.IoChild.abort(move child)
+            return make_error_cmd("lost the ffmpeg progress pipe")
+        }
+        .Done => {}
+    }
+    let out = match try std.sys.IoChild.close(move child) {
+        .Ok(o) => o
+        .Err(std.sys.IoError { kind, path }) => {
+            if kind is .TimedOut {
+                return MediaCmdResult {
+                    ok: false,
+                    exit_code: -1i32,
+                    stdout: "",
+                    stderr: "ffmpeg timed out after ${timeout_ms}ms",
+                    timed_out: true,
+                    elapsed_ms: timeout_ms,
+                    blocked_reason: "timeout",
+                }
+            }
+            return make_error_cmd("ffmpeg close failed: ${path}")
+        }
+    }
+    let exit_code: i32 = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => -number.to_i32()
+        .Unknown => -1i32
+    }
+    let (stdout_t, _) = bloodkit.proc.truncate_output_utf8(out.stdout, DEFAULT_FFMPEG_MAX_OUTPUT_BYTES)
+    let (stderr_t, _) = bloodkit.proc.truncate_output_utf8(out.stderr, DEFAULT_FFMPEG_MAX_OUTPUT_BYTES)
+    MediaCmdResult {
+        ok: exit_code == 0i32,
+        exit_code: exit_code,
+        stdout: stdout_t,
+        stderr: stderr_t,
+        timed_out: false,
+        elapsed_ms: out.elapsed_ms,
+        blocked_reason: "",
+    }
+}
+
+/// Runs an explicit FFmpeg binary under `-progress pipe:1 -nostats` in its own process group
+/// (`own_group: true`) with scrubbed environment. Calls `tick(out_time_ms)` after each report
+/// block and each quiet `PROGRESS_POLL_NS` interval; returning `false` cancels and kills the
+/// entire process group immediately. `timeout_ms == 0u64` disables any time cap for long renders.
+pub fn run_ffmpeg_progress_with_bin(
+    bin: str,
+    args: [str],
+    timeout_ms: u64,
+    tick: u64 -> bool,
+) -> MediaCmdResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let clean_bin = bin.trim()
+    if clean_bin.is_empty() {
+        return make_error_cmd("ffmpeg binary not found")
+    }
+    if !is_existing_binary_file(clean_bin) {
+        return make_error_cmd("unsafe or missing ffmpeg binary: ${clean_bin}")
+    }
+    if validate_progress_args(args) is .Err(msg) {
+        return make_error_cmd(msg)
+    }
+    let cmd = build_progress_command(clean_bin, args, timeout_ms)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = match move try std.sys.spawn_io(cmd, options) {
+        .Ok(c) => move c
+        .Err(std.sys.IoError { path, .. }) => return make_error_cmd("ffmpeg spawn failed: ${path}")
+    }
+    let outcome = pump_ffmpeg_progress(mut child, timeout_ms, tick)
+    finish_progress_child(move child, outcome, timeout_ms)
+}
+
+/// Runs FFmpeg (resolved via `resolve_binary`) under `-progress pipe:1 -nostats` in its own
+/// process group with live `tick(out_time_ms) -> bool` progress and cancel support.
+/// `timeout_ms == 0u64` disables the 180s cap for multi-hour renders.
+pub fn run_ffmpeg_progress(
+    args: [str],
+    timeout_ms: u64,
+    tick: u64 -> bool,
+) -> MediaCmdResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bin = resolve_binary("ffmpeg", "/usr/bin/ffmpeg")
+    if bin.is_empty() {
+        return make_error_cmd("ffmpeg binary not found")
+    }
+    run_ffmpeg_progress_with_bin(bin, args, timeout_ms, tick)
+}
+
+/// Runs an explicit FFmpeg binary with a single filtergraph written to a temp script file
+/// (`-/filter_complex`, `-/filter:v`, or `-/filter:a`, with automatic `-filter_script:*` fallback)
+/// under `-progress pipe:1 -nostats`, preserving full `bloodkit.proc.validate_command` checks on
+/// argv, scrubbed env, caller binary overrides, live `tick(out_time_ms) -> bool` progress/cancel,
+/// and unconditional temp-script cleanup. `timeout_ms == 0u64` disables the timeout cap.
+pub fn run_ffmpeg_with_script_progress_with_bin(
+    bin: str,
+    pre_args: [str],
+    script_flag: str,
+    filtergraph: str,
+    post_args: [str],
+    timeout_ms: u64,
+    tick: u64 -> bool,
+) -> MediaCmdResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (clean_bin, script_path) = match prepare_filter_script_exec(
+        bin, script_flag, filtergraph, pre_args, post_args, timeout_ms,
+    ) {
+        .Ok(pair) => pair
+        .Err(msg) => return make_error_cmd(msg)
+    }
+    let policy = make_media_proc_policy(clean_bin, timeout_ms)
+    let args = build_single_script_args(pre_args, script_flag, script_path, post_args)
+    if bloodkit.proc.validate_command(policy.clone(), clean_bin, args.view_of()) is .Err(msg) {
+        cleanup_temp_file(script_path)
+        return make_error_cmd(msg)
+    }
+    let res = run_ffmpeg_progress_with_bin(clean_bin, args.view_of(), timeout_ms, tick)
+    let legacy_flag = legacy_filter_flag(script_flag)
+    let final_res = if legacy_flag != script_flag && should_retry_legacy_filter_flag(res) {
+        let retry_args = build_single_script_args(pre_args, legacy_flag, script_path, post_args)
+        if bloodkit.proc.validate_command(policy, clean_bin, retry_args.view_of()) is .Err(msg) {
+            make_error_cmd(msg)
+        } else {
+            run_ffmpeg_progress_with_bin(clean_bin, retry_args.view_of(), timeout_ms, tick)
+        }
+    } else {
+        res
+    }
+    cleanup_temp_file(script_path)
+    final_res
+}
+
+/// Runs default FFmpeg with a filtergraph script file under `-progress pipe:1 -nostats`
+/// with full `bloodkit.proc` validation and live `tick(out_time_ms) -> bool` progress/cancel.
+pub fn run_ffmpeg_with_script_progress(
+    pre_args: [str],
+    script_flag: str,
+    filtergraph: str,
+    post_args: [str],
+    timeout_ms: u64,
+    tick: u64 -> bool,
+) -> MediaCmdResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bin = resolve_binary("ffmpeg", "/usr/bin/ffmpeg")
+    if bin.is_empty() {
+        return make_error_cmd("ffmpeg binary not found")
+    }
+    run_ffmpeg_with_script_progress_with_bin(bin, pre_args, script_flag, filtergraph, post_args, timeout_ms, tick)
+}
+
